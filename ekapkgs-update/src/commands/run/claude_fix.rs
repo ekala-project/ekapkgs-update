@@ -32,7 +32,7 @@ where
 
 /// Kill `child` and everything in its process group (it was spawned with
 /// `process_group(0)`, so the group id is its pid), then reap it.
-async fn kill_process_group(child: &mut tokio::process::Child) {
+pub(crate) async fn kill_process_group(child: &mut tokio::process::Child) {
     if let Some(pid) = child.id() {
         // `kill -KILL -- -<pgid>`: signals the whole group without `unsafe`.
         let _ = Command::new("kill")

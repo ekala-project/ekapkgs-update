@@ -35,6 +35,9 @@ pub struct ReviewConfig {
     pub best_practices_timeout: u64,
     pub merge_method: String,
     pub no_merge: bool,
+    /// Review (and merge) even when some changed files belong to no package
+    /// that is built.
+    pub allow_unmapped_files: bool,
     pub interactive: bool,
     /// Limit for each `nix-build` (package or its `passthru.tests`); `None`
     /// waits indefinitely.
@@ -82,50 +85,58 @@ fn attr_paths_from_changed_files(
     eval_entry_point: &str,
 ) -> Vec<String> {
     let mut attr_paths: Vec<String> = Vec::new();
-
     for file in changed_files {
-        if !file.filename.ends_with(".nix") {
-            continue;
-        }
-
-        let path = Path::new(&file.filename);
-        let components: Vec<&str> = path
-            .components()
-            .filter_map(|c| c.as_os_str().to_str())
-            .collect();
-
-        // Try by-name convention: pkgs/by-name/<shard>/<pname>/package.nix
-        if components.len() >= 4 && components[0] == "pkgs" && components[1] == "by-name" {
-            let pname = components[3].to_owned();
-            if !attr_paths.contains(&pname) {
-                attr_paths.push(pname);
-            }
-            continue;
-        }
-
-        // Generic: take the parent directory name as attr candidate.
-        // e.g. pkgs/tools/misc/hello/default.nix → hello
-        if let Some(parent) = path.parent() {
-            if let Some(dir_name) = parent.file_name().and_then(|n| n.to_str()) {
-                // Avoid pushing "pkgs" or the root itself
-                if dir_name != "pkgs"
-                    && dir_name != "."
-                    && !attr_paths.contains(&dir_name.to_owned())
-                {
-                    attr_paths.push(dir_name.to_owned());
-                }
+        if let Some(attr) = file_attr_candidate(&file.filename, eval_entry_point) {
+            if !attr_paths.contains(&attr) {
+                attr_paths.push(attr);
             }
         }
     }
+    attr_paths
+}
 
-    // Filter out entry point file itself (often "default.nix" at root)
+/// The candidate attr path a changed file belongs to, from its directory:
+/// `pkgs/by-name/<shard>/<pname>/…` → `<pname>`, otherwise the name of the
+/// directory containing it (`pkgs/tools/misc/hello/default.nix` and
+/// `…/hello/fix.patch` → `hello`). `None` for files at the top level or
+/// directly under `pkgs/`, which belong to no single package.
+fn file_attr_candidate(filename: &str, eval_entry_point: &str) -> Option<String> {
+    let path = Path::new(filename);
+    let components: Vec<&str> = path
+        .components()
+        .filter_map(|c| c.as_os_str().to_str())
+        .collect();
+
+    // By-name convention: pkgs/by-name/<shard>/<pname>/package.nix
+    if components.len() >= 5 && components[0] == "pkgs" && components[1] == "by-name" {
+        return Some(components[3].to_owned());
+    }
+
+    // Generic: the parent directory name, e.g. pkgs/tools/misc/hello/default.nix → hello
+    let dir_name = path.parent()?.file_name()?.to_str()?;
+    // Filter out the entry point's own name (often "default")
     let ep_stem = Path::new(eval_entry_point)
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("");
-    attr_paths.retain(|a| a != ep_stem);
+    (dir_name != "pkgs" && dir_name != "." && dir_name != ep_stem).then(|| dir_name.to_owned())
+}
 
-    attr_paths
+/// Changed files the review does not cover: those that map to no candidate
+/// attr, or whose candidate did not resolve to a package that is built.
+fn unmapped_files(
+    changed_files: &[github::GithubPrFile],
+    eval_entry_point: &str,
+    resolved_candidates: &[String],
+) -> Vec<String> {
+    changed_files
+        .iter()
+        .filter(|file| {
+            file_attr_candidate(&file.filename, eval_entry_point)
+                .is_none_or(|attr| !resolved_candidates.contains(&attr))
+        })
+        .map(|file| file.filename.clone())
+        .collect()
 }
 
 /// Validate that an attr path actually exists in the entry point.
@@ -252,7 +263,11 @@ pub async fn execute(config: ReviewConfig) -> anyhow::Result<()> {
     info!("PR changes {} file(s)", changed_files.len());
 
     // 3. Clone/prepare the repo in a worktree, checkout PR branch, merge base
-    let repo_dir = std::env::current_dir().context("get cwd")?;
+    let cwd = std::env::current_dir().context("get cwd")?;
+    let repo_dir = crate::git::repo_toplevel(&cwd)
+        .await
+        .context("the review command must be run inside a checkout of the repository")?;
+    let entry_relative = entry_point_in_repo(Path::new(&config.file), &cwd, &repo_dir)?;
     let worktree_label = format!("review-pr-{}", config.pr_number);
     let worktree_path = create_worktree(&repo_dir, &worktree_label).await?;
 
@@ -266,7 +281,15 @@ pub async fn execute(config: ReviewConfig) -> anyhow::Result<()> {
     // branch and refs behind. In --interactive mode Ctrl-C belongs to the
     // review shell, so only SIGTERM stops the review there.
     let result = tokio::select! {
-        result = execute_in_worktree(&config, &token, &pr, own_pr, &changed_files, &worktree_path) => result,
+        result = execute_in_worktree(
+            &config,
+            &token,
+            &pr,
+            own_pr,
+            &changed_files,
+            &worktree_path,
+            &entry_relative,
+        ) => result,
         signal = shutdown_signal(!config.interactive) => {
             warn!("Received {signal}, cleaning up and stopping the review");
             Err(anyhow::anyhow!("review of PR #{} interrupted by {signal}", config.pr_number))
@@ -331,6 +354,32 @@ async fn shutdown_signal(sigint: bool) -> &'static str {
     }
 }
 
+/// The entry point (`--file`) relative to the repository root, so it can be
+/// resolved inside the review worktree. A file that exists is resolved from
+/// the working directory and must lie inside the repository: joining an
+/// absolute path onto the worktree would silently evaluate the main checkout
+/// instead of the PR. A relative path that does not exist here is taken as
+/// repo-relative.
+fn entry_point_in_repo(file: &Path, cwd: &Path, repo_dir: &Path) -> anyhow::Result<PathBuf> {
+    let resolved = cwd.join(file);
+    if let Ok(canonical) = std::fs::canonicalize(&resolved) {
+        return crate::commands::run::updater::relative_to_repo(&canonical, repo_dir).ok_or_else(
+            || {
+                anyhow::anyhow!(
+                    "entry point {} is outside the repository {}; run review from a checkout \
+                     of the repository that contains it",
+                    canonical.display(),
+                    repo_dir.display()
+                )
+            },
+        );
+    }
+    if file.is_absolute() {
+        anyhow::bail!("entry point {} does not exist", file.display());
+    }
+    Ok(file.to_path_buf())
+}
+
 /// RAII guard that attempts worktree cleanup on drop (best-effort).
 struct WorktreeCleanupGuard {
     repo_dir: PathBuf,
@@ -362,6 +411,7 @@ async fn execute_in_worktree(
     own_pr: bool,
     changed_files: &[github::GithubPrFile],
     worktree_path: &Path,
+    entry_relative: &Path,
 ) -> anyhow::Result<()> {
     let RepoCoords { owner, repo } = &config.repo;
 
@@ -373,17 +423,33 @@ async fn execute_in_worktree(
         "Fetching PR #{} via {} (branch: '{}') and base '{}'",
         config.pr_number, pr_ref, pr.head.ref_name, pr.base.ref_name
     );
-    run_git_checked(
+    // Fetch from the reviewed repository itself, not the checkout's `origin`
+    // (which may be a fork or another repository with its own PR #N).
+    let remote = format!("https://github.com/{owner}/{repo}.git");
+    let git_env = crate::github::auth::git_env(owner, repo).await?;
+    git_fetch(
         worktree_path,
+        &git_env,
+        &remote,
         &[
-            "fetch",
-            "--no-write-fetch-head",
-            "origin",
             &format!("+{pr_ref}:{head_ref}"),
             &format!("+refs/heads/{}:{base_ref}", pr.base.ref_name),
         ],
     )
     .await?;
+
+    // The changed files (and the commit merged at the end) are the API's view
+    // of the PR head; refuse to review anything else.
+    let fetched = git_stdout(worktree_path, &["rev-parse", &head_ref]).await?;
+    if fetched != pr.head.sha {
+        anyhow::bail!(
+            "PR #{} moved while preparing the review (API head {}, fetched {}); run the review \
+             again",
+            config.pr_number,
+            pr.head.sha,
+            fetched
+        );
+    }
 
     // Check out on a review branch; the PR's branch name may be a local
     // branch of the user's, which must not be touched.
@@ -395,6 +461,8 @@ async fn execute_in_worktree(
         "Merging latest base branch '{}' into PR branch",
         pr.base.ref_name
     );
+    let base_sha = git_stdout(worktree_path, &["rev-parse", &base_ref]).await?;
+
     let merge_output = Command::new("git")
         .args([
             "-C",
@@ -427,7 +495,7 @@ async fn execute_in_worktree(
     info!("Base branch merged successfully");
 
     // Determine the eval entry point inside the worktree
-    let worktree_entry_point = worktree_path.join(&config.file);
+    let worktree_entry_point = worktree_path.join(entry_relative);
     let worktree_entry_str = worktree_entry_point.to_string_lossy().to_string();
 
     if !worktree_entry_point.exists() {
@@ -445,13 +513,16 @@ async fn execute_in_worktree(
     );
 
     let mut attr_paths = Vec::new();
+    let mut resolved_candidates = Vec::new();
     for attr in &candidate_attrs {
         if validate_attr_path(&worktree_entry_str, attr).await {
             attr_paths.push(attr.clone());
+            resolved_candidates.push(attr.clone());
         } else if let Some(scoped) =
             find_scoped_attr_path(&worktree_entry_str, attr, changed_files).await
         {
             info!("Attr '{}' resolved to scoped path '{}'", attr, scoped);
+            resolved_candidates.push(attr.clone());
             if !attr_paths.contains(&scoped) {
                 attr_paths.push(scoped);
             }
@@ -474,6 +545,26 @@ async fn execute_in_worktree(
                 .collect::<Vec<_>>(),
             candidate_attrs,
         );
+    }
+
+    // Files that no built package covers (CI workflows, the top-level package
+    // set, library code, …) are not verified by this review, so it must not
+    // approve and merge them.
+    let unmapped = unmapped_files(changed_files, &config.file, &resolved_candidates);
+    if !unmapped.is_empty() {
+        if config.allow_unmapped_files {
+            warn!(
+                "Changed files not covered by any built package (--allow-unmapped-files): {:?}",
+                unmapped
+            );
+        } else {
+            anyhow::bail!(
+                "The PR changes files that belong to no package this review builds, so it \
+                 cannot be verified automatically (pass --allow-unmapped-files to review it \
+                 anyway):\n  {}",
+                unmapped.join("\n  ")
+            );
+        }
     }
 
     info!(
@@ -526,9 +617,19 @@ async fn execute_in_worktree(
     let mut tests_timed_out = 0;
     if config.run_tests {
         for attr in &successful_builds {
-            let has_tests = has_passthru_tests(&worktree_entry_str, attr)
-                .await
-                .unwrap_or(false);
+            // An evaluation error is a failure, not "no tests": a broken
+            // `passthru.tests` must not be reported as passing.
+            let has_tests = match has_passthru_tests(&worktree_entry_str, attr).await {
+                Ok(has_tests) => has_tests,
+                Err(e) => {
+                    warn!("  ✗ {}: could not evaluate passthru.tests: {:#}", attr, e);
+                    test_failures.push((
+                        attr.clone(),
+                        format!("could not evaluate passthru.tests: {e:#}"),
+                    ));
+                    continue;
+                },
+            };
 
             if !has_tests {
                 info!("  - {}: no passthru.tests, skipping", attr);
@@ -585,6 +686,7 @@ async fn execute_in_worktree(
 
         match run_best_practices_review(
             worktree_path,
+            &base_sha,
             &nix_files_in_pr,
             &attr_paths,
             &config.best_practices_agent,
@@ -829,8 +931,15 @@ async fn execute_in_worktree(
             "Merging PR #{} (method: {})",
             pr.number, config.merge_method
         );
-        github::merge_pull_request(owner, repo, config.pr_number, &config.merge_method, token)
-            .await?;
+        github::merge_pull_request(
+            owner,
+            repo,
+            config.pr_number,
+            &config.merge_method,
+            &pr.head.sha,
+            token,
+        )
+        .await?;
         println!("✓ PR #{} merged successfully", pr.number);
     }
 
@@ -1045,6 +1154,7 @@ enum BestPracticesResult {
 /// of the Nix files touched in the PR.
 async fn run_best_practices_review(
     worktree_path: &Path,
+    base_sha: &str,
     nix_files: &[&str],
     attr_paths: &[String],
     agent_cmd: &str,
@@ -1060,24 +1170,31 @@ async fn run_best_practices_review(
         _ => return Ok(BestPracticesResult::AgentNotAvailable),
     }
 
-    let prompt = build_best_practices_prompt(worktree_path, nix_files, attr_paths).await;
+    let prompt = build_best_practices_prompt(worktree_path, base_sha, nix_files, attr_paths).await;
 
+    // The agent reads attacker-controlled PR content, so it gets read-only
+    // tools and no permission bypass (in --print mode anything else is
+    // denied), and none of our credentials.
     let max_turns_str = max_turns.to_string();
-    let mut child = Command::new(agent_cmd)
+    let mut command = Command::new(agent_cmd);
+    command
         .args([
             "--print",
-            "--dangerously-skip-permissions",
             "--max-turns",
             &max_turns_str,
             "--allowedTools",
-            "Read,Grep,Glob,Bash",
+            "Read,Grep,Glob",
         ])
         .current_dir(worktree_path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
-        .context("spawn best-practices agent")?;
+        .kill_on_drop(true)
+        .process_group(0);
+    for var in AGENT_SECRET_ENV {
+        command.env_remove(var);
+    }
+    let mut child = command.spawn().context("spawn best-practices agent")?;
 
     if let Some(mut stdin) = child.stdin.take() {
         stdin
@@ -1087,14 +1204,34 @@ async fn run_best_practices_review(
         drop(stdin);
     }
 
-    let timeout = std::time::Duration::from_secs(timeout_secs);
-    let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
-        Ok(Ok(output)) => output,
-        Ok(Err(e)) => anyhow::bail!("agent process error: {e}"),
-        Err(_) => anyhow::bail!("best-practices agent timed out after {timeout_secs}s"),
+    let mut stdout_pipe = child.stdout.take().context("agent stdout")?;
+    let mut stderr_pipe = child.stderr.take().context("agent stderr")?;
+    let read_output = async {
+        use tokio::io::AsyncReadExt;
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let (r1, r2) = tokio::join!(
+            stdout_pipe.read_to_end(&mut out),
+            stderr_pipe.read_to_end(&mut err)
+        );
+        r1.and(r2).map(|_| out)
     };
-
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let timeout = std::time::Duration::from_secs(timeout_secs);
+    let stdout = match tokio::time::timeout(timeout, read_output).await {
+        Ok(Ok(out)) => {
+            let _ = child.wait().await;
+            String::from_utf8_lossy(&out).to_string()
+        },
+        Ok(Err(e)) => {
+            crate::commands::run::claude_fix::kill_process_group(&mut child).await;
+            anyhow::bail!("agent process error: {e}")
+        },
+        Err(_) => {
+            // The agent's own subprocesses share its process group.
+            crate::commands::run::claude_fix::kill_process_group(&mut child).await;
+            anyhow::bail!("best-practices agent timed out after {timeout_secs}s")
+        },
+    };
 
     // Parse the agent's output for PASS/FAIL verdict.
     // Convention: the agent should end with a line starting with "VERDICT: PASS"
@@ -1102,9 +1239,20 @@ async fn run_best_practices_review(
     Ok(parse_best_practices_output(&stdout))
 }
 
+/// Credentials removed from the best-practices agent's environment.
+const AGENT_SECRET_ENV: &[&str] = &[
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "GITLAB_TOKEN",
+    "SOURCEHUT_TOKEN",
+    "CACHIX_AUTH_TOKEN",
+    "EKAPKGS_GIT_TOKEN",
+];
+
 /// Build the prompt for the best-practices review agent.
 async fn build_best_practices_prompt(
     worktree_path: &Path,
+    base_sha: &str,
     nix_files: &[&str],
     attr_paths: &[String],
 ) -> String {
@@ -1115,9 +1263,11 @@ async fn build_best_practices_prompt(
          Check each file for common issues and output a verdict.\n\n",
     );
 
-    // Include project-specific best-practices skill if it exists
-    let skill_path = worktree_path.join(".agents/skills/best-practices/SKILL.md");
-    if let Ok(skill_content) = tokio::fs::read_to_string(&skill_path).await {
+    // Include the project-specific best-practices skill if it exists, taken
+    // from the base branch: the PR's own copy is untrusted and could tell the
+    // agent to pass anything.
+    let skill_spec = format!("{base_sha}:.agents/skills/best-practices/SKILL.md");
+    if let Ok(skill_content) = git_stdout(worktree_path, &["show", &skill_spec]).await {
         prompt.push_str("## Project best-practices guidelines\n\n");
         prompt.push_str(
             "The following project-specific guidelines take precedence over \
@@ -1222,12 +1372,21 @@ fn parse_best_practices_output(output: &str) -> BestPracticesResult {
         };
     };
 
+    // Only an exact `VERDICT: PASS` passes; `VERDICT: FAIL – would PASS once …`
+    // or anything else unrecognized fails.
     let verdict_line = lines[idx].trim();
-    if verdict_line.contains("PASS") {
+    if verdict_line == "VERDICT: PASS" {
         return BestPracticesResult::Pass;
     }
 
     let mut findings: Vec<BestPracticesFinding> = Vec::new();
+    if !verdict_line.starts_with("VERDICT: FAIL") {
+        findings.push(BestPracticesFinding {
+            message: format!("Unrecognized verdict line: {verdict_line}"),
+            file: None,
+            line: None,
+        });
+    }
 
     // First check if there are items on the same line as VERDICT
     if let Some(after_fail) = verdict_line.strip_prefix("VERDICT: FAIL") {
@@ -1340,7 +1499,8 @@ async fn launch_review_shell(
             extra_path_entries.len()
         );
     }
-    println!("  Exit the shell to continue the review.");
+    println!("  Exit the shell to continue the review; exit non-zero (e.g. `exit 1`) to abort");
+    println!("  it without posting a review or merging.");
     println!();
 
     let status = Command::new(&shell)
@@ -1353,7 +1513,9 @@ async fn launch_review_shell(
         .with_context(|| format!("launch shell '{shell}'"))?;
 
     if !status.success() {
-        warn!("Shell exited with status {}", status);
+        anyhow::bail!(
+            "Review shell exited with {status}; review aborted (no review posted, not merged)"
+        );
     }
 
     println!();
@@ -1371,6 +1533,37 @@ fn last_n_lines(text: &str, n: usize) -> String {
 }
 
 async fn run_git_checked(cwd: &Path, args: &[&str]) -> anyhow::Result<()> {
+    git_stdout(cwd, args).await.map(|_| ())
+}
+
+/// `git fetch <remote> <refspecs>…` (into the refspecs' destinations; never
+/// `FETCH_HEAD`, which concurrent fetches overwrite) with `env` (GitHub App
+/// credentials, when configured).
+async fn git_fetch(
+    cwd: &Path,
+    env: &[(String, String)],
+    remote: &str,
+    refspecs: &[&str],
+) -> anyhow::Result<()> {
+    let refspec_list = refspecs.join(" ");
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(cwd.as_os_str())
+        .args(["fetch", "--no-write-fetch-head", remote])
+        .args(refspecs)
+        .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .output()
+        .await
+        .with_context(|| format!("git fetch {remote} {refspec_list}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!("git fetch {remote} {refspec_list} failed: {stderr}");
+    }
+    Ok(())
+}
+
+/// Run a git command, failing on non-zero exit; returns trimmed stdout.
+async fn git_stdout(cwd: &Path, args: &[&str]) -> anyhow::Result<String> {
     let output = Command::new("git")
         .arg("-C")
         .arg(cwd.as_os_str())
@@ -1384,12 +1577,41 @@ async fn run_git_checked(cwd: &Path, args: &[&str]) -> anyhow::Result<()> {
         anyhow::bail!("git {} failed: {}", args.join(" "), stderr);
     }
 
-    Ok(())
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn entry_point_in_repo_maps_absolute_paths_into_the_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(repo.join("sub")).unwrap();
+        std::fs::write(repo.join("default.nix"), "{}").unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("default.nix"), "{}").unwrap();
+
+        // Absolute path inside the repository → repo-relative.
+        assert_eq!(
+            entry_point_in_repo(&repo.join("default.nix"), &repo, &repo).unwrap(),
+            PathBuf::from("default.nix")
+        );
+        // Relative to a subdirectory cwd.
+        assert_eq!(
+            entry_point_in_repo(Path::new("../default.nix"), &repo.join("sub"), &repo).unwrap(),
+            PathBuf::from("default.nix")
+        );
+        // Missing relative path → taken as repo-relative.
+        assert_eq!(
+            entry_point_in_repo(Path::new("pkgs/top.nix"), &repo, &repo).unwrap(),
+            PathBuf::from("pkgs/top.nix")
+        );
+        // Outside the repository, or absolute and missing → error.
+        assert!(entry_point_in_repo(&outside.path().join("default.nix"), &repo, &repo).is_err());
+        assert!(entry_point_in_repo(Path::new("/nonexistent/default.nix"), &repo, &repo).is_err());
+    }
 
     #[test]
     fn test_review_event_own_pr_is_comment() {
@@ -1552,6 +1774,57 @@ mod tests {
         }];
         let result = attr_paths_from_changed_files(&files, "default.nix");
         assert_eq!(result, vec!["some-lib"]);
+    }
+
+    #[test]
+    fn unmapped_files_lists_files_no_built_package_covers() {
+        let files: Vec<github::GithubPrFile> = [
+            "pkgs/tools/misc/hello/default.nix",
+            "pkgs/tools/misc/hello/fix.patch",
+            "pkgs/by-name/ri/ripgrep/package.nix",
+            ".github/workflows/ci.yml",
+            "pkgs/top-level/all-packages.nix",
+            "flake.nix",
+            "lib/strings.nix",
+        ]
+        .into_iter()
+        .map(|f| github::GithubPrFile {
+            filename: f.to_owned(),
+            status: "modified".to_owned(),
+        })
+        .collect();
+        // `top-level`, `lib` and `workflows` are candidates that don't resolve.
+        let resolved = vec!["hello".to_owned(), "ripgrep".to_owned()];
+        assert_eq!(
+            unmapped_files(&files, "default.nix", &resolved),
+            vec![
+                ".github/workflows/ci.yml",
+                "pkgs/top-level/all-packages.nix",
+                "flake.nix",
+                "lib/strings.nix",
+            ]
+        );
+    }
+
+    #[test]
+    fn best_practices_verdict_must_be_exact() {
+        for (output, pass) in [
+            ("ok\nVERDICT: PASS\n", true),
+            ("ok\n  VERDICT: PASS  \n", true),
+            (
+                "VERDICT: FAIL - would PASS once the license is set\n",
+                false,
+            ),
+            ("VERDICT: PASSED?\n", false),
+            ("VERDICT: probably PASS\n", false),
+        ] {
+            let result = parse_best_practices_output(output);
+            assert_eq!(
+                matches!(result, BestPracticesResult::Pass),
+                pass,
+                "{output:?}"
+            );
+        }
     }
 
     #[test]

@@ -475,19 +475,19 @@ ekapkgs-update review <PR_NUMBER> --repo owner/repo [--tests] [--best-practices]
 **Workflow:**
 
 1. Fetch PR details and changed files from GitHub API
-2. Create an isolated worktree from the current repo
-3. Fetch the PR head and base into private refs (`refs/ekapkgs-review/pr-<N>/{head,base}`, so concurrent reviews never race on `refs/remotes/origin/*`), check the head out as `review/pr-<N>` (never the PR's branch name, which may be a local branch of the user's) and merge the base (must succeed — merge conflicts fail the review). The worktree, branch and refs are removed at the end, also on SIGTERM (and SIGINT outside `--interactive`)
-4. Determine affected attr paths from changed `.nix` files (heuristic: `pkgs/by-name/<shard>/<pname>/` or parent dir name, with dynamic scope discovery for scoped packages — e.g. `postgresql/pkgs/<name>/` auto-resolves to `postgresqlPackages.<name>` via `nix-instantiate` eval)
-5. Validate each candidate attr path exists in the entry point
+2. Create an isolated worktree from the current repo (the entry point `--file` is mapped to a repo-relative path first, `entry_point_in_repo`: an absolute path joined onto the worktree would evaluate the main checkout)
+3. Fetch `refs/pull/N/head` and the base branch from `https://github.com/<owner>/<repo>` (not the checkout's `origin`) in one fetch into private refs (`refs/ekapkgs-review/pr-<N>/{head,base}`, so concurrent reviews never race on `refs/remotes/origin/*`), require the fetched head to be the API's `head.sha`, check it out as `review/pr-<N>` (never the PR's branch name, which may be a local branch of the user's) and merge the base (must succeed — merge conflicts fail the review). The worktree, branch and refs are removed at the end, also on SIGTERM (and SIGINT outside `--interactive`)
+4. Determine affected attr paths from changed files (`file_attr_candidate`; heuristic: `pkgs/by-name/<shard>/<pname>/` or parent dir name, with dynamic scope discovery for scoped packages — e.g. `postgresql/pkgs/<name>/` auto-resolves to `postgresqlPackages.<name>` via `nix-instantiate` eval)
+5. Validate each candidate attr path exists in the entry point. Changed files covered by no validated package (`unmapped_files`: CI workflows, `all-packages.nix`, `lib/`, top-level files) fail the review unless `--allow-unmapped-files`
 6. Build each package with `nix-build` (`--no-out-link`, like every `build_nix_expr` build). Each build, and each `passthru.tests` build, is limited by `--build-timeout` (minutes, default 360, `0` = none; nix-build is killed). A timeout is not the PR's fault, so no review is posted and the command fails
 7. *(if `--tests`)* Build `passthru.tests` for each successfully built package. Results and the approval only say tests passed when some ran (`tests_summary`). Test failures prompt post/edit/skip on a terminal; without one (batch runs) the REQUEST_CHANGES review is posted
 8. *(if `--best-practices`)* Invoke an agent CLI (default: `claude`) with a structured prompt checking for common Nix packaging issues (build input placement, metadata, deprecated patterns, hash format, etc.)
-9. If all checks pass: post APPROVE review and merge the PR
+9. If all checks pass: post APPROVE review and merge the PR, pinned to the reviewed `head.sha` (GitHub refuses the merge if the PR moved)
 10. If any checks fail: post REQUEST_CHANGES review with failure details and exit non-zero
 
 GitHub rejects APPROVE and REQUEST_CHANGES on your own PR (422). When the PR's author is the reviewing identity (`existing_prs::is_token_identity`: the GitHub App's bot, else the `GITHUB_TOKEN` user), both are posted as COMMENT (`review_event`), and the merge or failure goes ahead as usual.
 
-**Agent review:** The `--best-practices` flag spawns a Claude Code (or other agent specified via `--best-practices-agent`) process with `--print --dangerously-skip-permissions`. The agent must end its output with `VERDICT: PASS` or `VERDICT: FAIL` followed by bullet-pointed issues.
+**Agent review:** The `--best-practices` flag spawns a Claude Code (or other agent specified via `--best-practices-agent`) process with `--print --allowedTools Read,Grep,Glob` (no permission bypass, no Bash: it reads attacker-controlled PR content), without our credentials in its environment (`AGENT_SECRET_ENV`), in its own process group (killed on timeout). The project's `.agents/skills/best-practices/SKILL.md` is read from the base commit, never from the PR. Only an exact `VERDICT: PASS` line passes. The agent must end its output with `VERDICT: PASS` or `VERDICT: FAIL` followed by bullet-pointed issues.
 
 **`--repo` format:** Accepts `owner/repo` (assumes GitHub) or full URL `github.com/owner/repo`. Requires `GITHUB_TOKEN` environment variable.
 
