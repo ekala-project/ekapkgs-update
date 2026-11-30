@@ -55,14 +55,8 @@ pub async fn release_checker_service_with_limits(
     // Semaphore to limit concurrent checker tasks (unbounded if not set)
     let semaphore = max_checker_concurrency.map(|n| Arc::new(Semaphore::new(n)));
 
-    // Track (pname, version) pairs that have already been queued for update.
-    // Multiple attr_paths can alias the same underlying package expression
-    // (e.g., python312Packages.foo and python313Packages.foo share the same
-    // source file). Updating one updates all aliases, so only the first needs
-    // to be processed. Using pname+version as the key avoids colliding with
-    // legitimately different versions that share the same file (mkManyVariants).
-    let queued_updates: Arc<Mutex<HashSet<(String, String)>>> =
-        Arc::new(Mutex::new(HashSet::new()));
+    // Track the aliases already queued for update (see `DedupKey`).
+    let queued_updates: Arc<Mutex<HashSet<DedupKey>>> = Arc::new(Mutex::new(HashSet::new()));
 
     let mut error_count = 0;
     let mut skipped_count = 0;
@@ -178,7 +172,7 @@ async fn check_for_update(
     skip_unstable: bool,
     repology_client: &crate::repology::RepologyClient,
     skip_repology: bool,
-    queued_updates: &Mutex<HashSet<(String, String)>>,
+    queued_updates: &Mutex<HashSet<DedupKey>>,
     groups: &RunGroups,
 ) -> anyhow::Result<()> {
     // Extract package metadata
@@ -427,7 +421,8 @@ async fn check_for_update(
                 // The proposal covers this package's aliases too: keep them
                 // from being dispatched as a duplicate PR.
                 if let Some(ref pname) = metadata.pname {
-                    claim_dedup_slot(queued_updates, pname, current_version).await;
+                    let key = DedupKey::new(pname, current_version, &upstream_source);
+                    claim_dedup_slot(queued_updates, key).await;
                 }
                 return Ok(());
             } else {
@@ -447,14 +442,20 @@ async fn check_for_update(
         warn!("{}: Failed to record available update: {}", attr_path, e);
     }
 
-    // Deduplicate by (pname, version): multiple attr_paths can alias the same
-    // underlying package expression (e.g., python312Packages.foo and
-    // python313Packages.foo share one source file). Updating one updates all.
+    // Deduplicate aliases (see `DedupKey`): updating one updates all.
     if let Some(ref pname) = metadata.pname {
+        let key = DedupKey::new(pname, current_version, &upstream_source);
         // An alias proposed in an earlier run (and now in its success
         // backoff, so not checked this run) already covers this update.
         match db
-            .proposed_alias(RUN_REPO, attr_path, pname, current_version, &latest_version)
+            .proposed_alias(
+                RUN_REPO,
+                attr_path,
+                pname,
+                current_version,
+                &latest_version,
+                &upstream_source,
+            )
             .await
         {
             Ok(Some(alias)) => {
@@ -462,13 +463,13 @@ async fn check_for_update(
                     "{}: Skipping - {} already proposed via alias {}",
                     attr_path, latest_version, alias
                 );
-                claim_dedup_slot(queued_updates, pname, current_version).await;
+                claim_dedup_slot(queued_updates, key).await;
                 return Ok(());
             },
             Ok(None) => {},
             Err(e) => warn!("{}: Failed to look up proposed aliases: {:#}", attr_path, e),
         }
-        if !claim_dedup_slot(queued_updates, pname, current_version).await {
+        if !claim_dedup_slot(queued_updates, key).await {
             debug!(
                 "{}: Skipping - update already queued for {} {}",
                 attr_path, pname, current_version
@@ -501,37 +502,68 @@ async fn check_for_update(
     Ok(())
 }
 
-/// Claim the `(pname, version)` dedup slot. Returns `false` when an alias
-/// already holds it (queued for update, or already proposed).
-async fn claim_dedup_slot(
-    queued: &Mutex<HashSet<(String, String)>>,
-    pname: &str,
-    version: &str,
-) -> bool {
-    queued
-        .lock()
-        .await
-        .insert((pname.to_owned(), version.to_owned()))
+/// What makes two attr paths aliases of one package: several attr paths can
+/// share one expression (`python312Packages.foo` and `python313Packages.foo`),
+/// and updating one updates all, so only the first is dispatched. The
+/// version keeps mkManyVariants' variants (one file, several versions)
+/// apart, and the upstream keeps unrelated packages that merely share a
+/// pname and version (`nodePackages.foo` / `python3Packages.foo`) apart.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct DedupKey {
+    pname: String,
+    version: String,
+    upstream: String,
+}
+
+impl DedupKey {
+    fn new(pname: &str, version: &str, upstream: &crate::vcs_sources::UpstreamSource) -> Self {
+        Self {
+            pname: pname.to_owned(),
+            version: version.to_owned(),
+            upstream: format!(
+                "{}:{}:{}",
+                upstream.source_type(),
+                upstream.instance().unwrap_or_default(),
+                upstream.source_key()
+            ),
+        }
+    }
+}
+
+/// Claim an alias dedup slot. Returns `false` when an alias already holds it
+/// (queued for update, or already proposed).
+async fn claim_dedup_slot(queued: &Mutex<HashSet<DedupKey>>, key: DedupKey) -> bool {
+    queued.lock().await.insert(key)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn github(repo: &str) -> crate::vcs_sources::UpstreamSource {
+        crate::vcs_sources::UpstreamSource::GitHub {
+            owner: "o".to_owned(),
+            repo: repo.to_owned(),
+        }
+    }
+
     #[tokio::test]
-    async fn dedup_slot_is_claimed_once_per_pname_and_version() {
+    async fn dedup_slot_is_claimed_once_per_alias() {
         let queued = Mutex::new(HashSet::new());
         let cases = [
-            ("foo", "1.0", true),
-            ("foo", "1.0", false),
-            ("foo", "2.0", true),
-            ("bar", "1.0", true),
+            ("foo", "1.0", "foo", true),
+            ("foo", "1.0", "foo", false),
+            ("foo", "2.0", "foo", true),
+            ("bar", "1.0", "foo", true),
+            // Same pname and version, another project: not an alias.
+            ("foo", "1.0", "foo-js", true),
         ];
-        for (pname, version, expected) in cases {
+        for (pname, version, repo, expected) in cases {
+            let key = DedupKey::new(pname, version, &github(repo));
             assert_eq!(
-                claim_dedup_slot(&queued, pname, version).await,
+                claim_dedup_slot(&queued, key).await,
                 expected,
-                "{pname} {version}"
+                "{pname} {version} {repo}"
             );
         }
     }
@@ -543,19 +575,32 @@ mod tests {
         let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
         sqlx::migrate!("./migrations").run(&pool).await.unwrap();
         let db = Database::from(pool);
-        let info = PackageInfo {
+        let info_for = |upstream: &crate::vcs_sources::UpstreamSource| PackageInfo {
             pname: Some("foo".to_owned()),
+            upstream_type: Some(upstream.source_type().to_owned()),
+            upstream_key: Some(upstream.source_key()),
             ..PackageInfo::default()
         };
+        let info = info_for(&github("foo"));
         for attr in ["python312Packages.foo", "python313Packages.foo"] {
             db.upsert_package_info(RUN_REPO, attr, "1.0", &info)
                 .await
                 .unwrap();
         }
+        // Same pname and version, another project.
+        let other = info_for(&github("foo-js"));
+        db.upsert_package_info(RUN_REPO, "nodePackages.foo", "1.0", &other)
+            .await
+            .unwrap();
         let alias = |attr: &'static str, target: &'static str| {
             let db = db.clone();
+            let upstream = github(if attr.starts_with("node") {
+                "foo-js"
+            } else {
+                "foo"
+            });
             async move {
-                db.proposed_alias(RUN_REPO, attr, "foo", "1.0", target)
+                db.proposed_alias(RUN_REPO, attr, "foo", "1.0", target, &upstream)
                     .await
                     .unwrap()
             }
@@ -569,8 +614,10 @@ mod tests {
             alias("python313Packages.foo", "1.1").await.as_deref(),
             Some("python312Packages.foo")
         );
-        // Not its own alias, and a newer release is a new update.
+        // Not its own alias, not another project's, and a newer release is
+        // a new update.
         assert_eq!(alias("python312Packages.foo", "1.1").await, None);
+        assert_eq!(alias("nodePackages.foo", "1.1").await, None);
         assert_eq!(alias("python313Packages.foo", "1.2").await, None);
     }
 }

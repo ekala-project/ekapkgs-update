@@ -14,6 +14,7 @@ mod github;
 mod gitlab;
 mod groups;
 mod hash_discovery;
+mod host;
 mod http;
 mod init;
 mod llm;

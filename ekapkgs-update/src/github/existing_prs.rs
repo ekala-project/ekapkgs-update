@@ -193,7 +193,7 @@ fn is_author(login: &str, author: &str) -> bool {
 
 /// The version an update title (`<attr>: <old> -> <new>`, see
 /// [`crate::git::update_title`]) proposes for `attr_path`.
-fn proposed_version<'a>(title: &'a str, attr_path: &str) -> Option<&'a str> {
+pub fn proposed_version<'a>(title: &'a str, attr_path: &str) -> Option<&'a str> {
     let rest = title.strip_prefix(attr_path)?.strip_prefix(": ")?;
     let (_, new) = rest.rsplit_once(" -> ")?;
     let new = new.split_whitespace().next()?;

@@ -109,6 +109,18 @@ pub(super) fn entry_point_in_repo(
     })
 }
 
+/// An update that built but rebuilds more than `--max-rebuilds` packages.
+/// It is recorded as a failure at its version (failure backoff), not
+/// skipped: a skip leaves the package `outdated`, and `watch` would build
+/// it again on every poll only to reject it again.
+pub(super) fn rebuild_limit_error(rebuild_count: usize, threshold: usize) -> UpdateError {
+    UpdateError::InfrastructureError {
+        phase: UpdatePhase::PrCreation,
+        component: "max-rebuilds".to_owned(),
+        details: format!("Rebuild count {rebuild_count} exceeds threshold {threshold}"),
+    }
+}
+
 /// Database bookkeeping for one update attempt, shared by worktree and
 /// branch mode: workflow phase rows (via [`PhaseTracker`]), the package's
 /// `updates` row and its failure log.
@@ -164,13 +176,20 @@ impl<'a> Attempt<'a> {
 
     /// Record a successful update (status `proposed`, backoff reset).
     pub(super) async fn record_success(&self, rebuild_count: Option<usize>) {
+        self.record_success_at(rebuild_count, &self.req.new_version)
+            .await;
+    }
+
+    /// [`Self::record_success`], proposing `version` (an open PR reused for
+    /// a newer version than requested proposes that one).
+    async fn record_success_at(&self, rebuild_count: Option<usize>, version: &str) {
         if let Err(e) = self
             .db
             .record_successful_update(
                 self.req.repo(),
                 &self.req.attr_path,
                 &self.req.current_version,
-                &self.req.new_version,
+                version,
                 rebuild_count,
                 Some(self.session_id),
             )
@@ -220,20 +239,21 @@ impl<'a> Attempt<'a> {
     pub(super) async fn record_pr_outcome(
         &self,
         rebuild_count: Option<usize>,
-        pr: anyhow::Result<(String, i64)>,
-    ) -> Result<(String, i64), UpdateResult> {
+        pr: anyhow::Result<ProposedPr>,
+    ) -> Result<ProposedPr, UpdateResult> {
         let attr_path = &self.req.attr_path;
         match pr {
-            Ok((pr_url, pr_number)) => {
-                self.record_success(rebuild_count).await;
+            Ok(pr) => {
+                let version = pr.version.as_deref().unwrap_or(&self.req.new_version);
+                self.record_success_at(rebuild_count, version).await;
                 if let Err(e) = self
                     .db
-                    .record_pr_info(self.req.repo(), attr_path, &pr_url, pr_number)
+                    .record_pr_info(self.req.repo(), attr_path, &pr.url, pr.number)
                     .await
                 {
                     warn!("{}: Failed to record PR info: {}", attr_path, e);
                 }
-                Ok((pr_url, pr_number))
+                Ok(pr)
             },
             Err(e) => {
                 let message = format!("{e:#}");
@@ -671,10 +691,8 @@ pub(super) async fn perform_update(
                                 warn!("{}: Failed to clean up worktree: {}", attr_path, e);
                             }
 
-                            return Ok(UpdateResult::Skipped(format!(
-                                "Rebuild count {} exceeds threshold {}",
-                                analysis.rebuild_count, threshold
-                            )));
+                            let error = rebuild_limit_error(analysis.rebuild_count, threshold);
+                            return Ok(attempt.record_failure(&error, &error.details()).await);
                         }
 
                         Some(analysis)
@@ -744,7 +762,11 @@ pub(super) async fn perform_update(
                         )
                         .await;
                     match attempt.record_pr_outcome(rebuild_count, pr).await {
-                        Ok((pr_url, pr_number)) => {
+                        Ok(ProposedPr {
+                            url: pr_url,
+                            number: pr_number,
+                            ..
+                        }) => {
                             if tests_failed {
                                 info!(
                                     "{}: Created draft PR #{} (passthru.tests failed): {}",
@@ -1450,10 +1472,30 @@ pub(super) fn test_section(test_result: &crate::commands::update::TestResult) ->
     (body, draft)
 }
 
+/// A PR proposing an update.
+#[derive(Debug, Clone)]
+pub(super) struct ProposedPr {
+    pub(super) url: String,
+    pub(super) number: i64,
+    /// The version the PR proposes, when it is not the requested one (an
+    /// open PR for a newer version was reused).
+    pub(super) version: Option<String>,
+}
+
+impl From<(String, i64)> for ProposedPr {
+    fn from((url, number): (String, i64)) -> Self {
+        Self {
+            url,
+            number,
+            version: None,
+        }
+    }
+}
+
 /// Create a pull request for a successful update
 ///
 /// `eval_entry_point` is the worktree's entry point (the updated tree).
-/// Returns the PR URL and number; recording them is up to the caller.
+/// Returns the PR; recording it is up to the caller.
 async fn create_pr_for_update(
     db: &Database,
     repo_name: &str,
@@ -1468,7 +1510,7 @@ async fn create_pr_for_update(
     pr_enhancements: &PrEnhancementsConfig,
     test_result: &crate::commands::update::TestResult,
     components: &[crate::commands::update::ComponentUpdate],
-) -> anyhow::Result<(String, i64)> {
+) -> anyhow::Result<ProposedPr> {
     let github_token = crate::github::auth::token_for(&config.owner, &config.repo).await?;
 
     // A branch pushed to a fork must be addressed as `<fork-owner>:<branch>`.
@@ -1504,7 +1546,7 @@ async fn create_pr_for_update(
                 "{}: PR #{} from {} is already open, reusing it",
                 attr_path, existing.number, branch_name
             );
-            return Ok((existing.html_url, existing.number));
+            return Ok((existing.html_url, existing.number).into());
         },
         Ok(None) => {},
         Err(e) => debug!("{}: open PR lookup failed: {e:#}", attr_path),
@@ -1525,7 +1567,14 @@ async fn create_pr_for_update(
             "{}: open PR #{} ({}) already covers {}, not opening another",
             attr_path, pr.number, pr.title, new_version
         );
-        return Ok((pr.html_url.clone(), pr.number));
+        let version = crate::github::existing_prs::proposed_version(&pr.title, attr_path)
+            .filter(|v| *v != new_version)
+            .map(str::to_owned);
+        return Ok(ProposedPr {
+            url: pr.html_url.clone(),
+            number: pr.number,
+            version,
+        });
     }
     let superseded = existing.superseded_numbers();
 
@@ -1680,7 +1729,7 @@ async fn create_pr_for_update(
     .await?;
 
     // The caller records the PR (`Attempt::record_pr_outcome`).
-    Ok((pr.html_url, pr.number))
+    Ok((pr.html_url, pr.number).into())
 }
 
 /// Prompt user for confirmation before creating a PR (interactive mode)
@@ -1961,7 +2010,7 @@ mod tests {
         let attempt = Attempt::new(&db, &session, &req);
 
         let pr = attempt
-            .record_pr_outcome(Some(3), Ok(("https://pr/7".to_owned(), 7)))
+            .record_pr_outcome(Some(3), Ok(("https://pr/7".to_owned(), 7).into()))
             .await;
         assert!(pr.is_ok());
 
@@ -1971,6 +2020,29 @@ mod tests {
         assert_eq!(
             pr_columns(&db).await,
             (Some("https://pr/7".to_owned()), Some(7))
+        );
+    }
+
+    #[tokio::test]
+    async fn reused_pr_for_a_newer_version_is_recorded_at_that_version() {
+        let db = setup_db().await;
+        let session = db.create_session(SessionMode::Run, None).await.unwrap();
+        let req = request();
+        let attempt = Attempt::new(&db, &session, &req);
+
+        let pr = ProposedPr {
+            url: "https://pr/9".to_owned(),
+            number: 9,
+            version: Some("1.4".to_owned()),
+        };
+        assert!(attempt.record_pr_outcome(None, Ok(pr)).await.is_ok());
+
+        let record = db.get_update_record("", "hello").await.unwrap().unwrap();
+        assert_eq!(record.status, UpdateStatus::Proposed);
+        assert_eq!(record.proposed_version.as_deref(), Some("1.4"));
+        assert_eq!(
+            pr_columns(&db).await,
+            (Some("https://pr/9".to_owned()), Some(9))
         );
     }
 
@@ -1985,7 +2057,7 @@ mod tests {
             let pr = attempt
                 .tracker
                 .run(UpdatePhase::PrCreation, async {
-                    Err::<(String, i64), _>(anyhow::anyhow!("git push failed: rate limited"))
+                    Err::<ProposedPr, _>(anyhow::anyhow!("git push failed: rate limited"))
                 })
                 .await;
             let result = attempt.record_pr_outcome(None, pr).await;

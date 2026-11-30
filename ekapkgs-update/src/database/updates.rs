@@ -436,8 +436,8 @@ impl Database {
         .await
     }
 
-    /// Another attr path of `repo_name` with the same `pname` and
-    /// `current_version` that already has `target` proposed: an alias of the
+    /// Another attr path of `repo_name` with the same `pname`,
+    /// `current_version` and upstream that already has `target` proposed: an alias of the
     /// package (`python312Packages.foo` / `python313Packages.foo`) whose
     /// update covers this one too. Returns its attr path.
     ///
@@ -451,11 +451,14 @@ impl Database {
         pname: &str,
         current_version: &str,
         target: &str,
+        upstream: &crate::vcs_sources::UpstreamSource,
     ) -> Result<Option<String>> {
         sqlx::query_scalar(
             "SELECT attr_path FROM updates
              WHERE repo_name = ? AND attr_path <> ? AND pname = ?
                AND current_version = ? AND proposed_version = ?
+               AND upstream_type IS ? AND upstream_key IS ?
+               AND upstream_instance IS ?
              ORDER BY attr_path LIMIT 1",
         )
         .bind(repo_name)
@@ -463,6 +466,9 @@ impl Database {
         .bind(pname)
         .bind(current_version)
         .bind(target)
+        .bind(upstream.source_type())
+        .bind(upstream.source_key())
+        .bind(upstream.instance())
         .fetch_optional(&self.pool)
         .await
         .with_context(|| format!("look up proposed aliases of {repo_name}:{attr_path}"))
