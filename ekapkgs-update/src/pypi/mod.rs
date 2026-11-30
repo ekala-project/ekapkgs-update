@@ -57,7 +57,7 @@ pub async fn fetch_pypi_releases(pname: &str) -> anyhow::Result<PypiResponse> {
 
     debug!("Fetching PyPI releases from {}", url);
 
-    let client = reqwest::Client::new();
+    let client = crate::http::client();
     let response = client
         .get(&url)
         .header("User-Agent", "ekapkgs-update")
@@ -102,7 +102,7 @@ pub async fn fetch_release_files(pname: &str, version: &str) -> anyhow::Result<V
 
     debug!("Fetching PyPI release files from {}", url);
 
-    let response = reqwest::Client::new()
+    let response = crate::http::client()
         .get(&url)
         .header("User-Agent", "ekapkgs-update")
         .send()
@@ -140,7 +140,7 @@ pub async fn release_is_yanked(pname: &str, version: &str) -> anyhow::Result<boo
 
     debug!("Fetching PyPI release info from {}", url);
 
-    let response = reqwest::Client::new()
+    let response = crate::http::client()
         .get(&url)
         .header("User-Agent", "ekapkgs-update")
         .send()

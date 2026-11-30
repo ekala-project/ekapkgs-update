@@ -203,7 +203,7 @@ async fn fetch_paginated<T: serde::de::DeserializeOwned>(
     token: Option<&str>,
 ) -> anyhow::Result<Vec<T>> {
     const PER_PAGE: usize = 100;
-    let client = Client::new();
+    let client = crate::http::client();
     let mut all = Vec::new();
     for page in 1..=MAX_PAGES {
         let url = format!(
@@ -277,7 +277,7 @@ pub async fn fetch_github_release_by_tag(
 
     debug!("Fetching release for tag from {}", url);
 
-    let client = Client::new();
+    let client = crate::http::client();
     let response = github_request_builder(&client, reqwest::Method::GET, url.as_str(), token)
         .send()
         .await
@@ -335,7 +335,7 @@ pub async fn create_pull_request_with_options(
 
     debug!("Creating PR at {} (draft: {})", url, draft);
 
-    let client = Client::new();
+    let client = crate::http::client();
     let request_body = serde_json::json!({
         "title": title,
         "body": body,
@@ -376,7 +376,7 @@ pub async fn find_open_pull_request(
     token: &str,
 ) -> anyhow::Result<Option<GithubPullRequest>> {
     let url = format!("https://api.github.com/repos/{owner}/{repo}/pulls");
-    let client = Client::new();
+    let client = crate::http::client();
     let response = github_request_builder(&client, reqwest::Method::GET, &url, Some(token))
         .query(&[("head", head), ("state", "open")])
         .send()
@@ -409,7 +409,7 @@ pub async fn update_pull_request(
     token: &str,
 ) -> anyhow::Result<GithubPullRequest> {
     let url = format!("https://api.github.com/repos/{owner}/{repo}/pulls/{pr_number}");
-    let client = Client::new();
+    let client = crate::http::client();
     let response = github_request_builder(&client, reqwest::Method::PATCH, &url, Some(token))
         .json(&serde_json::json!({ "title": title, "body": body }))
         .send()
@@ -441,7 +441,7 @@ pub async fn get_pull_request(
     let url = format!("https://api.github.com/repos/{owner}/{repo}/pulls/{pr_number}");
     debug!("Fetching PR details from {}", url);
 
-    let client = Client::new();
+    let client = crate::http::client();
     let response = github_request_builder(&client, reqwest::Method::GET, &url, token)
         .send()
         .await
@@ -472,7 +472,7 @@ pub async fn get_pull_request_files(
     let url = format!("https://api.github.com/repos/{owner}/{repo}/pulls/{pr_number}/files");
     debug!("Fetching PR files from {}", url);
 
-    let client = Client::new();
+    let client = crate::http::client();
     let mut all_files = Vec::new();
     let mut page = 1u32;
 
@@ -553,7 +553,7 @@ pub async fn create_pull_request_review_with_comments(
         comments.len()
     );
 
-    let client = Client::new();
+    let client = crate::http::client();
     let comments_json: Vec<serde_json::Value> = comments
         .iter()
         .map(|c| {
@@ -608,7 +608,7 @@ pub async fn merge_pull_request(
         pr_number, url, merge_method
     );
 
-    let client = Client::new();
+    let client = crate::http::client();
     // `sha`: GitHub refuses the merge (409) when the PR's head has moved
     // since, so commits pushed after the review are never merged unreviewed.
     let request_body = serde_json::json!({
@@ -646,7 +646,7 @@ pub async fn ensure_fork_exists(owner: &str, repo: &str, token: &str) -> anyhow:
     let url = format!("https://api.github.com/repos/{owner}/{repo}/forks");
     debug!("Ensuring fork exists for {}/{}", owner, repo);
 
-    let client = Client::new();
+    let client = crate::http::client();
     let response = github_request_builder(&client, reqwest::Method::POST, &url, Some(token))
         .json(&serde_json::json!({}))
         .send()

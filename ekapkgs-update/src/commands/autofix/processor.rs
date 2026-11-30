@@ -249,7 +249,7 @@ pub async fn process_queue(
             "{}: LLM response ({} chars): {}",
             item.attr_path,
             response_text.len(),
-            &response_text[..response_text.len().min(200)]
+            crate::text::head(&response_text, 200)
         );
 
         // Parse JSON from response

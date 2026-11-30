@@ -1436,7 +1436,7 @@ pub(super) fn test_section(test_result: &crate::commands::update::TestResult) ->
             );
             // Truncate very long output
             let truncated = if stderr.len() > 4000 {
-                format!("{}...\n\n(truncated)", &stderr[..4000])
+                format!("{}...\n\n(truncated)", crate::text::head(stderr, 4000))
             } else {
                 stderr.clone()
             };

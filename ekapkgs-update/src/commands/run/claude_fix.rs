@@ -298,7 +298,7 @@ pub async fn attempt_claude_fix(
         "{}: Claude response ({} chars): {}",
         attr_path,
         claude_output.len(),
-        &claude_output[..claude_output.len().min(500)]
+        crate::text::head(&claude_output, 500)
     );
 
     // Verify Claude actually changed files before running a (potentially expensive)
@@ -516,7 +516,7 @@ fn truncate_tail(text: &str, max_chars: usize) -> String {
     if text.len() <= max_chars {
         return text.to_owned();
     }
-    let tail = &text[text.len() - max_chars..];
+    let tail = crate::text::tail(text, max_chars);
     match tail.find('\n') {
         Some(idx) => format!("...\n{}", &tail[idx + 1..]),
         None => format!("...{tail}"),

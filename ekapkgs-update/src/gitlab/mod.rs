@@ -184,7 +184,7 @@ async fn fetch_paginated<T: serde::de::DeserializeOwned>(
     const PER_PAGE: usize = 100;
     const MAX_PAGES: u32 = 10;
     let sep = if url.contains('?') { '&' } else { '?' };
-    let client = reqwest::Client::new();
+    let client = crate::http::client();
     let mut all = Vec::new();
     for page in 1..=MAX_PAGES {
         let page_url = format!("{url}{sep}per_page={PER_PAGE}&page={page}");

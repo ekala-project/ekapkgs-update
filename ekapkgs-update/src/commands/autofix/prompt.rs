@@ -282,7 +282,7 @@ fn truncate_log(log: &str, max_chars: usize) -> String {
         return log.to_owned();
     }
 
-    let tail = &log[log.len() - max_chars..];
+    let tail = crate::text::tail(log, max_chars);
     // Find the first newline to avoid cutting mid-line
     match tail.find('\n') {
         Some(idx) => format!("...{}", &tail[idx..]),

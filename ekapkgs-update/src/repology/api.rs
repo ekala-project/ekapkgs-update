@@ -42,15 +42,22 @@ pub struct RepologyClient {
     user_agent: String,
 }
 
+/// Repology asks API clients to identify themselves with a reachable URL.
+const USER_AGENT: &str = concat!(
+    "ekapkgs-update/",
+    env!("CARGO_PKG_VERSION"),
+    " (+https://github.com/ekala-project/ekapkgs-update)"
+);
+
 impl RepologyClient {
     /// Create a new Repology API client
     ///
     /// The client automatically enforces Repology's 1 request/second rate limit.
     pub fn new() -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: crate::http::client(),
             rate_limiter: Arc::new(Mutex::new(RateLimiter::new())),
-            user_agent: "ekapkgs-update (https://github.com/your-org/ekapkgs-update)".to_owned(),
+            user_agent: USER_AGENT.to_owned(),
         }
     }
 

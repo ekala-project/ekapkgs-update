@@ -1281,7 +1281,7 @@ async fn fetch_directory_listing_releases(
 ) -> anyhow::Result<Vec<Release>> {
     use regex::Regex;
 
-    let client = reqwest::Client::new();
+    let client = crate::http::client();
     let response = client
         .get(base_url)
         .header("User-Agent", "ekapkgs-update")

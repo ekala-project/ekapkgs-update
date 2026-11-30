@@ -93,7 +93,7 @@ fn check_store_references(output_name: &str, output_path: &Path) -> Vec<AuditFin
     .into_iter()
     .collect();
 
-    for entry in WalkDir::new(output_path).follow_links(true) {
+    for entry in WalkDir::new(output_path).follow_links(false) {
         let Ok(entry) = entry else { continue };
 
         if !entry.file_type().is_file() {
@@ -153,23 +153,94 @@ fn check_store_references(output_name: &str, output_path: &Path) -> Vec<AuditFin
     findings
 }
 
-/// Check for shared libraries that cannot be found by ldd
+/// Libraries the C library provides: always found through the loading
+/// program's interpreter, which a shared library alone does not name.
+const LIBC_SONAMES: &[&str] = &[
+    "libc.so",
+    "libm.so",
+    "libdl.so",
+    "libpthread.so",
+    "librt.so",
+    "libutil.so",
+    "libresolv.so",
+    "libmvec.so",
+    "ld-linux",
+    "ld64.so",
+    "libanl.so",
+    "libnsl.so",
+];
+
+/// `patchelf <flag> <path>`, trimmed; `None` when it fails (e.g. no
+/// interpreter in a shared library).
+async fn patchelf(flag: &str, path: &Path) -> Option<String> {
+    let output = tokio::process::Command::new("patchelf")
+        .arg(flag)
+        .arg(path)
+        .output()
+        .await
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+/// The `DT_NEEDED` libraries of an ELF file that are found neither in its
+/// RPATH/RUNPATH (`$ORIGIN` expanded) nor next to its interpreter.
+fn unresolved_needed(
+    file: &Path,
+    needed: &[&str],
+    rpath: &str,
+    interpreter: Option<&str>,
+) -> Vec<String> {
+    let origin = file.parent().unwrap_or(Path::new("/"));
+    let origin = origin.to_string_lossy();
+    let mut dirs: Vec<std::path::PathBuf> = rpath
+        .split(':')
+        .filter(|d| !d.is_empty())
+        .map(|d| {
+            d.replace("${ORIGIN}", &origin)
+                .replace("$ORIGIN", &origin)
+                .into()
+        })
+        .collect();
+    if let Some(dir) = interpreter.and_then(|i| Path::new(i).parent()) {
+        dirs.push(dir.to_path_buf());
+    }
+    needed
+        .iter()
+        .filter(|lib| {
+            if lib.contains('/') {
+                return !Path::new(lib).exists();
+            }
+            if interpreter.is_none() && LIBC_SONAMES.iter().any(|s| lib.starts_with(s)) {
+                return false;
+            }
+            !dirs.iter().any(|d| d.join(lib).exists())
+        })
+        .map(|lib| (*lib).to_owned())
+        .collect()
+}
+
+/// Check for shared libraries an ELF file needs that cannot be found.
+///
+/// Resolved from the ELF headers (`patchelf`), never with `ldd`: `ldd` can
+/// run the binary's own interpreter, i.e. code from the package under audit.
+/// Only direct dependencies are checked.
 async fn check_shared_libs(output_name: &str, output_path: &Path) -> Vec<AuditFinding> {
     let mut findings = Vec::new();
 
-    // Check if ldd is available
-    let ldd_available = tokio::process::Command::new("ldd")
+    let patchelf_available = tokio::process::Command::new("patchelf")
         .arg("--version")
         .output()
         .await
         .is_ok();
-
-    if !ldd_available {
-        debug!("ldd not available, skipping shared library check");
+    if !patchelf_available {
+        debug!("patchelf not available, skipping shared library check");
         return findings;
     }
 
-    for entry in WalkDir::new(output_path).follow_links(true) {
+    for entry in WalkDir::new(output_path).follow_links(false) {
         let Ok(entry) = entry else { continue };
 
         if !entry.file_type().is_file() {
@@ -181,25 +252,28 @@ async fn check_shared_libs(output_name: &str, output_path: &Path) -> Vec<AuditFi
             continue;
         }
 
-        let Ok(output) = tokio::process::Command::new("ldd").arg(path).output().await else {
+        let Some(needed) = patchelf("--print-needed", path).await else {
             continue;
         };
+        let rpath = patchelf("--print-rpath", path).await.unwrap_or_default();
+        let interpreter = patchelf("--print-interpreter", path).await;
+        let needed: Vec<&str> = needed
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
 
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        for line in stdout.lines() {
-            if line.contains("not found") {
-                let lib_name = line.split_whitespace().next().unwrap_or("<unknown>");
-                let relative = path.strip_prefix(output_path).unwrap_or(path);
-                findings.push(AuditFinding {
-                    severity: Severity::Error,
-                    category: CheckCategory::BrokenReferences,
-                    check_name: "missing_shared_lib".to_owned(),
-                    message: format!("Shared library not found: {lib_name}"),
-                    output_name: output_name.to_owned(),
-                    file_path: to_utf8(relative),
-                    details: Some(line.trim().to_owned()),
-                });
-            }
+        let relative = path.strip_prefix(output_path).unwrap_or(path);
+        for lib_name in unresolved_needed(path, &needed, &rpath, interpreter.as_deref()) {
+            findings.push(AuditFinding {
+                severity: Severity::Error,
+                category: CheckCategory::BrokenReferences,
+                check_name: "missing_shared_lib".to_owned(),
+                message: format!("Shared library not found: {lib_name}"),
+                output_name: output_name.to_owned(),
+                file_path: to_utf8(relative),
+                details: Some(format!("{lib_name} => not found (RUNPATH: {rpath})")),
+            });
         }
     }
 
@@ -259,12 +333,13 @@ fn check_layout(output_name: &str, output_path: &Path) -> Vec<AuditFinding> {
         return findings;
     }
 
-    // Check for files-only output (no regular files anywhere)
+    // Check for files-only output (no regular files anywhere). Symlinks
+    // count: a `symlinkJoin` output holds nothing else.
     let has_files = WalkDir::new(output_path)
-        .follow_links(true)
+        .follow_links(false)
         .into_iter()
         .filter_map(Result::ok)
-        .any(|e| e.file_type().is_file());
+        .any(|e| e.file_type().is_file() || e.file_type().is_symlink());
 
     if !has_files {
         findings.push(AuditFinding {
@@ -304,7 +379,7 @@ fn check_misplaced_executables(output_name: &str, output_path: &Path) -> Vec<Aud
 
     let exec_dirs: HashSet<&str> = ["bin", "sbin", "libexec"].into_iter().collect();
 
-    for entry in WalkDir::new(output_path).follow_links(true) {
+    for entry in WalkDir::new(output_path).follow_links(false) {
         let Ok(entry) = entry else { continue };
 
         if !entry.file_type().is_file() {
@@ -376,7 +451,7 @@ async fn check_rpaths(output_name: &str, output_path: &Path) -> Vec<AuditFinding
         return findings;
     }
 
-    for entry in WalkDir::new(output_path).follow_links(true) {
+    for entry in WalkDir::new(output_path).follow_links(false) {
         let Ok(entry) = entry else { continue };
 
         if !entry.file_type().is_file() {
@@ -457,7 +532,7 @@ async fn check_rpaths(output_name: &str, output_path: &Path) -> Vec<AuditFinding
 fn check_shebangs(output_name: &str, output_path: &Path) -> Vec<AuditFinding> {
     let mut findings = Vec::new();
 
-    for entry in WalkDir::new(output_path).follow_links(true) {
+    for entry in WalkDir::new(output_path).follow_links(false) {
         let Ok(entry) = entry else { continue };
 
         if !entry.file_type().is_file() {
@@ -551,7 +626,7 @@ fn check_fhs_references(output_name: &str, output_path: &Path) -> Vec<AuditFindi
             .into_iter()
             .collect();
 
-    for entry in WalkDir::new(output_path).follow_links(true) {
+    for entry in WalkDir::new(output_path).follow_links(false) {
         let Ok(entry) = entry else { continue };
 
         if !entry.file_type().is_file() {
@@ -666,7 +741,7 @@ fn check_pkg_config(output_name: &str, output_path: &Path) -> Vec<AuditFinding> 
         "infodir",
     ];
 
-    for entry in WalkDir::new(output_path).follow_links(true) {
+    for entry in WalkDir::new(output_path).follow_links(false) {
         let Ok(entry) = entry else { continue };
 
         if !entry.file_type().is_file() {
@@ -987,7 +1062,7 @@ fn check_security_issues(output_name: &str, output_path: &Path) -> Vec<AuditFind
         .into_iter()
         .collect();
 
-    for entry in WalkDir::new(output_path).follow_links(true) {
+    for entry in WalkDir::new(output_path).follow_links(false) {
         let Ok(entry) = entry else { continue };
         let path = entry.path();
         let Ok(metadata) = entry.metadata() else {
@@ -1391,6 +1466,42 @@ pub async fn run_audit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unresolved_needed_follows_runpath_origin_and_interpreter() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for dir in ["out/bin", "out/lib", "glibc/lib", "dep/lib"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        for lib in [
+            "out/lib/libown.so",
+            "glibc/lib/libc.so.6",
+            "dep/lib/libdep.so.1",
+        ] {
+            std::fs::write(root.join(lib), "").unwrap();
+        }
+        let bin = root.join("out/bin/prog");
+        let lib = root.join("out/lib/libown.so");
+        let interp = root.join("glibc/lib/ld-linux-x86-64.so.2");
+        let interp = interp.to_str().unwrap();
+        let rpath = format!("$ORIGIN/../lib:{}", root.join("dep/lib").display());
+        let needed = ["libown.so", "libdep.so.1", "libc.so.6", "libgone.so.3"];
+
+        assert_eq!(
+            unresolved_needed(&bin, &needed, &rpath, Some(interp)),
+            ["libgone.so.3"]
+        );
+        // Without the interpreter (a library), libc comes from the program
+        // that loads it.
+        assert_eq!(
+            unresolved_needed(&lib, &["libc.so.6", "libdep.so.1"], "", None),
+            ["libdep.so.1"]
+        );
+        // A needed entry with a slash is a path.
+        let absolute = root.join("dep/lib/libdep.so.1");
+        assert!(unresolved_needed(&bin, &[absolute.to_str().unwrap()], "", None).is_empty());
+    }
 
     #[test]
     fn test_is_elf_non_existent() {
