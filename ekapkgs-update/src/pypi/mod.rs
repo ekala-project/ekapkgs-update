@@ -66,7 +66,7 @@ pub async fn fetch_pypi_releases(pname: &str) -> anyhow::Result<PypiResponse> {
         .with_context(|| format!("GET {url}"))?;
 
     if !response.status().is_success() {
-        return Err(HttpStatusError::new("PyPI API request", response.status()).into());
+        return Err(HttpStatusError::from_response("PyPI API request", &response).into());
     }
 
     let pypi_response: PypiResponse = response
@@ -110,7 +110,7 @@ pub async fn fetch_release_files(pname: &str, version: &str) -> anyhow::Result<V
         .with_context(|| format!("GET {url}"))?;
 
     if !response.status().is_success() {
-        return Err(HttpStatusError::new("PyPI API request", response.status()).into());
+        return Err(HttpStatusError::from_response("PyPI API request", &response).into());
     }
 
     let release: PypiReleaseResponse = response
@@ -148,7 +148,7 @@ pub async fn release_is_yanked(pname: &str, version: &str) -> anyhow::Result<boo
         .with_context(|| format!("GET {url}"))?;
 
     if !response.status().is_success() {
-        return Err(HttpStatusError::new("PyPI API request", response.status()).into());
+        return Err(HttpStatusError::from_response("PyPI API request", &response).into());
     }
 
     let release: PypiReleaseInfoResponse = response

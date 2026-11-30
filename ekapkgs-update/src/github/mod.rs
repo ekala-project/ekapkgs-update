@@ -216,7 +216,7 @@ async fn fetch_paginated<T: serde::de::DeserializeOwned>(
             .await
             .with_context(|| format!("GET {url}"))?;
         if !response.status().is_success() {
-            return Err(HttpStatusError::new(what, response.status()).into());
+            return Err(HttpStatusError::from_response(what, &response).into());
         }
         let items: Vec<T> = response
             .json()
@@ -287,7 +287,7 @@ pub async fn fetch_github_release_by_tag(
         return Ok(None);
     }
     if !response.status().is_success() {
-        return Err(HttpStatusError::new("GitHub release API request", response.status()).into());
+        return Err(HttpStatusError::from_response("GitHub release API request", &response).into());
     }
     let release: GithubRelease = response
         .json()

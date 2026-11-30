@@ -3,7 +3,10 @@
 //!
 //! Every delivery is checked against the webhook secret
 //! (`X-Hub-Signature-256`) and recorded in `webhook_deliveries` by its
-//! `X-GitHub-Delivery` id, so a redelivery is not processed twice. Handling
+//! `X-GitHub-Delivery` id and its signature, so neither a redelivery nor a
+//! captured body replayed under a new id is processed twice. A delivery
+//! that could not be acted on is forgotten again (answered 500), so a manual
+//! redelivery is handled. Handling
 //! is quick and answered well within GitHub's 10 second limit:
 //!
 //! - a push to a watched repo's base branch, or a merged PR, asks the head
@@ -20,7 +23,7 @@ use std::sync::Arc;
 use anyhow::Context;
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::post;
 use tokio::sync::mpsc;
@@ -32,6 +35,8 @@ use crate::github::webhook::{WebhookEvent, parse_event, payload_action, verify_s
 
 /// Path the endpoint is served at.
 pub const WEBHOOK_PATH: &str = "/github/webhook";
+/// GitHub's maximum webhook payload size.
+const MAX_PAYLOAD_BYTES: usize = 25 * 1024 * 1024;
 /// Webhook deliveries are kept this long.
 const DELIVERY_RETENTION_DAYS: i64 = 7;
 
@@ -59,97 +64,126 @@ impl WebhookState {
         }
     }
 
-    /// Act on one (new, authenticated) delivery; returns a one-line outcome
-    /// and whether anything was done.
-    async fn handle(&self, event: WebhookEvent) -> (bool, String) {
+    /// Act on one (new, authenticated) delivery. Several watched repos can
+    /// share an upstream (other entry points or forks): each is acted on.
+    async fn handle(&self, event: WebhookEvent) -> Handled {
         let repository = event.repository().map(str::to_owned);
-        let repo = repository.as_deref().and_then(|r| self.repo_for(r));
-        match (event, repo) {
-            (WebhookEvent::Ping, _) => (false, "pong".to_owned()),
-            (WebhookEvent::Ignored(why), _) => (false, format!("ignored: {why}")),
-            (_, None) => (
-                false,
-                format!(
+        let repos = repository
+            .as_deref()
+            .map(|r| self.repos_for(r))
+            .unwrap_or_default();
+        match event {
+            WebhookEvent::Ping => return Handled::Ignored("pong".to_owned()),
+            WebhookEvent::Ignored(why) => return Handled::Ignored(format!("ignored: {why}")),
+            _ if repos.is_empty() => {
+                return Handled::Ignored(format!(
                     "ignored: {} is not a watched repository",
                     repository.unwrap_or_default()
-                ),
-            ),
-            (WebhookEvent::Push { branch, .. }, Some(repo)) => {
+                ));
+            },
+            _ => {},
+        }
+        let mut acted = Vec::new();
+        let mut ignored = Vec::new();
+        let mut failed = Vec::new();
+        for repo in repos {
+            match self.handle_for(&event, repo).await {
+                Handled::Acted(o) => acted.push(o),
+                Handled::Ignored(o) => ignored.push(o),
+                Handled::Failed(o) => failed.push(o),
+            }
+        }
+        if !failed.is_empty() {
+            failed.extend(acted);
+            Handled::Failed(failed.join("; "))
+        } else if !acted.is_empty() {
+            Handled::Acted(acted.join("; "))
+        } else {
+            Handled::Ignored(ignored.join("; "))
+        }
+    }
+
+    /// [`Self::handle`] for one watched repo.
+    async fn handle_for(&self, event: &WebhookEvent, repo: &ResolvedRepo) -> Handled {
+        match *event {
+            WebhookEvent::Ping | WebhookEvent::Ignored(_) => Handled::Ignored(String::new()),
+            WebhookEvent::Push { ref branch, .. } => {
                 let base = repo.pr_config.as_ref().map(|c| c.base_branch.as_str());
                 if base == Some(branch.as_str()) {
-                    self.trigger(repo);
-                    (true, format!("push to {branch}: checking {}", repo.label()))
+                    self.trigger(repo, format!("push to {branch}: checking {}", repo.label()))
                 } else {
-                    (false, format!("ignored: push to {branch}"))
+                    Handled::Ignored(format!("ignored: push to {branch}"))
                 }
             },
-            (
-                WebhookEvent::PullRequestClosed {
-                    number,
-                    merged: true,
-                    ..
+            WebhookEvent::PullRequestClosed {
+                number,
+                merged: true,
+                ..
+            } => self.trigger(
+                repo,
+                format!("PR #{number} merged: checking {}", repo.label()),
+            ),
+            WebhookEvent::PullRequestClosed {
+                number,
+                merged: false,
+                ..
+            } => match self.db.record_pr_closed(&repo.name, number).await {
+                Ok(withdrawn) if withdrawn.is_empty() => {
+                    Handled::Ignored(format!("PR #{number} closed: not a pending proposal"))
                 },
-                Some(repo),
-            ) => {
-                self.trigger(repo);
-                (
-                    true,
-                    format!("PR #{number} merged: checking {}", repo.label()),
-                )
-            },
-            (
-                WebhookEvent::PullRequestClosed {
-                    number,
-                    merged: false,
-                    ..
-                },
-                Some(repo),
-            ) => match self.db.record_pr_closed(&repo.name, number).await {
-                Ok(withdrawn) if withdrawn.is_empty() => (
-                    false,
-                    format!("PR #{number} closed: not a pending proposal"),
-                ),
                 Ok(withdrawn) => {
                     let list = withdrawn
                         .iter()
                         .map(|(attr_path, version)| format!("{attr_path} {version}"))
                         .collect::<Vec<_>>()
                         .join(", ");
-                    (
-                        true,
-                        format!(
-                            "PR #{number} closed: withdrew {list} (retried after the failure \
-                             backoff)"
-                        ),
-                    )
+                    Handled::Acted(format!(
+                        "PR #{number} closed: withdrew {list} (retried after the failure backoff)"
+                    ))
                 },
-                Err(e) => (false, format!("PR #{number} closed: {e:#}")),
+                Err(e) => Handled::Failed(format!("PR #{number} closed: {e:#}")),
             },
         }
     }
 
-    /// The watched repo whose upstream is `full_name` (`owner/name`).
-    fn repo_for(&self, full_name: &str) -> Option<&ResolvedRepo> {
-        self.repos.iter().find(|r| {
-            r.pr_config
-                .as_ref()
-                .is_some_and(|c| format!("{}/{}", c.owner, c.repo).eq_ignore_ascii_case(full_name))
-        })
+    /// The watched repos whose upstream is `full_name` (`owner/name`).
+    fn repos_for(&self, full_name: &str) -> Vec<&ResolvedRepo> {
+        self.repos
+            .iter()
+            .filter(|r| {
+                r.pr_config.as_ref().is_some_and(|c| {
+                    format!("{}/{}", c.owner, c.repo).eq_ignore_ascii_case(full_name)
+                })
+            })
+            .collect()
     }
 
-    fn trigger(&self, repo: &ResolvedRepo) {
+    fn trigger(&self, repo: &ResolvedRepo, outcome: String) -> Handled {
         if self.triggers.send(repo.name.clone()).is_err() {
             warn!(
                 "[{}] Head watcher is not running; webhook not acted on",
                 repo.label()
             );
+            return Handled::Failed(format!("{outcome}: head watcher is not running"));
         }
+        Handled::Acted(outcome)
     }
+}
+
+/// What was done with a delivery (a one-line outcome each).
+enum Handled {
+    Acted(String),
+    Ignored(String),
+    /// Not done: the delivery is forgotten, so a redelivery is handled.
+    Failed(String),
 }
 
 pub(super) fn router(state: WebhookState) -> Router {
     Router::new()
         .route(WEBHOOK_PATH, post(receive))
+        // GitHub caps payloads at 25 MB (axum's default limit is 2 MB, which
+        // a large push exceeds).
+        .layer(DefaultBodyLimit::max(MAX_PAYLOAD_BYTES))
         .with_state(state)
 }
 
@@ -175,7 +209,8 @@ async fn receive(
     body: Bytes,
 ) -> (StatusCode, String) {
     let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
-    if !verify_signature(&state.secret, &body, header("x-hub-signature-256")) {
+    let signature = header("x-hub-signature-256");
+    if !verify_signature(&state.secret, &body, signature) {
         warn!("Rejected a webhook delivery with a missing or invalid signature");
         return (StatusCode::UNAUTHORIZED, "invalid signature".to_owned());
     }
@@ -204,6 +239,9 @@ async fn receive(
             event,
             payload_action(&body).as_deref(),
             parsed.repository(),
+            // Checked above. The delivery id is not signed: a captured body
+            // replayed under a new id has the same signature.
+            signature.unwrap_or_default(),
         )
         .await
     {
@@ -216,12 +254,23 @@ async fn receive(
         Err(e) => warn!("Webhook {event} {delivery}: not recorded: {e:#}"),
     }
 
-    let (acted, outcome) = state.handle(parsed).await;
-    if acted {
-        info!("Webhook {event} {delivery}: {outcome}");
-    } else {
-        debug!("Webhook {event} {delivery}: {outcome}");
-    }
+    let (status, outcome) = match state.handle(parsed).await {
+        Handled::Acted(outcome) => {
+            info!("Webhook {event} {delivery}: {outcome}");
+            (StatusCode::ACCEPTED, outcome)
+        },
+        Handled::Ignored(outcome) => {
+            debug!("Webhook {event} {delivery}: {outcome}");
+            (StatusCode::OK, outcome)
+        },
+        Handled::Failed(outcome) => {
+            warn!("Webhook {event} {delivery}: {outcome}");
+            if let Err(e) = state.db.forget_webhook_delivery(delivery).await {
+                warn!("Webhook {delivery}: could not forget the failed delivery: {e:#}");
+            }
+            return (StatusCode::INTERNAL_SERVER_ERROR, outcome);
+        },
+    };
     if let Err(e) = state.db.set_webhook_outcome(delivery, &outcome).await {
         debug!("Webhook {delivery}: outcome not recorded: {e:#}");
     }
@@ -232,11 +281,6 @@ async fn receive(
     {
         debug!("Failed to prune webhook deliveries: {e:#}");
     }
-    let status = if acted {
-        StatusCode::ACCEPTED
-    } else {
-        StatusCode::OK
-    };
     (status, outcome)
 }
 
@@ -255,11 +299,16 @@ mod tests {
     const SECRET: &[u8] = b"s3cret";
 
     async fn setup() -> (Router, Database, mpsc::UnboundedReceiver<String>) {
+        setup_with(&["corepkgs"]).await
+    }
+
+    /// Watched repos named `names`, all with the corepkgs upstream.
+    async fn setup_with(names: &[&str]) -> (Router, Database, mpsc::UnboundedReceiver<String>) {
         let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
         sqlx::migrate!("./migrations").run(&pool).await.unwrap();
         let db = Database::from(pool);
-        let repo = ResolvedRepo {
-            name: "corepkgs".into(),
+        let repos = names.iter().map(|name| ResolvedRepo {
+            name: (*name).into(),
             enumerate_entry_point: "/r/default.nix".into(),
             select: None,
             eval_entry_point: "/r/default.nix".into(),
@@ -272,9 +321,9 @@ mod tests {
             fork: "origin".into(),
             upstream_url: Some("https://github.com/ekala-project/corepkgs".into()),
             managed: true,
-        };
+        });
         let (tx, rx) = mpsc::unbounded_channel();
-        let state = WebhookState::new(SECRET.to_vec(), db.clone(), Arc::new(vec![repo]), tx);
+        let state = WebhookState::new(SECRET.to_vec(), db.clone(), Arc::new(repos.collect()), tx);
         (router(state), db, rx)
     }
 
@@ -471,10 +520,72 @@ mod tests {
         assert_eq!(record.failure_count, 1);
         assert_eq!(record.last_error.as_deref(), Some("build"));
 
-        // Unknown or already handled PRs change nothing.
-        let (status, outcome) = signed(&app, "pull_request", "d3", &pr_closed(302, false)).await;
+        // Unknown or already handled PRs change nothing (the same PR closed
+        // again: a reopened PR has another body).
+        let again = pr_closed(302, false).replace("\"closed\"", "\"closed\" ");
+        let (status, outcome) = signed(&app, "pull_request", "d3", &again).await;
         assert_eq!(status, StatusCode::OK, "{outcome}");
+        assert!(outcome.contains("not a pending proposal"), "{outcome}");
         let (status, _) = signed(&app, "pull_request", "d4", &pr_closed(999, false)).await;
         assert_eq!(status, StatusCode::OK);
+    }
+
+    /// The delivery id is not signed: the same body under a new id is a
+    /// replay, not a new event.
+    #[tokio::test]
+    async fn replayed_bodies_are_not_acted_on() {
+        let (app, _db, mut rx) = setup().await;
+        let body = push("ekala-project/corepkgs", "refs/heads/master");
+        let (status, _) = signed(&app, "push", "d1", &body).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let (status, outcome) = signed(&app, "push", "forged-id", &body).await;
+        assert_eq!(
+            (status, outcome.as_str()),
+            (StatusCode::OK, "duplicate delivery")
+        );
+        assert_eq!(rx.try_recv().unwrap(), "corepkgs");
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn every_repo_of_the_upstream_is_acted_on() {
+        let (app, _db, mut rx) = setup_with(&["corepkgs", "corepkgs-darwin"]).await;
+        let body = push("ekala-project/corepkgs", "refs/heads/master");
+        let (status, outcome) = signed(&app, "push", "d1", &body).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{outcome}");
+        assert_eq!(rx.try_recv().unwrap(), "corepkgs");
+        assert_eq!(rx.try_recv().unwrap(), "corepkgs-darwin");
+    }
+
+    /// A delivery that could not be acted on is forgotten, so a manual
+    /// redelivery (same id and body) is handled.
+    #[tokio::test]
+    async fn failed_deliveries_can_be_redelivered() {
+        let (app, db, rx) = setup().await;
+        drop(rx);
+        let body = push("ekala-project/corepkgs", "refs/heads/master");
+        let (status, outcome) = signed(&app, "push", "d1", &body).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{outcome}");
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM webhook_deliveries")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+        let (status, outcome) = signed(&app, "push", "d1", &body).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{outcome}");
+    }
+
+    /// GitHub sends payloads of up to 25 MB; axum's default limit is 2 MB.
+    #[tokio::test]
+    async fn large_payloads_are_accepted() {
+        let (app, _db, mut rx) = setup().await;
+        let padding = "x".repeat(3 * 1024 * 1024);
+        let body = format!(
+            r#"{{"ref":"refs/heads/master","deleted":false,"padding":"{padding}",
+               "repository":{{"full_name":"ekala-project/corepkgs"}}}}"#
+        );
+        let (status, outcome) = signed(&app, "push", "d1", &body).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{outcome}");
+        assert_eq!(rx.try_recv().unwrap(), "corepkgs");
     }
 }

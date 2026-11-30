@@ -14,11 +14,35 @@ pub struct HttpStatusError {
     /// What was requested, e.g. `"GitHub tags API request"`.
     pub request: &'static str,
     pub status: StatusCode,
+    /// The response says the client is throttled: 429, or a 403 carrying
+    /// rate-limit headers (GitHub answers an exhausted rate limit with 403
+    /// and `x-ratelimit-remaining: 0`, a secondary limit with `retry-after`).
+    rate_limited: bool,
 }
 
 impl HttpStatusError {
+    /// A status without response headers: only 429 counts as a rate limit.
     pub fn new(request: &'static str, status: StatusCode) -> Self {
-        Self { request, status }
+        Self {
+            request,
+            status,
+            rate_limited: status == StatusCode::TOO_MANY_REQUESTS,
+        }
+    }
+
+    /// The status of `response`, with its rate-limit headers taken into
+    /// account (a plain 403 is a permission error, not throttling).
+    pub fn from_response(request: &'static str, response: &reqwest::Response) -> Self {
+        let status = response.status();
+        let headers = response.headers();
+        let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+        let throttled_403 = status == StatusCode::FORBIDDEN
+            && (header("x-ratelimit-remaining") == Some("0") || header("retry-after").is_some());
+        Self {
+            request,
+            status,
+            rate_limited: status == StatusCode::TOO_MANY_REQUESTS || throttled_403,
+        }
     }
 
     /// The project does not exist at the requested location.
@@ -26,13 +50,9 @@ impl HttpStatusError {
         matches!(self.status, StatusCode::NOT_FOUND | StatusCode::GONE)
     }
 
-    /// The platform is throttling us (429, or 403, which GitHub answers when
-    /// the API rate limit is exhausted).
+    /// The platform is throttling us (see [`Self::from_response`]).
     pub fn is_rate_limited(&self) -> bool {
-        matches!(
-            self.status,
-            StatusCode::TOO_MANY_REQUESTS | StatusCode::FORBIDDEN
-        )
+        self.rate_limited
     }
 
     /// The first `HttpStatusError` in an error's chain.
@@ -71,10 +91,7 @@ mod tests {
             assert_eq!(found.is_not_found(), not_found, "{status}");
             assert_eq!(
                 found.is_rate_limited(),
-                matches!(
-                    status,
-                    StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS
-                ),
+                status == StatusCode::TOO_MANY_REQUESTS,
                 "{status}"
             );
         }
@@ -83,5 +100,28 @@ mod tests {
             HttpStatusError::new("PyPI API request", StatusCode::NOT_FOUND).to_string(),
             "PyPI API request failed with status: 404 Not Found"
         );
+    }
+
+    #[test]
+    fn rate_limits_from_response_headers() {
+        let response = |status: u16, headers: &[(&str, &str)]| {
+            let mut builder = axum::http::Response::builder().status(status);
+            for (name, value) in headers {
+                builder = builder.header(*name, *value);
+            }
+            reqwest::Response::from(builder.body("").unwrap())
+        };
+        for (status, headers, limited) in [
+            (429, &[][..], true),
+            (403, &[("x-ratelimit-remaining", "0")][..], true),
+            (403, &[("retry-after", "60")][..], true),
+            // A plain 403 (private repository, blocked token) is not throttling.
+            (403, &[("x-ratelimit-remaining", "4999")][..], false),
+            (403, &[][..], false),
+            (404, &[("x-ratelimit-remaining", "0")][..], false),
+        ] {
+            let err = HttpStatusError::from_response("req", &response(status, headers));
+            assert_eq!(err.is_rate_limited(), limited, "{status} {headers:?}");
+        }
     }
 }

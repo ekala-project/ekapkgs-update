@@ -199,7 +199,7 @@ async fn fetch_paginated<T: serde::de::DeserializeOwned>(
             .await
             .with_context(|| format!("GET {page_url}"))?;
         if !response.status().is_success() {
-            return Err(HttpStatusError::new(what, response.status()).into());
+            return Err(HttpStatusError::from_response(what, &response).into());
         }
         let items: Vec<T> = response
             .json()

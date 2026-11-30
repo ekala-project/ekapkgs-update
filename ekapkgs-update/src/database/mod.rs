@@ -443,12 +443,15 @@ impl Database {
     /// With `prune`, the repo's entries not in `entries` are deleted too
     /// (packages that disappeared), making this an atomic replacement.
     /// Without it, they are kept: the indexer passes `false` when the
-    /// evaluation looks incomplete. Returns the number of entries pruned.
+    /// evaluation looks incomplete. Rows of the attr paths in `keep` survive
+    /// pruning: packages that failed to evaluate this time are broken, not
+    /// gone. Returns the number of entries pruned.
     pub async fn replace_upstream_index(
         &self,
         repo_name: &str,
         entries: &[NewUpstreamIndexEntry],
         prune: bool,
+        keep: &[String],
     ) -> Result<u64> {
         let now = Utc::now().to_rfc3339();
         let mut tx = self
@@ -497,6 +500,18 @@ impl Database {
         }
 
         let pruned = if prune {
+            for attr_path in keep {
+                sqlx::query(
+                    "UPDATE upstream_index SET indexed_at = ? \
+                     WHERE repo_name = ? AND attr_path = ?",
+                )
+                .bind(&now)
+                .bind(repo_name)
+                .bind(attr_path)
+                .execute(&mut *tx)
+                .await
+                .with_context(|| format!("keep upstream_index entry {attr_path}"))?;
+            }
             let pruned =
                 sqlx::query("DELETE FROM upstream_index WHERE repo_name = ? AND indexed_at != ?")
                     .bind(repo_name)

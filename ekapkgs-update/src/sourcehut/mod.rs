@@ -168,17 +168,13 @@ pub async fn fetch_sourcehut_tags(
             .send()
             .await
             .with_context(|| format!("POST {url}"))?;
-        let status = response.status();
-        if !status.is_success() {
+        if !response.status().is_success() {
+            let error = HttpStatusError::from_response("SourceHut GraphQL API request", &response);
             let error_text = response
                 .text()
                 .await
                 .unwrap_or_else(|_| String::from("(unable to read response)"));
-            return Err(anyhow::Error::new(HttpStatusError::new(
-                "SourceHut GraphQL API request",
-                status,
-            ))
-            .context(error_text));
+            return Err(anyhow::Error::new(error).context(error_text));
         }
 
         let body: GraphqlResponse = response

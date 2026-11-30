@@ -1290,7 +1290,7 @@ async fn fetch_directory_listing_releases(
         .with_context(|| format!("GET {base_url}"))?;
 
     if !response.status().is_success() {
-        return Err(HttpStatusError::new("Directory listing request", response.status()).into());
+        return Err(HttpStatusError::from_response("Directory listing request", &response).into());
     }
 
     let body = response.text().await?;

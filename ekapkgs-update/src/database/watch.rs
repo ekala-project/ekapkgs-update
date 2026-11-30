@@ -363,28 +363,43 @@ impl Database {
     }
 
     /// Record a webhook delivery. Returns `false` when it was already
-    /// recorded (a redelivery), in which case it must not be processed again.
+    /// recorded (a redelivery, or the same signed body replayed under another
+    /// delivery id), in which case it must not be processed again.
     pub async fn record_webhook_delivery(
         &self,
         delivery_id: &str,
         event: &str,
         action: Option<&str>,
         repository: Option<&str>,
+        signature: &str,
     ) -> Result<bool> {
         let inserted = sqlx::query(
             "INSERT OR IGNORE INTO webhook_deliveries \
-             (delivery_id, event, action, repository, received_at) VALUES (?, ?, ?, ?, ?)",
+             (delivery_id, event, action, repository, received_at, signature) \
+             VALUES (?, ?, ?, ?, ?, ?)",
         )
         .bind(delivery_id)
         .bind(event)
         .bind(action)
         .bind(repository)
         .bind(Utc::now().to_rfc3339())
+        .bind(signature)
         .execute(&self.pool)
         .await
         .context("record webhook delivery")?
         .rows_affected();
         Ok(inserted == 1)
+    }
+
+    /// Forget a webhook delivery that could not be acted on, so a
+    /// redelivery is handled.
+    pub async fn forget_webhook_delivery(&self, delivery_id: &str) -> Result<()> {
+        sqlx::query("DELETE FROM webhook_deliveries WHERE delivery_id = ?")
+            .bind(delivery_id)
+            .execute(&self.pool)
+            .await
+            .context("forget webhook delivery")?;
+        Ok(())
     }
 
     /// Record what was done with a webhook delivery.
