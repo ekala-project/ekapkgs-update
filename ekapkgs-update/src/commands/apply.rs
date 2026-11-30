@@ -11,7 +11,6 @@ use crate::commands::run::preservation::{find_preserved, list_preserved_failures
 
 /// Apply LLM-generated fix to preserved worktree
 pub async fn apply(
-    database_path: String,
     attr_path: String,
     repo: Option<String>,
     patch: Option<PathBuf>,
@@ -19,7 +18,12 @@ pub async fn apply(
     validate: bool,
     resume: bool,
 ) -> anyhow::Result<()> {
-    let _expanded_path = shellexpand::tilde(&database_path).to_string();
+    if resume {
+        bail!(
+            "--resume is not implemented yet; apply the fix without it, commit, then run \
+             `ekapkgs-update retry {attr_path}`"
+        );
+    }
 
     info!("Applying fix for: {}", attr_path);
 
@@ -40,6 +44,11 @@ pub async fn apply(
             artifact.worktree_path.display()
         );
     }
+
+    // Relative --patch/--changes-json paths are the user's, relative to
+    // where they ran the command: resolve them before changing directory.
+    let patch = patch.as_deref().map(absolute_input).transpose()?;
+    let changes_json = changes_json.as_deref().map(absolute_input).transpose()?;
 
     // Change to the worktree directory
     std::env::set_current_dir(&artifact.worktree_path)?;
@@ -128,28 +137,19 @@ pub async fn apply(
         }
     }
 
-    // Resume update if requested
-    if resume {
-        warn!("Resume functionality not yet fully implemented");
-        println!("\n⚠ Note: Automatic resume is not yet implemented.");
-        println!("To continue manually:");
-        println!("  1. Commit the changes: git add . && git commit -m 'Fix: ...'");
-        println!("  2. Run: ekapkgs-update retry {}", attr_path);
-    } else {
-        println!("\n{}", "=".repeat(80));
-        println!("Fix Applied Successfully");
-        println!("{}", "=".repeat(80));
-        println!();
-        println!("Working directory: {}", artifact.worktree_path.display());
-        println!("Package:           {}", attr_path);
-        println!();
-        println!("Next steps:");
-        println!("  1. Review changes: git diff");
-        println!("  2. Test manually:  nix-build -A {}", attr_path);
-        println!("  3. Commit:         git add . && git commit");
-        println!("  4. Continue:       ekapkgs-update retry {}", attr_path);
-        println!();
-    }
+    println!("\n{}", "=".repeat(80));
+    println!("Fix Applied Successfully");
+    println!("{}", "=".repeat(80));
+    println!();
+    println!("Working directory: {}", artifact.worktree_path.display());
+    println!("Package:           {}", attr_path);
+    println!();
+    println!("Next steps:");
+    println!("  1. Review changes: git diff");
+    println!("  2. Test manually:  nix-build -A {}", attr_path);
+    println!("  3. Commit:         git add . && git commit");
+    println!("  4. Continue:       ekapkgs-update retry {}", attr_path);
+    println!();
 
     Ok(())
 }
@@ -206,7 +206,10 @@ async fn apply_patch_file(patch_path: &Path) -> anyhow::Result<()> {
 /// }
 /// ```
 ///
-/// File paths in the JSON are resolved relative to `base_dir`.
+/// File paths in the JSON are resolved relative to `base_dir` and must stay
+/// inside it (the changes may come from an LLM that read untrusted build
+/// logs). Every file is checked and edited in memory first; nothing is
+/// written unless all operations apply.
 pub async fn apply_json_operations(
     changes: &serde_json::Value,
     base_dir: &Path,
@@ -215,6 +218,7 @@ pub async fn apply_json_operations(
         .as_array()
         .context("JSON must have 'files' array")?;
 
+    let mut edited: Vec<(PathBuf, String)> = Vec::new();
     for file_change in files {
         let file_path_str = file_change["path"]
             .as_str()
@@ -223,10 +227,16 @@ pub async fn apply_json_operations(
             .as_array()
             .context("Each file must have 'operations' array")?;
 
-        let file_path = base_dir.join(file_path_str);
+        let file_path = resolve_in_base(base_dir, file_path_str)?;
         info!("Applying changes to: {}", file_path.display());
 
-        let mut content = fs::read_to_string(&file_path).await?;
+        // A file edited by an earlier entry continues from its edited content.
+        let mut content = match edited.iter().position(|(path, _)| *path == file_path) {
+            Some(i) => edited.remove(i).1,
+            None => fs::read_to_string(&file_path)
+                .await
+                .with_context(|| format!("read {}", file_path.display()))?,
+        };
 
         for operation in operations {
             let op_type = operation["type"]
@@ -280,11 +290,44 @@ pub async fn apply_json_operations(
             }
         }
 
-        fs::write(&file_path, content).await?;
+        edited.push((file_path, content));
+    }
+
+    for (file_path, content) in edited {
+        fs::write(&file_path, content)
+            .await
+            .with_context(|| format!("write {}", file_path.display()))?;
         info!("Applied changes to: {}", file_path.display());
     }
 
     Ok(())
+}
+
+/// `relative` resolved under `base_dir`, refusing anything that leaves it:
+/// absolute paths, `..` components, and (after resolving symlinks) existing
+/// files that lie outside `base_dir`.
+fn resolve_in_base(base_dir: &Path, relative: &str) -> anyhow::Result<PathBuf> {
+    use std::path::Component;
+    let rel = Path::new(relative);
+    if relative.is_empty()
+        || !rel
+            .components()
+            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+    {
+        bail!("refusing to edit '{relative}': paths must be relative and stay inside the worktree");
+    }
+    let path = base_dir.join(rel);
+    let base = std::fs::canonicalize(base_dir)
+        .with_context(|| format!("resolve {}", base_dir.display()))?;
+    if let Ok(canonical) = std::fs::canonicalize(&path) {
+        if !canonical.starts_with(&base) {
+            bail!(
+                "refusing to edit '{relative}': it resolves to {} outside the worktree",
+                canonical.display()
+            );
+        }
+    }
+    Ok(path)
 }
 
 /// Apply changes from a JSON file (wrapper around [`apply_json_operations`]).
@@ -295,4 +338,55 @@ async fn apply_json_changes(json_path: &Path) -> anyhow::Result<()> {
 
     let base_dir = std::env::current_dir().context("Failed to get current directory")?;
     apply_json_operations(&changes, &base_dir).await
+}
+
+/// `path` made absolute against the current directory.
+fn absolute_input(path: &Path) -> anyhow::Result<PathBuf> {
+    std::path::absolute(path).with_context(|| format!("resolve {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_in_base_refuses_paths_outside_the_base() {
+        let base = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(base.path().join("a.nix"), "").unwrap();
+        std::fs::write(outside.path().join("secret"), "").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.path().join("secret"), base.path().join("link"))
+            .unwrap();
+
+        assert!(resolve_in_base(base.path(), "a.nix").is_ok());
+        assert!(resolve_in_base(base.path(), "./pkgs/new.nix").is_ok());
+        for bad in [
+            "",
+            "../a.nix",
+            "pkgs/../../a.nix",
+            "/etc/passwd",
+            &outside.path().join("secret").to_string_lossy(),
+        ] {
+            assert!(resolve_in_base(base.path(), bad).is_err(), "{bad}");
+        }
+        #[cfg(unix)]
+        assert!(resolve_in_base(base.path(), "link").is_err());
+    }
+
+    #[tokio::test]
+    async fn apply_json_operations_writes_nothing_when_one_file_fails() {
+        let base = tempfile::tempdir().unwrap();
+        std::fs::write(base.path().join("a.nix"), "version = \"1\";").unwrap();
+        std::fs::write(base.path().join("b.nix"), "x").unwrap();
+        let changes = serde_json::json!({ "files": [
+            { "path": "a.nix", "operations": [{"type": "replace", "old": "1", "new": "2"}] },
+            { "path": "b.nix", "operations": [{"type": "replace", "old": "missing", "new": "y"}] },
+        ]});
+        assert!(apply_json_operations(&changes, base.path()).await.is_err());
+        assert_eq!(
+            std::fs::read_to_string(base.path().join("a.nix")).unwrap(),
+            "version = \"1\";"
+        );
+    }
 }

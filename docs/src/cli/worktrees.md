@@ -40,16 +40,6 @@ ekapkgs-update worktrees list [OPTIONS]
 
 #### Options
 
-**`--database <PATH>` (short: `-d`)**
-
-Path to SQLite database.
-
-**Default:** `~/.cache/ekapkgs-update/updates.db`
-
-```bash
-ekapkgs-update worktrees list --database /var/lib/ekapkgs-update/db.sqlite3
-```
-
 **`--repo <NAME>`**
 
 Only list failures from this repository (a `[[repos]]` name, or `default` for `run` and single-repo watch). The listing has a `Repo` column.
@@ -106,16 +96,6 @@ ekapkgs-update worktrees show python312Packages.requests
 ```
 
 #### Options
-
-**`--database <PATH>` (short: `-d`)**
-
-Path to SQLite database.
-
-**Default:** `~/.cache/ekapkgs-update/updates.db`
-
-```bash
-ekapkgs-update worktrees show mypackage --database /var/lib/ekapkgs-update/db.sqlite3
-```
 
 **`--repo <NAME>`**
 
@@ -396,7 +376,7 @@ ekapkgs-update worktrees show mypackage
 ekapkgs-update export mypackage --format markdown
 
 # Apply LLM fix
-ekapkgs-update apply mypackage --patch fix.patch --resume
+ekapkgs-update apply mypackage --patch fix.patch --validate
 ```
 
 ### run -> worktrees -> clean

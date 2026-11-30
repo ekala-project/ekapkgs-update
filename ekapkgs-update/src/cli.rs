@@ -430,9 +430,6 @@ pub enum Commands {
     },
     /// Retry a failed update from preserved worktree
     Retry {
-        /// Path to SQLite database for tracking updates
-        #[arg(short, long, default_value = DEFAULT_DATABASE_PATH)]
-        database: String,
         /// Package attribute path to retry
         attr_path: String,
         /// Repository of the failure (a `[[repos]]` name, or `default` for
@@ -472,9 +469,6 @@ pub enum Commands {
     },
     /// Apply LLM-generated fix to preserved worktree
     Apply {
-        /// Path to SQLite database for tracking updates
-        #[arg(short, long, default_value = DEFAULT_DATABASE_PATH)]
-        database: String,
         /// Package attribute path to apply fix to
         attr_path: String,
         /// Repository of the failure (a `[[repos]]` name, or `default` for
@@ -491,7 +485,8 @@ pub enum Commands {
         /// Validate changes by building
         #[arg(long)]
         validate: bool,
-        /// Resume update workflow after applying fix
+        /// Resume the update workflow after applying the fix. Not
+        /// implemented yet (errors).
         #[arg(long)]
         resume: bool,
     },
@@ -914,9 +909,6 @@ fn apply_defaults_recursive(
 pub enum WorktreesCommand {
     /// List all preserved failed worktrees
     List {
-        /// Path to SQLite database
-        #[arg(short, long, default_value = DEFAULT_DATABASE_PATH)]
-        database: String,
         /// Only list failures from this repository (`default` for `run` /
         /// single-repo watch)
         #[arg(long)]
@@ -931,9 +923,6 @@ pub enum WorktreesCommand {
         /// several repos.
         #[arg(long)]
         repo: Option<String>,
-        /// Path to SQLite database
-        #[arg(short, long, default_value = DEFAULT_DATABASE_PATH)]
-        database: String,
     },
     /// Clean up old preserved worktrees
     Clean {
@@ -1148,16 +1137,12 @@ impl Commands {
                 commands::cve_scan::cve_scan(database, repo, attr_paths, max_age_hours, force).await
             },
             Commands::Retry {
-                database,
                 attr_path,
                 repo,
                 from_phase,
                 apply_patch,
                 version,
-            } => {
-                commands::retry::retry(database, attr_path, repo, from_phase, apply_patch, version)
-                    .await
-            },
+            } => commands::retry::retry(attr_path, repo, from_phase, apply_patch, version).await,
             Commands::Export {
                 database,
                 attr_path,
@@ -1169,7 +1154,6 @@ impl Commands {
                 commands::export::export(database, attr_path, repo, fmt, output).await
             },
             Commands::Apply {
-                database,
                 attr_path,
                 repo,
                 patch,
@@ -1177,27 +1161,14 @@ impl Commands {
                 validate,
                 resume,
             } => {
-                commands::apply::apply(
-                    database,
-                    attr_path,
-                    repo,
-                    patch,
-                    changes_json,
-                    validate,
-                    resume,
-                )
-                .await
+                commands::apply::apply(attr_path, repo, patch, changes_json, validate, resume).await
             },
             Commands::Migrate { file, target } => commands::migrate::migrate(file, target).await,
             Commands::Worktrees { command } => match command {
-                WorktreesCommand::List { database, repo } => {
-                    commands::worktrees::list_worktrees(database, repo).await
+                WorktreesCommand::List { repo } => commands::worktrees::list_worktrees(repo).await,
+                WorktreesCommand::Show { attr_path, repo } => {
+                    commands::worktrees::show_worktree(attr_path, repo).await
                 },
-                WorktreesCommand::Show {
-                    attr_path,
-                    repo,
-                    database,
-                } => commands::worktrees::show_worktree(database, attr_path, repo).await,
                 WorktreesCommand::Clean { older_than } => {
                     commands::worktrees::clean_worktrees(older_than).await
                 },
@@ -1486,12 +1457,12 @@ mod tests {
 
     #[test]
     fn nested_subcommands_get_config_database() {
-        let args = parse(&config(), &["ekapkgs-update", "worktrees", "list"]);
-        let Commands::Worktrees {
-            command: WorktreesCommand::List { database, .. },
+        let args = parse(&config(), &["ekapkgs-update", "autofix", "status"]);
+        let Commands::Autofix {
+            command: AutofixCommand::Status { database, .. },
         } = args.command
         else {
-            panic!("expected worktrees list");
+            panic!("expected autofix status");
         };
         assert_eq!(database, "/var/lib/ekapkgs-update/updates.db");
     }

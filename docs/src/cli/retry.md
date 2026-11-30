@@ -29,17 +29,6 @@ ekapkgs-update retry python312Packages.requests
 
 ## Options
 
-### Database
-
-#### `--database <PATH>` (short: `-d`)
-Path to SQLite database.
-
-**Default:** `~/.cache/ekapkgs-update/updates.db`
-
-```bash
-ekapkgs-update retry --database /var/lib/ekapkgs-update/db.sqlite3 mypackage
-```
-
 ### Phase Resumption
 
 #### `--repo <NAME>`
@@ -352,8 +341,8 @@ ekapkgs-update retry mypackage
 # Export context for LLM
 ekapkgs-update export mypackage --format markdown
 
-# Apply LLM-generated fix (includes retry)
-ekapkgs-update apply mypackage --patch fix.patch --resume
+# Apply LLM-generated fix and build it
+ekapkgs-update apply mypackage --patch fix.patch --validate
 
 # Or manually retry
 ekapkgs-update retry mypackage --apply-patch fix.patch

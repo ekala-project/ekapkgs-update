@@ -113,7 +113,7 @@ ekapkgs-update/                     # Main CLI crate
       retry.rs, worktrees.rs        # Failure recovery (copy preserved worktree, apply a patch, rebuild; no cwd change) and worktree management
       reset_failures.rs             # Clear failure backoff of failed updates (filters: repo/attr/session/time/error text)
       log.rs, inspect.rs            # Per-package failure inspection (`--repo`; `log` takes an attr path, or a store path / `.drv`)
-      query.rs, report.rs, status.rs  # Database query/reporting commands (`--repo`; `report` lists still-failing packages per (repo, attr))
+      query.rs, report.rs, status.rs  # Database query/reporting commands (`query`/`report` take `--repo`; `report` lists still-failing packages per (repo, attr))
       lint.rs, tests_lint.rs        # `lint`: check .nix files (incl. `format`); exits non-zero on findings or file errors
       prune_maintainers.rs          # Remove deprecated maintainers and teams from .nix files
       cve_scan.rs                   # `cve-scan`: scan tracked packages for known vulnerabilities (OSV.dev)
@@ -408,7 +408,7 @@ Packages with `passthru.ekapkgs-update.platform-hashes` (a list of system string
 
 ### Config File Values as CLI Defaults (`main.rs`, `cli.rs`)
 
-`main.rs` parses arguments, loads the config file, then re-parses with `cli::apply_config_defaults`, which rewrites clap defaults so the precedence is CLI flag > config file > built-in default for `database`, `file`, `select` and `eval_file` (every subcommand that has those arguments), `[github] pr_author` (`--pr-author` on `run`/`update`/`watch`), `[autofix] max_attempts` and `[watch] poll_interval`/`index_refresh_hours`. `[nix] builders`/`max_jobs` are applied by `apply_nix_build_args`. Without this, the NixOS module's generated `database`/`file` were silently ignored.
+`main.rs` parses arguments, loads the config file, then re-parses with `cli::apply_config_defaults`, which rewrites clap defaults so the precedence is CLI flag > config file > built-in default for `database`, `file`, `select` and `eval_file` (every subcommand that has those arguments), `[github] pr_author` (`--pr-author` on `run`/`update`/`watch`), `[autofix] max_attempts` and `[watch] poll_interval_minutes`/`index_refresh_hours` (`--poll-interval`/`--index-refresh-hours`). `[nix] builders`/`max_jobs` are applied by `apply_nix_build_args`. Without this, the NixOS module's generated `database`/`file` were silently ignored.
 
 ### GitHub App and Webhooks (`github/app.rs`, `github/auth.rs`, `commands/watch/webhook.rs`)
 
