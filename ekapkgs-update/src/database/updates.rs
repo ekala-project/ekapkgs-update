@@ -635,64 +635,82 @@ impl Database {
         Ok(())
     }
 
-    /// Record PR information for a successful update
     /// A proposed update's PR was closed without being merged: the proposal
     /// is withdrawn and recorded like a failed attempt at that version
     /// (`failed`, failure backoff), so the same version is proposed again
     /// only after the backoff, while a newer release is proposed right away.
+    /// A group PR carries every member's proposal, so all of them are
+    /// withdrawn.
     ///
-    /// Returns the attr path and version, or `None` when no package is
-    /// `proposed` with that PR (unknown PR, or already merged or handled).
+    /// A package that moved on since (a newer release is `outdated`, or a
+    /// failed attempt at it is `failed`) still has the PR's proposal: only
+    /// the proposal is withdrawn, the newer state is kept.
+    ///
+    /// Returns the attr path and version of each withdrawn proposal; empty
+    /// when no package has a proposal with that PR (unknown PR, or already
+    /// merged or handled).
     pub async fn record_pr_closed(
         &self,
         repo_name: &str,
         pr_number: i64,
-    ) -> Result<Option<(String, String)>> {
-        let row: Option<(String, String, i64)> = sqlx::query_as(
+    ) -> Result<Vec<(String, String)>> {
+        let mut tx = self.pool.begin().await.context("begin transaction")?;
+        let rows: Vec<(String, String, i64)> = sqlx::query_as(
             r#"
             SELECT attr_path, proposed_version, failure_count FROM updates
-            WHERE repo_name = ? AND pr_number = ? AND status = 'proposed'
-              AND proposed_version IS NOT NULL
+            WHERE repo_name = ? AND pr_number = ? AND proposed_version IS NOT NULL
+            ORDER BY attr_path
             "#,
         )
         .bind(repo_name)
         .bind(pr_number)
-        .fetch_optional(&self.pool)
+        .fetch_all(&mut *tx)
         .await
-        .context("look up proposal by PR number")?;
-        let Some((attr_path, version, failure_count)) = row else {
-            return Ok(None);
-        };
+        .context("look up proposals by PR number")?;
         let now = Utc::now();
-        let next_attempt = now + Duration::days(failure_backoff_days(failure_count + 1));
-        let changed = sqlx::query(
-            r#"
-            UPDATE updates SET
-                status = 'failed',
-                failed_version = proposed_version,
-                proposed_version = NULL,
-                failure_count = failure_count + 1,
-                last_error = ?,
-                last_attempted = ?,
-                next_attempt = ?
-            WHERE repo_name = ? AND attr_path = ? AND status = 'proposed'
-              AND pr_number = ? AND proposed_version = ?
-            "#,
-        )
-        .bind(format!("PR #{pr_number} was closed without merging"))
-        .bind(now.to_rfc3339())
-        .bind(next_attempt.to_rfc3339())
-        .bind(repo_name)
-        .bind(&attr_path)
-        .bind(pr_number)
-        .bind(&version)
-        .execute(&self.pool)
-        .await
-        .context("withdraw closed proposal")?
-        .rows_affected();
-        Ok((changed > 0).then_some((attr_path, version)))
+        let mut withdrawn = Vec::with_capacity(rows.len());
+        for (attr_path, version, failure_count) in rows {
+            let next_attempt = now + Duration::days(failure_backoff_days(failure_count + 1));
+            let changed = sqlx::query(
+                r#"
+                UPDATE updates SET
+                    failed_version = CASE WHEN status = 'proposed'
+                        THEN proposed_version ELSE failed_version END,
+                    failure_count = CASE WHEN status = 'proposed'
+                        THEN failure_count + 1 ELSE failure_count END,
+                    last_error = CASE WHEN status = 'proposed'
+                        THEN ?1 ELSE last_error END,
+                    last_attempted = CASE WHEN status = 'proposed'
+                        THEN ?2 ELSE last_attempted END,
+                    next_attempt = CASE WHEN status = 'proposed'
+                        THEN ?3 ELSE next_attempt END,
+                    status = CASE WHEN status = 'proposed'
+                        THEN 'failed' ELSE status END,
+                    proposed_version = NULL
+                WHERE repo_name = ?4 AND attr_path = ?5
+                  AND pr_number = ?6 AND proposed_version = ?7
+                "#,
+            )
+            .bind(format!("PR #{pr_number} was closed without merging"))
+            .bind(now.to_rfc3339())
+            .bind(next_attempt.to_rfc3339())
+            .bind(repo_name)
+            .bind(&attr_path)
+            .bind(pr_number)
+            .bind(&version)
+            .execute(&mut *tx)
+            .await
+            .context("withdraw closed proposal")?
+            .rows_affected();
+            if changed > 0 {
+                withdrawn.push((attr_path, version));
+            }
+        }
+        tx.commit().await.context("commit withdrawn proposals")?;
+        Ok(withdrawn)
     }
 
+    /// Record PR information for a successful update
     pub async fn record_pr_info(
         &self,
         repo_name: &str,
@@ -761,12 +779,10 @@ impl Database {
                                      old_version, new_version, repo_name, session_id,
                                      phase, error_type)
             VALUES (?, ?, ?, 'failed', ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(drv_path) DO UPDATE SET
+            ON CONFLICT(repo_name, drv_path, COALESCE(new_version, '')) DO UPDATE SET
                 timestamp = excluded.timestamp,
                 error_log = excluded.error_log,
                 old_version = excluded.old_version,
-                new_version = excluded.new_version,
-                repo_name = excluded.repo_name,
                 session_id = excluded.session_id,
                 phase = excluded.phase,
                 error_type = excluded.error_type
@@ -836,7 +852,8 @@ impl Database {
     /// Get a log entry by drv_path (supports both full path and hash-name format)
     pub async fn get_log_by_drv(&self, drv_identifier: &str) -> Result<Option<UpdateLog>> {
         let mut log = sqlx::query_as::<_, UpdateLog>(&format!(
-            "SELECT {LOG_COLUMNS} FROM update_logs WHERE drv_path = ?"
+            "SELECT {LOG_COLUMNS} FROM update_logs WHERE drv_path = ? \
+             ORDER BY timestamp DESC LIMIT 1"
         ))
         .bind(drv_identifier)
         .fetch_optional(&self.pool)
@@ -1232,6 +1249,53 @@ mod tests {
         let curl = db.get_update_record("", "curl").await.unwrap().unwrap();
         assert_eq!(curl.last_error.as_deref(), Some("build: error: boom"));
         assert_eq!(curl.failure_count, 1);
+    }
+
+    #[tokio::test]
+    async fn failure_logs_are_kept_per_repo_and_version() {
+        let db = setup_db().await;
+        let fail = |repo, version, log| FailedUpdate {
+            repo_name: repo,
+            attr_path: "curl",
+            drv_path: Some("/nix/store/a-curl.drv"),
+            error_log: log,
+            old_version: Some("8.9"),
+            new_version: Some(version),
+            session_id: None,
+            phase: Some("build"),
+            error_type: None,
+        };
+        for failure in [
+            fail("", "8.10", "first"),
+            // Same pre-update drv in another repo, and another version.
+            fail("corepkgs", "8.10", "watch"),
+            fail("", "8.11", "newer"),
+            // A retry of the same update replaces its row.
+            fail("", "8.10", "retry"),
+        ] {
+            db.record_failed_update(&failure).await.unwrap();
+        }
+        let logs: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT repo_name, new_version, error_log FROM update_logs ORDER BY 1, 2",
+        )
+        .fetch_all(db.pool())
+        .await
+        .unwrap();
+        let row = |r: &str, v: &str, l: &str| (r.to_owned(), v.to_owned(), l.to_owned());
+        assert_eq!(
+            logs,
+            [
+                row("", "8.10", "retry"),
+                row("", "8.11", "newer"),
+                row("corepkgs", "8.10", "watch"),
+            ]
+        );
+        let latest = db
+            .get_log_by_drv("/nix/store/a-curl.drv")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(latest.error_log, "retry");
     }
 
     #[test]

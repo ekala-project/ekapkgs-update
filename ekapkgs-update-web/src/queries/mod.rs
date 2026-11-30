@@ -15,6 +15,17 @@ macro_rules! backlog_sql {
 }
 
 /// Columns of `updates u` decoded by [`packages::PackageRow`].
+/// 1 when the package's recorded PR is still open: `pr_url` is kept as
+/// history after a merge, but the proposal (`proposed_version`) is cleared
+/// when the tree catches up with it or the PR is closed. The status is not
+/// enough: a newer release (`outdated`) or a failed attempt at it (`failed`)
+/// leaves the older proposal's PR open.
+macro_rules! pr_open_sql {
+    () => {
+        "(CASE WHEN u.pr_url IS NOT NULL AND u.proposed_version IS NOT NULL THEN 1 ELSE 0 END)"
+    };
+}
+
 macro_rules! package_columns {
     () => {
         concat!(
@@ -26,7 +37,9 @@ macro_rules! package_columns {
              cve_resolved_count, COALESCE(u.cve_introduced_count, 0) AS cve_introduced_count, \
              u.pname, u.description, u.homepage, u.upstream_type, u.upstream_key, \
              u.upstream_instance, u.semver_strategy, u.cve_scanned_at, \
-             u.cve_scanned_version, u.cve_scan_error, CASE WHEN ",
+             u.cve_scanned_version, u.cve_scan_error, ",
+            pr_open_sql!(),
+            " AS pr_open, CASE WHEN ",
             backlog_sql!(),
             " THEN 1 ELSE 0 END AS is_backlog"
         )
@@ -46,11 +59,54 @@ macro_rules! severity_rank_sql {
     };
 }
 
+/// The tail (4,000 characters) of a long string field of
+/// `p.error_details`; for `json_replace`, which leaves absent fields out.
+macro_rules! error_field_tail {
+    ($field:literal) => {
+        concat!(
+            "'$.",
+            $field,
+            "', CASE WHEN length(json_extract(p.error_details, '$.",
+            $field,
+            "')) > 4000 THEN '…' || substr(json_extract(p.error_details, '$.",
+            $field,
+            "'), -4000) ELSE json_extract(p.error_details, '$.",
+            $field,
+            "') END"
+        )
+    };
+}
+
+/// `p.error_details` for lists: the serialized `UpdateError` embeds whole
+/// build logs (`stderr`, `details`, …), which every live refresh would
+/// re-download. Long ones keep the tail of each log field (still valid
+/// JSON); invalid JSON keeps its tail. The full log is in `update_logs`.
+macro_rules! error_details_sql {
+    () => {
+        concat!(
+            "CASE WHEN length(p.error_details) <= 8000 THEN p.error_details \
+             WHEN json_valid(p.error_details) THEN json_replace(p.error_details, ",
+            error_field_tail!("details"),
+            ", ",
+            error_field_tail!("nix_error"),
+            ", ",
+            error_field_tail!("stderr"),
+            ", ",
+            error_field_tail!("output"),
+            ") ELSE substr(p.error_details, -8000) END"
+        )
+    };
+}
+
 /// Columns of `update_phases p` decoded by [`sessions::PhaseRow`].
 macro_rules! phase_columns {
     () => {
-        "p.id, p.session_id, p.repo_name, p.attr_path, p.phase, p.started_at, p.completed_at, \
-         p.duration_ms, p.status, p.error_type, p.error_details, p.artifacts_path"
+        concat!(
+            "p.id, p.session_id, p.repo_name, p.attr_path, p.phase, p.started_at, \
+             p.completed_at, p.duration_ms, p.status, p.error_type, ",
+            error_details_sql!(),
+            " AS error_details, p.artifacts_path"
+        )
     };
 }
 

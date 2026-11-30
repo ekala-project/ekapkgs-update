@@ -43,6 +43,8 @@ pub struct PackageRow {
     pub cve_scanned_version: Option<String>,
     /// Last CVE scan failure; `None` after a success.
     pub cve_scan_error: Option<String>,
+    /// The recorded PR is still open (`pr_open_sql!`).
+    pub pr_open: bool,
     /// Outdated only because of a watch bootstrap baseline (left for `run`).
     pub is_backlog: bool,
 }
@@ -217,6 +219,8 @@ pub struct VulnerablePackageRow {
     pub latest_upstream_version: Option<String>,
     pub pr_url: Option<String>,
     pub pr_number: Option<i64>,
+    /// The recorded PR is still open (`pr_open_sql!`).
+    pub pr_open: bool,
     pub critical: i64,
     pub high: i64,
     /// High/critical vulnerabilities not affecting `latest_upstream_version`.
@@ -239,7 +243,7 @@ pub async fn high_severity(
 ) -> sqlx::Result<Vec<VulnerablePackageRow>> {
     let sql = format!(
         "SELECT u.repo_name, u.attr_path, u.pname, u.status, u.current_version, \
-         u.latest_upstream_version, u.pr_url, u.pr_number, \
+         u.latest_upstream_version, u.pr_url, u.pr_number, {} AS pr_open, \
          SUM(v.severity = 'critical') AS critical, SUM(v.severity = 'high') AS high, \
          SUM(COALESCE(v.fixed_in_latest, 0)) AS fixed_by_update, \
          MAX(v.cvss_score) AS max_score, \
@@ -255,6 +259,7 @@ pub async fn high_severity(
          GROUP BY u.repo_name, u.attr_path \
          ORDER BY critical DESC, high DESC, max_score IS NULL, max_score DESC, u.attr_path \
          LIMIT ?6",
+        pr_open_sql!(),
         severity_rank_sql!("t.severity")
     );
     let mut rows: Vec<VulnerablePackageRow> = bind_filter!(
@@ -348,8 +353,8 @@ pub struct StatusCounts {
     pub proposed: i64,
     pub failed: i64,
     pub upstream_error: i64,
-    /// Subset of `proposed` with a PR URL recorded. `pr_url` is kept as
-    /// history after the proposal is merged, so the status must be checked.
+    /// Packages whose recorded PR is still open (`pr_open_sql!`), whatever
+    /// their status.
     pub open_prs: i64,
 }
 
@@ -361,10 +366,10 @@ pub async fn status_counts(
 ) -> sqlx::Result<StatusCounts> {
     let sql = format!(
         "SELECT u.status, COUNT(*), COALESCE(SUM(CASE WHEN {} THEN 1 ELSE 0 END), 0), \
-         COALESCE(SUM(CASE WHEN u.status = 'proposed' AND u.pr_url IS NOT NULL \
-         THEN 1 ELSE 0 END), 0) \
+         COALESCE(SUM({}), 0) \
          FROM updates u{FILTER_SQL} GROUP BY u.status",
-        backlog_sql!()
+        backlog_sql!(),
+        pr_open_sql!()
     );
     let rows: Vec<(String, i64, i64, i64)> =
         bind_filter!(sqlx::query_as(&sql), filter, None::<&str>, false)

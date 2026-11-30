@@ -187,7 +187,8 @@ pub struct FailedUpdate<'a> {
 }
 
 impl FailedUpdate<'_> {
-    /// Primary key for the `update_logs` row.
+    /// `update_logs.drv_path`: the pre-update drv, else a synthetic key.
+    /// With `repo_name` and `new_version` it identifies the attempt's row.
     pub fn log_key(&self) -> String {
         if let Some(drv) = self.drv_path.filter(|d| !d.is_empty() && *d != "unknown") {
             return drv.to_owned();

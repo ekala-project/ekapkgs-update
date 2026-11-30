@@ -8,6 +8,7 @@ use crate::package::PackageMetadata;
 /// Supported ecosystems:
 /// - PyPI (Python packages)
 /// - crates.io (Rust packages)
+/// - Go (Go modules, by module path)
 /// - npm (JavaScript/Node packages)
 /// - Packagist (PHP/Composer packages)
 /// - NuGet (.NET packages)
@@ -23,8 +24,15 @@ use crate::package::PackageMetadata;
 /// cannot reliably query OSV without knowing the ecosystem.
 pub fn detect_ecosystem(metadata: &PackageMetadata) -> Option<String> {
     // Check for Rust/Cargo packages
-    if metadata.cargo_hash.is_some() || metadata.vendor_hash.is_some() {
+    if metadata.cargo_hash.is_some() {
         return Some("crates.io".to_owned());
+    }
+
+    // `vendorHash` is buildGoModule's. OSV's Go ecosystem is keyed by module
+    // path, which is only known for GitHub sources; never fall through to
+    // another ecosystem (a pname lookup there matches unrelated packages).
+    if metadata.vendor_hash.is_some() {
+        return go_module_path(metadata).map(|_| "Go".to_owned());
     }
 
     // Check for npm packages
@@ -77,11 +85,29 @@ pub fn detect_ecosystem(metadata: &PackageMetadata) -> Option<String> {
 ///
 /// # Returns
 /// The package name to use in OSV queries, or None if no valid name
-pub fn get_package_name(metadata: &PackageMetadata, _ecosystem: &str) -> Option<String> {
-    // For now, we just use pname directly
-    // In the future, we might need ecosystem-specific transformations
-    // For example, some npm packages might need scope handling (@org/package)
+pub fn get_package_name(metadata: &PackageMetadata, ecosystem: &str) -> Option<String> {
+    if ecosystem == "Go" {
+        return go_module_path(metadata);
+    }
+    // Some npm packages might need scope handling (@org/package) one day.
     metadata.pname.clone()
+}
+
+/// The Go module path of a GitHub-hosted package (`github.com/owner/repo`),
+/// from `passthru.ekapkgs-update.github-repo` or the source URL. Modules
+/// published under a major-version suffix (`/v2`) are not found this way.
+fn go_module_path(metadata: &PackageMetadata) -> Option<String> {
+    let (owner, repo) = match metadata.github_repo.as_deref() {
+        Some(explicit) => {
+            let (owner, repo) = explicit.split_once('/')?;
+            (owner.to_owned(), repo.to_owned())
+        },
+        None => {
+            let parsed = crate::github::parse_github_url(metadata.src_url.as_deref()?)?;
+            (parsed.owner, parsed.repo)
+        },
+    };
+    Some(format!("github.com/{owner}/{repo}"))
 }
 
 #[cfg(test)]
@@ -122,11 +148,25 @@ mod tests {
     }
 
     #[test]
-    fn test_detect_rust_package_vendor_hash() {
+    fn test_detect_go_module_vendor_hash() {
         let mut metadata = create_test_metadata();
         metadata.vendor_hash = Some("sha256-xyz789".to_owned());
+        // No module path known: not checked rather than misattributed.
+        assert_eq!(detect_ecosystem(&metadata), None);
 
-        assert_eq!(detect_ecosystem(&metadata), Some("crates.io".to_owned()));
+        metadata.src_url =
+            Some("https://github.com/junegunn/fzf/archive/refs/tags/v0.56.0.tar.gz".to_owned());
+        assert_eq!(detect_ecosystem(&metadata), Some("Go".to_owned()));
+        assert_eq!(
+            get_package_name(&metadata, "Go").as_deref(),
+            Some("github.com/junegunn/fzf")
+        );
+
+        metadata.github_repo = Some("owner/repo".to_owned());
+        assert_eq!(
+            get_package_name(&metadata, "Go").as_deref(),
+            Some("github.com/owner/repo")
+        );
     }
 
     #[test]

@@ -105,17 +105,24 @@ impl WebhookState {
                 },
                 Some(repo),
             ) => match self.db.record_pr_closed(&repo.name, number).await {
-                Ok(Some((attr_path, version))) => (
-                    true,
-                    format!(
-                        "PR #{number} closed: withdrew {attr_path} {version} (retried after the \
-                         failure backoff)"
-                    ),
-                ),
-                Ok(None) => (
+                Ok(withdrawn) if withdrawn.is_empty() => (
                     false,
                     format!("PR #{number} closed: not a pending proposal"),
                 ),
+                Ok(withdrawn) => {
+                    let list = withdrawn
+                        .iter()
+                        .map(|(attr_path, version)| format!("{attr_path} {version}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    (
+                        true,
+                        format!(
+                            "PR #{number} closed: withdrew {list} (retried after the failure \
+                             backoff)"
+                        ),
+                    )
+                },
                 Err(e) => (false, format!("PR #{number} closed: {e:#}")),
             },
         }
@@ -413,6 +420,56 @@ mod tests {
         assert_eq!(record.failed_version.as_deref(), Some("1.85.3"));
         assert_eq!(record.failure_count, 1);
         assert!(record.in_backoff(chrono::Utc::now()));
+
+        // A group PR withdraws every member proposed with it.
+        sqlx::query(
+            "INSERT INTO updates (repo_name, attr_path, status, current_version, \
+             proposed_version, pr_number, pr_url) VALUES \
+             ('corepkgs', 'aws-c-common', 'proposed', '0.1', '0.2', 400, 'u'), \
+             ('corepkgs', 'aws-c-io', 'proposed', '0.3', '0.4', 400, 'u'), \
+             ('corepkgs', 'aws-crt-cpp', 'proposed', '1.0', '1.1', 400, 'u')",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let (status, outcome) = signed(&app, "pull_request", "d5", &pr_closed(400, false)).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{outcome}");
+        assert!(
+            outcome.contains("aws-c-common 0.2, aws-c-io 0.4, aws-crt-cpp 1.1"),
+            "{outcome}"
+        );
+        for attr in ["aws-c-common", "aws-c-io", "aws-crt-cpp"] {
+            let record = db
+                .get_update_record("corepkgs", attr)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(record.status.as_str(), "failed", "{attr}");
+            assert_eq!(record.proposed_version, None, "{attr}");
+        }
+
+        // A package that moved on (a newer release failed to build) keeps
+        // its newer state; only the closed PR's proposal is withdrawn.
+        sqlx::query(
+            "INSERT INTO updates (repo_name, attr_path, status, current_version, \
+             proposed_version, failed_version, failure_count, last_error, pr_number, pr_url) \
+             VALUES ('corepkgs', 'zlib', 'failed', '1.3', '1.3.1', '1.3.2', 1, 'build', 500, 'u')",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let (status, outcome) = signed(&app, "pull_request", "d6", &pr_closed(500, false)).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{outcome}");
+        let record = db
+            .get_update_record("corepkgs", "zlib")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.status.as_str(), "failed");
+        assert_eq!(record.proposed_version, None);
+        assert_eq!(record.failed_version.as_deref(), Some("1.3.2"));
+        assert_eq!(record.failure_count, 1);
+        assert_eq!(record.last_error.as_deref(), Some("build"));
 
         // Unknown or already handled PRs change nothing.
         let (status, outcome) = signed(&app, "pull_request", "d3", &pr_closed(302, false)).await;

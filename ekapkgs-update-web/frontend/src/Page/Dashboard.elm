@@ -742,7 +742,7 @@ viewPr : Time.Posix -> Api.Package -> Html Msg
 viewPr now pkg =
     let
         state =
-            Format.prState pkg.status
+            Format.prState pkg.prOpen pkg.status
     in
     li [ class "feed-item" ]
         (List.concat

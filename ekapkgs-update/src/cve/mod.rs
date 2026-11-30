@@ -97,46 +97,20 @@ pub async fn analyze_cve_changes(
         ecosystem, package_name, old_version, new_version
     );
 
-    // Fetch CVE data for both versions
-    let old_vulns = fetch_vulnerabilities_with_cache(pool, &ecosystem, &package_name, old_version)
-        .await
-        .unwrap_or_else(|e| {
-            warn!("Failed to fetch CVEs for old version: {}", e);
-            Vec::new()
-        });
-
-    let new_vulns = fetch_vulnerabilities_with_cache(pool, &ecosystem, &package_name, new_version)
-        .await
-        .unwrap_or_else(|e| {
-            warn!("Failed to fetch CVEs for new version: {}", e);
-            Vec::new()
-        });
-
-    // Categorize vulnerabilities
-    let old_ids: HashSet<String> = old_vulns.iter().map(|v| v.id.clone()).collect();
-    let new_ids: HashSet<String> = new_vulns.iter().map(|v| v.id.clone()).collect();
-
-    let resolved: Vec<Vulnerability> = old_vulns
-        .into_iter()
-        .filter(|v| !new_ids.contains(&v.id))
-        .collect();
-
-    let introduced: Vec<Vulnerability> = new_vulns
-        .iter()
-        .filter(|v| !old_ids.contains(&v.id))
-        .cloned()
-        .collect();
-
-    let present: Vec<Vulnerability> = new_vulns
-        .into_iter()
-        .filter(|v| old_ids.contains(&v.id))
-        .collect();
-
-    let analysis = CveAnalysis {
-        resolved,
-        introduced,
-        present,
+    // Fetch CVE data for both versions. A diff needs both: with one side
+    // missing, every CVE of the other would be reported resolved/introduced.
+    let old_vulns =
+        fetch_vulnerabilities_with_cache(pool, &ecosystem, &package_name, old_version).await;
+    let new_vulns =
+        fetch_vulnerabilities_with_cache(pool, &ecosystem, &package_name, new_version).await;
+    let (old_vulns, new_vulns) = match (old_vulns, new_vulns) {
+        (Ok(old), Ok(new)) => (old, new),
+        (Err(e), _) | (_, Err(e)) => {
+            warn!("Failed to fetch CVEs, skipping the CVE analysis: {:#}", e);
+            return Ok(CveAnalysis::default());
+        },
     };
+    let analysis = diff_vulnerabilities(old_vulns, new_vulns);
 
     if analysis.has_cves() {
         info!(
@@ -150,6 +124,26 @@ pub async fn analyze_cve_changes(
     }
 
     Ok(analysis)
+}
+
+/// Split the vulnerabilities of the old and new version into resolved,
+/// introduced and still present ones.
+fn diff_vulnerabilities(
+    old_vulns: Vec<Vulnerability>,
+    new_vulns: Vec<Vulnerability>,
+) -> CveAnalysis {
+    let old_ids: HashSet<String> = old_vulns.iter().map(|v| v.id.clone()).collect();
+    let new_ids: HashSet<String> = new_vulns.iter().map(|v| v.id.clone()).collect();
+    let resolved = old_vulns
+        .into_iter()
+        .filter(|v| !new_ids.contains(&v.id))
+        .collect();
+    let (present, introduced) = new_vulns.into_iter().partition(|v| old_ids.contains(&v.id));
+    CveAnalysis {
+        resolved,
+        introduced,
+        present,
+    }
 }
 
 /// Fetch vulnerabilities with caching layer
@@ -187,6 +181,25 @@ pub async fn cleanup_cache(pool: &SqlitePool) -> Result<u64> {
 mod tests {
     use super::*;
     use crate::package::PackageMetadata;
+
+    #[test]
+    fn diff_splits_resolved_introduced_and_present() {
+        let vuln = |id: &str| Vulnerability {
+            id: id.to_owned(),
+            severity: types::Severity::High,
+            summary: String::new(),
+            details_url: String::new(),
+            fixed_in: vec![],
+        };
+        let ids = |v: &[Vulnerability]| v.iter().map(|v| v.id.clone()).collect::<Vec<_>>();
+        let analysis = diff_vulnerabilities(
+            vec![vuln("CVE-1"), vuln("CVE-2")],
+            vec![vuln("CVE-2"), vuln("CVE-3")],
+        );
+        assert_eq!(ids(&analysis.resolved), ["CVE-1"]);
+        assert_eq!(ids(&analysis.introduced), ["CVE-3"]);
+        assert_eq!(ids(&analysis.present), ["CVE-2"]);
+    }
 
     fn create_test_metadata(ecosystem_type: &str) -> PackageMetadata {
         let mut metadata = PackageMetadata {
