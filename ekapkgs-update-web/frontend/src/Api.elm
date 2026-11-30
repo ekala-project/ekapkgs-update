@@ -179,6 +179,7 @@ type alias Package =
     , upstreamKey : Maybe String
     , upstreamInstance : Maybe String
     , semverStrategy : Maybe String
+    , prOpen : Bool
     , isBacklog : Bool
     , cveScannedAt : Maybe String
     , cveScannedVersion : Maybe String
@@ -215,6 +216,7 @@ package =
         |> mstr "upstream_key"
         |> mstr "upstream_instance"
         |> mstr "semver_strategy"
+        |> bool "pr_open"
         |> bool "is_backlog"
         |> mstr "cve_scanned_at"
         |> mstr "cve_scanned_version"

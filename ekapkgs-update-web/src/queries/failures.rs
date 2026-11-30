@@ -8,7 +8,8 @@ use super::like_pattern;
 /// One row of `update_logs`, with only the tail of the log text.
 #[derive(Debug, Clone, Serialize, FromRow)]
 pub struct LogRow {
-    /// Primary key; synthetic (`<repo>:<attr>@<version>`) for watch.
+    /// Pre-update drv path, or synthetic (`<repo>:<attr>@<version>`)
+    /// without one. Unique together with `repo_name` and `new_version`.
     pub drv_path: String,
     pub repo_name: String,
     pub attr_path: String,

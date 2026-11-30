@@ -428,7 +428,7 @@ Packages with `passthru.ekapkgs-update.platform-hashes` (a list of system string
 `watch --webhook-listen <addr>` serves `POST /github/webhook` behind a TLS-terminating proxy. Deliveries are verified (`X-Hub-Signature-256`, constant time), deduplicated by `X-GitHub-Delivery` in `webhook_deliveries` (kept 7 days, with an `outcome`), matched to a watched repo by `pr_config` owner/repo, and answered at once:
 
 - a push to the base branch, or a merged PR → the head watcher checks that repo now (forced sync, then re-index if `HEAD` moved);
-- a PR closed unmerged → `record_pr_closed`: the `proposed` row (by `pr_number`) becomes `failed` with `failed_version` = the proposal and failure backoff, so the same version is retried after the backoff and a newer release is dispatched at once.
+- a PR closed unmerged → `record_pr_closed`: every row still proposing with that `pr_number` (all members of a group PR) loses its proposal; a `proposed` one becomes `failed` with `failed_version` = the proposal and failure backoff, so the same version is retried after the backoff and a newer release is dispatched at once. A row that moved on (`outdated`/`failed` for a newer release) keeps that state.
 
 GitHub never redelivers on its own; the periodic head check covers missed deliveries. NixOS: `githubApp.{clientId,privateKeyFile,webhookSecretFile}` (secrets via `LoadCredential=`) and `watch.webhook.{enable,host,port}` (default `127.0.0.1:3041`). App permissions: Contents and Pull requests read & write; events: Push, Pull request.
 
@@ -460,9 +460,9 @@ Update branches (`git::update_branch_name`, `update/<attr>/<version>`) are creat
 Two kinds of backoff:
 
 - **Check backoff** (`record_no_update`): 2 → 4 → 6 days, by time since the last check.
-- **Failure backoff** (`record_failed_update`): 2 → 4 → 6 days, by `failure_count`. Also sets `failed_version` and `last_error`, and writes `update_logs`; the key is the drv path, or `<repo>:<attr>@<version>` when there is none.
+- **Failure backoff** (`record_failed_update`): 2 → 4 → 6 days, by `failure_count`. Also sets `failed_version` and `last_error`, and writes `update_logs`, one row per attempt: unique on (`repo_name`, `drv_path`, `new_version`), where `drv_path` is the pre-update drv, or `<repo>:<attr>@<version>` when there is none (`20261123_update_logs_attempt_key.sql`), so a retry replaces its row but other repos and versions keep theirs.
 
-Successful updates (`record_successful_update`) reset `failure_count` and back off 2 days. Watch ignores the check backoff and honours the failure backoff only for the same `failed_version`.
+Successful updates (`record_successful_update`) reset `failure_count` and back off 2 days. A PR is open while `pr_url` and `proposed_version` are both set, whatever the status: a newer release (`outdated`) or a failed attempt at it (`failed`) keeps the older proposal and its PR. The dashboard derives `pr_open` from that (`pr_open_sql!`), not from `status = 'proposed'` (20261111's `pr_url` comment predates this). Watch ignores the check backoff and honours the failure backoff only for the same `failed_version`.
 
 Failures that weren't the package's fault (a broken nix daemon) are retried with `ekapkgs-update reset-failures` (`Database::reset_failures`, `FailureResetFilter`): it clears `next_attempt` and `failure_count` of the matching `failed` rows and keeps `status`/`failed_version`/`last_error` until the retry overwrites them. Filters (`--repo`, `--attr`, `--session`, `--since`/`--until`, `--error-match` against `last_error` or the last failure's full log) combine with AND; no filter needs `--all`; `--dry-run` only lists.
 

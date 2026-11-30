@@ -370,12 +370,16 @@ suite =
             , ( ( "outdated", False ), { label = "outdated", tone = "warn" } )
             , ( ( "failed", False ), { label = "failed", tone = "critical" } )
             ]
-        , cases "prState"
-            Format.prState
-            [ ( "proposed", "open" )
-            , ( "up_to_date", "merged" )
-            , ( "failed", "earlier" )
-            , ( "outdated", "earlier" )
+        , cases "prState (open, status)"
+            (\( open, status ) -> Format.prState open status)
+            [ ( ( True, "proposed" ), "open" )
+
+            -- A newer release, or a failed attempt at it, leaves the PR open.
+            , ( ( True, "outdated" ), "open" )
+            , ( ( True, "failed" ), "open" )
+            , ( ( False, "up_to_date" ), "merged" )
+            , ( ( False, "failed" ), "earlier" )
+            , ( ( False, "outdated" ), "earlier" )
             ]
         , test "phaseRank follows the workflow order" <|
             \_ ->

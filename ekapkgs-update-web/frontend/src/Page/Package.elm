@@ -224,7 +224,7 @@ updateFacts ctx u =
                 []
 
         prState =
-            Format.prState u.status
+            Format.prState u.prOpen u.status
 
         prAnchor =
             Format.safeUrl u.prUrl

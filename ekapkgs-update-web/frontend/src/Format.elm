@@ -870,21 +870,21 @@ packageBadge status backlog =
         statusBadge status
 
 
-{-| State of a package's recorded PR, from its `updates.status`. The PR URL is
-kept after the proposal is merged, so only a `proposed` package has an open PR;
+{-| State of a package's recorded PR. The PR URL is kept after the proposal is
+merged, so the API's `pr_open` tells whether it is still open (a newer release
+or a failed attempt at one leaves an older proposal's PR open); otherwise
 `up_to_date` means the tree caught up with the proposal.
 -}
-prState : String -> String
-prState status =
-    case status of
-        "proposed" ->
-            "open"
+prState : Bool -> String -> String
+prState open status =
+    if open then
+        "open"
 
-        "up_to_date" ->
-            "merged"
+    else if status == "up_to_date" then
+        "merged"
 
-        _ ->
-            "earlier"
+    else
+        "earlier"
 
 
 

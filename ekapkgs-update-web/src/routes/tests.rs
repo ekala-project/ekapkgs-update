@@ -50,9 +50,10 @@ INSERT INTO updates (repo_name, attr_path, status, current_version, latest_upstr
     'a1b2c3d4-0000-4000-8000-000000000001', AGO(70), AGO(70), NULL,
     'https://github.com/example/pkgs/pull/42', 42, 12, 'ripgrep', 'Fast line-oriented search',
     'https://github.com/BurntSushi/ripgrep', 'github', 'BurntSushi/ripgrep', NULL, 'latest'),
-  ('', 'python3Packages.requests', 'failed', '2.31.0', '2.32.0', NULL, NULL, '2.32.0', 2,
+  -- 2.32.0 failed to build; the earlier 2.31.1 PR is still open.
+  ('', 'python3Packages.requests', 'failed', '2.31.0', '2.32.0', '2.31.1', NULL, '2.32.0', 2,
     'BuildError: hash mismatch', 'a1b2c3d4-0000-4000-8000-000000000001', AGO(70), AGO(70),
-    AGO(-2880), NULL, NULL, 250, 'requests', 'HTTP for humans', NULL, 'pypi', 'requests',
+    AGO(-2880), 'https://github.com/example/pkgs/pull/41', 41, 250, 'requests', 'HTTP for humans', NULL, 'pypi', 'requests',
     NULL, NULL),
   ('', 'fd', 'outdated', '9.0.0', '10.0.0', NULL, '10.0.0', NULL, 0, NULL, NULL,
     AGO(400), NULL, NULL, NULL, NULL, 1, 'fd', NULL, NULL, 'github', 'sharkdp/fd', NULL, NULL),
@@ -395,7 +396,23 @@ async fn api_stats_and_dashboard() {
     assert!(prs.contains(&"ripgrep".to_owned()), "{prs:?}");
     // The merged curl PR is listed as history but not counted as open.
     assert!(prs.contains(&"curl".to_owned()), "{prs:?}");
-    assert_eq!(dash["counts"]["open_prs"], 1, "{dash}");
+    // The requests PR stays open although a newer release failed.
+    assert!(
+        prs.contains(&"python3Packages.requests".to_owned()),
+        "{prs:?}"
+    );
+    assert_eq!(dash["counts"]["open_prs"], 2, "{dash}");
+    let pr_open = |attr: &str| {
+        dash["recent_prs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["attr_path"] == attr)
+            .map(|p| p["pr_open"].clone())
+    };
+    assert_eq!(pr_open("ripgrep"), Some(true.into()));
+    assert_eq!(pr_open("python3Packages.requests"), Some(true.into()));
+    assert_eq!(pr_open("curl"), Some(false.into()));
 }
 
 #[tokio::test]
@@ -700,6 +717,40 @@ async fn api_sessions() {
     let phases = api(&app, &format!("/api/sessions/{RUN_DONE}/phases")).await;
     assert_eq!(len(&phases), 7);
     assert_eq!(phases[0]["phase"], "metadata_extraction");
+}
+
+#[tokio::test]
+async fn phase_lists_keep_the_tail_of_long_build_logs() {
+    let pool = seeded_pool().await;
+    let stderr = format!("{}error: the real failure", "noise\n".repeat(20_000));
+    let details = serde_json::json!({
+        "type": "build_error", "phase": "build", "exit_code": 1, "stderr": stderr,
+    });
+    sqlx::query(
+        "INSERT INTO update_phases (session_id, repo_name, attr_path, phase, started_at, \
+         completed_at, duration_ms, status, error_type, error_details) \
+         VALUES (?1, '', 'fd', 'build', '2026-01-01T00:00:00Z', '2026-01-01T00:01:00Z', \
+         60000, 'failed', 'BuildError', ?2)",
+    )
+    .bind(RUN_DONE)
+    .bind(details.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let app = app(pool);
+    let phases = api(&app, &format!("/api/sessions/{RUN_DONE}/phases")).await;
+    let failed = phases
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["attr_path"] == "fd" && p["phase"] == "build")
+        .unwrap();
+    let text = failed["error_details"].as_str().unwrap();
+    assert!(text.len() < 5_000, "{} bytes", text.len());
+    let parsed: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(parsed["exit_code"], 1);
+    let tail = parsed["stderr"].as_str().unwrap();
+    assert!(tail.starts_with('…') && tail.ends_with("error: the real failure"));
 }
 
 #[tokio::test]

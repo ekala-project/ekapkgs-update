@@ -47,6 +47,7 @@ type alias Vulnerable =
     , latestUpstreamVersion : Maybe String
     , prUrl : Maybe String
     , prNumber : Maybe Int
+    , prOpen : Bool
     , critical : Int
     , high : Int
     , fixedByUpdate : Int
@@ -67,6 +68,7 @@ vulnerableDecoder =
         |> Api.nullable "latest_upstream_version" D.string
         |> Api.nullable "pr_url" D.string
         |> Api.nullable "pr_number" D.int
+        |> Api.required "pr_open" D.bool
         |> Api.required "critical" D.int
         |> Api.required "high" D.int
         |> Api.required "fixed_by_update" D.int
@@ -314,7 +316,7 @@ row ctx showRepo p =
                                     []
                            )
                     )
-              , td [] [ prLink p.prUrl p.prNumber p.status ]
+              , td [] [ prLink p.prUrl p.prNumber p.prOpen p.status ]
               , td []
                     [ View.ts ctx.now
                         (case p.lastChecked of
@@ -368,13 +370,13 @@ attrCell p =
         ]
 
 
-prLink : Maybe String -> Maybe Int -> String -> Html msg
-prLink prUrl prNumber status =
+prLink : Maybe String -> Maybe Int -> Bool -> String -> Html msg
+prLink prUrl prNumber open status =
     case Format.safeUrl prUrl of
         Just url ->
             let
                 state =
-                    Format.prState status
+                    Format.prState open status
             in
             span []
                 (a [ href url, target "_blank", rel "noopener noreferrer", title (state ++ " PR") ]
@@ -521,7 +523,7 @@ vulnerableRow ctx showRepo v =
                       else
                         text (String.fromInt v.fixedByUpdate ++ " of " ++ String.fromInt total)
                     ]
-              , td [] [ prLink v.prUrl v.prNumber v.status ]
+              , td [] [ prLink v.prUrl v.prNumber v.prOpen v.status ]
               , td [] [ View.ts ctx.now v.cveScannedAt ]
               ]
             ]
