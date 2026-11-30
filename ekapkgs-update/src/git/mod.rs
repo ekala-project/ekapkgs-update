@@ -161,14 +161,20 @@ pub fn pr_head(base_owner: &str, push_owner: Option<&str>, branch: &str) -> Stri
 /// Returns an error if the worktree directory cannot be created, if the `git worktree add`
 /// command fails, or if any I/O operation on the filesystem fails.
 pub async fn create_worktree(repo_dir: &Path, attr_path: &str) -> anyhow::Result<PathBuf> {
-    // Create a safe worktree directory name from attr_path
-    let worktree_name = attr_path.replace(['.', '/'], "-");
     let worktree_path = crate::paths::worktrees_dir()?
-        .join(format!("update-{worktree_name}"))
+        .join(format!("update-{}", name_component(attr_path)))
         .into_std_path_buf();
 
-    // Remove existing worktree if it exists
+    // Remove a worktree left behind by an earlier attempt, unless another
+    // live process (a concurrent `run`, legacy watch) is updating the same
+    // attribute in it right now.
     if worktree_path.exists() {
+        if let Some(owner) = live_foreign_owner(&worktree_path).await {
+            anyhow::bail!(
+                "worktree {} is in use by process {owner}",
+                worktree_path.display()
+            );
+        }
         debug!(
             "{}: Removing existing worktree at {:?}",
             attr_path, worktree_path
@@ -207,8 +213,59 @@ pub async fn create_worktree(repo_dir: &Path, attr_path: &str) -> anyhow::Result
         anyhow::bail!("Failed to create worktree: {stderr}");
     }
 
+    // Claim it, next to (not inside) the worktree, where nothing commits it.
+    let owner = format!(
+        "{} {}",
+        crate::host::current_host().unwrap_or_default(),
+        std::process::id()
+    );
+    if let Err(e) = tokio::fs::write(owner_marker(&worktree_path), owner).await {
+        debug!("{attr_path}: could not record the worktree's owner: {e}");
+    }
+
     debug!("{}: Worktree created successfully", attr_path);
     Ok(worktree_path)
+}
+
+/// `name` as one path component or ref segment: bytes outside
+/// `[A-Za-z0-9._+-]` (and a leading `.`) percent-encoded, so distinct attr
+/// paths never share a worktree or branch (`foo.bar` and `foo-bar` used to
+/// both become `foo-bar`).
+#[must_use]
+pub fn name_component(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for (i, byte) in name.bytes().enumerate() {
+        let keep = byte.is_ascii_alphanumeric()
+            || matches!(byte, b'_' | b'+' | b'-')
+            || (byte == b'.' && i > 0);
+        if keep {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// The file recording which process created a worktree (`<host> <pid>`).
+fn owner_marker(worktree_path: &Path) -> PathBuf {
+    let mut name = worktree_path.file_name().unwrap_or_default().to_os_string();
+    name.push(".owner");
+    worktree_path.with_file_name(name)
+}
+
+/// The PID of another live process on this host that owns the worktree, if
+/// any. Our own PID, a gone process, another host's record and an
+/// unreadable or missing marker don't count.
+async fn live_foreign_owner(worktree_path: &Path) -> Option<i64> {
+    let marker = tokio::fs::read_to_string(owner_marker(worktree_path))
+        .await
+        .ok()?;
+    let (host, pid) = marker.trim().rsplit_once(' ')?;
+    let pid: i64 = pid.parse().ok()?;
+    let ours = i64::from(std::process::id());
+    let same_host = crate::host::current_host().is_some_and(|h| h == host);
+    (same_host && pid != ours && crate::host::pid_alive(pid) == Some(true)).then_some(pid)
 }
 
 /// Clean up a git worktree
@@ -223,6 +280,7 @@ pub async fn create_worktree(repo_dir: &Path, attr_path: &str) -> anyhow::Result
 /// Returns an error if the `git worktree remove` command fails and fallback
 /// directory removal also fails.
 pub async fn cleanup_worktree(repo_dir: &Path, worktree_path: &Path) -> anyhow::Result<()> {
+    let _ = tokio::fs::remove_file(owner_marker(worktree_path)).await;
     if !worktree_path.exists() {
         return Ok(());
     }
@@ -290,13 +348,11 @@ fn is_update_branch(branch: &str) -> bool {
     branch.starts_with("update/")
 }
 
-/// Branch name of a single-package update, e.g. `update/python3Packages-foo/1.1`.
+/// Branch name of a single-package update, e.g. `update/python3Packages.foo/1.1`
+/// (the attr path as a [`name_component`]).
 #[must_use]
 pub fn update_branch_name(attr_path: &str, new_version: &str) -> String {
-    format!(
-        "update/{}/{new_version}",
-        attr_path.replace(['.', '/'], "-")
-    )
+    format!("update/{}/{new_version}", name_component(attr_path))
 }
 
 /// Title of an update: the commit subject and PR title, e.g. `python3Packages.foo: 1.0 -> 1.1`.
@@ -713,11 +769,42 @@ mod tests {
         String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
+    #[tokio::test]
+    async fn worktree_owners() {
+        let tmp = tempfile::tempdir().unwrap();
+        let worktree = tmp.path().join("update-foo");
+        let host = crate::host::current_host().unwrap_or_default();
+        let owned_by = |pid: u32| {
+            std::fs::write(owner_marker(&worktree), format!("{host} {pid}")).unwrap();
+        };
+
+        assert_eq!(live_foreign_owner(&worktree).await, None, "no marker");
+        owned_by(std::process::id());
+        assert_eq!(live_foreign_owner(&worktree).await, None, "our own");
+        owned_by(u32::MAX - 1);
+        assert_eq!(live_foreign_owner(&worktree).await, None, "gone");
+        if crate::host::current_host().is_some() && crate::host::pid_alive(1) == Some(true) {
+            owned_by(1);
+            assert_eq!(live_foreign_owner(&worktree).await, Some(1), "live");
+            std::fs::write(owner_marker(&worktree), "elsewhere 1").unwrap();
+            assert_eq!(live_foreign_owner(&worktree).await, None, "other host");
+        }
+    }
+
     #[test]
     fn update_branch_names() {
         assert_eq!(
             update_branch_name("python3Packages.foo", "1.1"),
-            "update/python3Packages-foo/1.1"
+            "update/python3Packages.foo/1.1"
+        );
+        // Distinct attr paths get distinct branches.
+        assert_ne!(
+            update_branch_name("foo.bar", "1"),
+            update_branch_name("foo-bar", "1")
+        );
+        assert_eq!(
+            update_branch_name("\"389-ds-base\"", "1"),
+            "update/%22389-ds-base%22/1"
         );
         assert!(is_update_branch(&update_branch_name("foo", "1")));
         assert!(is_update_branch(&group_branch_name("aws-crt-cpp")));

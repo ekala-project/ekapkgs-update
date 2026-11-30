@@ -185,12 +185,14 @@ pub(super) async fn perform_group_update(
                         group.root, analysis.rebuild_count, threshold
                     );
                     cleanup(&repo_dir, &worktree_path, &group.root).await;
-                    let reason = format!(
-                        "Rebuild count {} exceeds threshold {}",
-                        analysis.rebuild_count, threshold
-                    );
+                    let error =
+                        super::updater::rebuild_limit_error(analysis.rebuild_count, threshold);
                     for u in &updated {
-                        results[u.index] = Some(UpdateResult::Skipped(reason.clone()));
+                        results[u.index] = Some(
+                            attempts[u.index]
+                                .record_failure(&error, &error.details())
+                                .await,
+                        );
                     }
                     return collect(group, results);
                 }
@@ -252,7 +254,7 @@ pub(super) async fn perform_group_update(
         for u in &updated {
             let attempt = &attempts[u.index];
             let outcome = match &pr {
-                Ok(ok) => Ok(ok.clone()),
+                Ok(ok) => Ok(ok.clone().into()),
                 Err(e) => Err(anyhow::anyhow!("{e:#}")),
             };
             results[u.index] = Some(

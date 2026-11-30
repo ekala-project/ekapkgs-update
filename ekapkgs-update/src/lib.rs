@@ -15,6 +15,7 @@ pub mod github;
 pub mod gitlab;
 pub mod groups;
 pub mod hash_discovery;
+pub mod host;
 pub mod http;
 pub mod init;
 pub mod llm;

@@ -18,23 +18,7 @@ use uuid::Uuid;
 use super::{Database, parse_rfc3339};
 use crate::commands::update::errors::UpdateError;
 use crate::commands::update::types::UpdatePhase;
-
-/// Hostname of this machine (`None` when it cannot be read).
-fn current_host() -> Option<String> {
-    ["/proc/sys/kernel/hostname", "/etc/hostname"]
-        .iter()
-        .find_map(|path| std::fs::read_to_string(path).ok())
-        .map(|h| h.trim().to_owned())
-        .filter(|h| !h.is_empty())
-}
-
-/// Whether process `pid` exists on this machine; `None` without procfs.
-fn pid_alive(pid: i64) -> Option<bool> {
-    if !std::path::Path::new("/proc/self").exists() {
-        return None;
-    }
-    Some(std::path::Path::new(&format!("/proc/{pid}")).exists())
-}
+use crate::host::{current_host, pid_alive};
 
 /// A session without an owner (created before owners were recorded) is
 /// only considered stale after this long without a heartbeat.

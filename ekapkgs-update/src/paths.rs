@@ -8,7 +8,8 @@
 //! Layout under the cache root:
 //! - `eval-cache/{commit}-{file_hash}.json` — cached `iets eval-jobs` output
 //! - `logs/eval-jobs.<entry-point>.stderr.log` — captured stderr from iets eval-jobs
-//! - `worktrees/update-{attr-path}/` — per-package git worktrees
+//! - `worktrees/update-{attr-path}/` — per-package git worktrees (`git::name_component`),
+//!   each with an `update-{attr-path}.owner` file naming the process using it
 //! - `updates.db` — SQLite tracking database (default location)
 //!
 //! These helpers return [`camino::Utf8PathBuf`]: every path under the cache
