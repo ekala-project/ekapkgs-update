@@ -164,8 +164,8 @@ pub enum Commands {
         /// `CACHIX_AUTH_TOKEN` to be set.
         #[arg(long, value_name = "NAME")]
         cachix_cache: Option<String>,
-        /// Interactive mode: prompt before submitting PRs with summary and commit info. Forces
-        /// single-threaded execution.
+        /// Interactive mode: prompt before submitting PRs (worktree mode) or making commits
+        /// (branch mode) with summary and commit info. Forces single-threaded execution.
         #[arg(long)]
         interactive: bool,
         /// Preserve failed worktrees and artifacts for later inspection

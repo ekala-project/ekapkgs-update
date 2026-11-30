@@ -246,6 +246,17 @@ impl DirtySnapshot {
             .collect())
     }
 
+    /// Paths (relative to [`Self::root`]) dirtied since the snapshot, for
+    /// a preview of the update (`--interactive`).
+    pub(super) async fn introduced_paths(&self) -> anyhow::Result<Vec<String>> {
+        Ok(self
+            .introduced()
+            .await?
+            .into_iter()
+            .map(|e| e.path)
+            .collect())
+    }
+
     /// Stage the package directory plus every path dirtied since the snapshot.
     ///
     /// Deletions that are already staged are left out of `git add`: the path

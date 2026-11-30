@@ -112,13 +112,6 @@ impl PrEnhancementsConfig {
     /// Perform a directory diff against the previous commit in the given
     /// worktree, returning the formatted markdown if the feature is enabled.
     ///
-    /// This function:
-    /// 1. Builds the new version (current HEAD in worktree)
-    /// 2. Checks out the previous commit (HEAD~1)
-    /// 3. Builds the old version
-    /// 4. Restores the original HEAD
-    /// 5. Compares the build outputs and formats markdown
-    ///
     /// Returns `Ok(None)` when the feature is disabled.
     pub async fn perform_worktree_directory_diff(
         &self,
@@ -126,8 +119,40 @@ impl PrEnhancementsConfig {
         eval_entry_point: &str,
         attr_path: &str,
     ) -> anyhow::Result<Option<String>> {
-        if !self.directory_diff {
-            return Ok(None);
+        let mut diffs = self
+            .perform_worktree_directory_diffs(
+                worktree_path,
+                eval_entry_point,
+                &[attr_path],
+                "HEAD~1",
+            )
+            .await?;
+        diffs.pop().map(|(_, diff)| diff).transpose()
+    }
+
+    /// Directory diffs of `attr_paths` between `base` (a commit) and the
+    /// worktree's `HEAD`, as formatted markdown, one per attr path in order
+    /// (an update group compares each member against the group's start).
+    ///
+    /// This function:
+    /// 1. Builds every package at the current `HEAD`
+    /// 2. Checks out `base`
+    /// 3. Builds the old versions
+    /// 4. Restores the original `HEAD`
+    /// 5. Compares the build outputs and formats markdown
+    ///
+    /// A package whose old or new build fails gets its own error; the
+    /// others are still compared. Returns an empty list when the feature is
+    /// disabled, and an error when the checkout cannot be moved.
+    pub async fn perform_worktree_directory_diffs(
+        &self,
+        worktree_path: &Path,
+        eval_entry_point: &str,
+        attr_paths: &[&str],
+        base: &str,
+    ) -> anyhow::Result<Vec<(String, anyhow::Result<String>)>> {
+        if !self.directory_diff || attr_paths.is_empty() {
+            return Ok(Vec::new());
         }
 
         use anyhow::Context;
@@ -137,40 +162,59 @@ impl PrEnhancementsConfig {
         use crate::commands::update::build_and_get_outputs;
         use crate::directory_diff::{DiffConfig, compare_build_outputs, format_for_pr_body};
 
-        info!("{}: Performing directory diff in worktree", attr_path);
+        info!(
+            "{}: Performing directory diff in worktree",
+            attr_paths.join(", ")
+        );
 
         // Every build and git command below runs in `worktree_path`
         // explicitly; the process cwd is shared by concurrent updates.
 
-        // Step 1: Build new version (current HEAD)
-        debug!("{}: Building new version", attr_path);
-        let new_outputs =
-            build_and_get_outputs(Some(worktree_path), eval_entry_point, attr_path, None)
-                .await
-                .with_context(|| {
-                    format!("Failed to build new version of {attr_path} for directory diff")
-                })?;
+        // Step 1: Build the new versions (current HEAD)
+        let mut new_outputs = Vec::with_capacity(attr_paths.len());
+        for attr_path in attr_paths {
+            debug!("{}: Building new version", attr_path);
+            new_outputs.push(
+                build_and_get_outputs(Some(worktree_path), eval_entry_point, attr_path, None)
+                    .await
+                    .with_context(|| {
+                        format!("Failed to build new version of {attr_path} for directory diff")
+                    }),
+            );
+        }
 
-        // Step 2: Check out previous commit
-        debug!("{}: Checking out previous commit (HEAD~1)", attr_path);
+        // Step 2: Check out the base commit
+        debug!("Checking out {} for the directory diff", base);
         let checkout_output = Command::new("git")
-            .args(["checkout", "HEAD~1"])
+            .args(["checkout", base])
             .current_dir(worktree_path)
             .output()
             .await?;
 
         if !checkout_output.status.success() {
             let stderr = String::from_utf8_lossy(&checkout_output.stderr);
-            anyhow::bail!("Failed to checkout previous commit: {stderr}");
+            anyhow::bail!("Failed to checkout {base}: {stderr}");
         }
 
-        // Step 3: Build old version
-        debug!("{}: Building old version", attr_path);
-        let old_outputs_result =
-            build_and_get_outputs(Some(worktree_path), eval_entry_point, attr_path, None).await;
+        // Step 3: Build the old versions (only of packages that built new)
+        let mut old_outputs = Vec::with_capacity(attr_paths.len());
+        for (attr_path, new) in attr_paths.iter().zip(&new_outputs) {
+            if new.is_err() {
+                old_outputs.push(None);
+                continue;
+            }
+            debug!("{}: Building old version", attr_path);
+            old_outputs.push(Some(
+                build_and_get_outputs(Some(worktree_path), eval_entry_point, attr_path, None)
+                    .await
+                    .with_context(|| {
+                        format!("Failed to build old version of {attr_path} for directory diff")
+                    }),
+            ));
+        }
 
-        // Step 4: Check back to new version (return to branch HEAD)
-        debug!("{}: Restoring to current commit", attr_path);
+        // Step 4: Check back to the new version (return to branch HEAD)
+        debug!("Restoring to current commit");
         let restore_output = Command::new("git")
             .args(["checkout", "-"])
             .current_dir(worktree_path)
@@ -182,22 +226,26 @@ impl PrEnhancementsConfig {
             anyhow::bail!("Failed to restore to current commit: {stderr}");
         }
 
-        // Check if old build succeeded
-        let old_outputs = old_outputs_result.with_context(|| {
-            format!("Failed to build old version of {attr_path} for directory diff")
-        })?;
-
-        // Step 5: Compare outputs
-        debug!("{}: Comparing build outputs", attr_path);
+        // Steps 5 and 6: Compare outputs, format as markdown
         let config = DiffConfig::default();
-        let diff = compare_build_outputs(&old_outputs, &new_outputs, &config)
-            .with_context(|| format!("Failed to compare directory outputs for {attr_path}"))?;
-
-        // Step 6: Format as markdown
-        let markdown = format_for_pr_body(&diff);
-
-        info!("{}: Directory diff completed successfully", attr_path);
-        Ok(Some(markdown))
+        let diffs = attr_paths
+            .iter()
+            .zip(new_outputs)
+            .zip(old_outputs)
+            .map(|((attr_path, new), old)| {
+                let diff = new.and_then(|new| {
+                    let old = old.expect("built for every new build")?;
+                    debug!("{}: Comparing build outputs", attr_path);
+                    let diff = compare_build_outputs(&old, &new, &config).with_context(|| {
+                        format!("Failed to compare directory outputs for {attr_path}")
+                    })?;
+                    info!("{}: Directory diff completed successfully", attr_path);
+                    Ok(format_for_pr_body(&diff))
+                });
+                ((*attr_path).to_owned(), diff)
+            })
+            .collect();
+        Ok(diffs)
     }
 
     /// Audit the built package in the given worktree, returning formatted

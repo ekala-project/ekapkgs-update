@@ -112,6 +112,23 @@ pub async fn create_pr_for_update(
         return Ok(());
     }
 
+    // The newest of our older PRs takes the new version when its branch can
+    // be replaced; the rest are superseded.
+    let push_repo = crate::git::remote_github_repo(std::path::Path::new("."), fork)
+        .await
+        .map_err(|e| debug!("could not determine the repository of remote '{fork}': {e:#}"))
+        .ok();
+    let reuse = crate::github::existing_prs::reusable_pr(
+        &pr_config.owner,
+        &pr_config.repo,
+        attr_path,
+        &existing,
+        push_repo.as_ref(),
+        &github_token,
+    )
+    .await;
+    let superseded = crate::github::existing_prs::still_superseded(&existing, reuse.as_ref());
+
     info!("Creating pull request for {}", attr_path);
 
     // Perform directory diff if requested and eval_entry_point is available
@@ -178,7 +195,10 @@ pub async fn create_pr_for_update(
 
     // Push to remote
     debug!("Pushing branch to remote");
-    let push_target = format!("{branch_name}:{branch_name}");
+    let push_target = match &reuse {
+        Some(reuse) => format!("+{branch_name}:refs/heads/{}", reuse.head_ref),
+        None => format!("{branch_name}:{branch_name}"),
+    };
     let output = Command::new("git")
         .args(["push", "-u", fork, &push_target])
         .envs(git_env.iter().map(|(k, v)| (k, v)))
@@ -202,8 +222,23 @@ pub async fn create_pr_for_update(
         new_version,
         components,
         diff_markdown.as_deref(),
-        &existing.superseded_numbers(),
+        &superseded,
     );
+
+    if let Some(reuse) = reuse {
+        let pr = github::update_pull_request(
+            &pr_config.owner,
+            &pr_config.repo,
+            reuse.pr.number,
+            &pr_title,
+            &pr_body,
+            &github_token,
+        )
+        .await?;
+        info!("✓ Updated pull request #{} to {}", pr.number, new_version);
+        println!("Pull request updated: {}", pr.html_url);
+        return Ok(());
+    }
 
     debug!("Creating pull request");
     let pr = github::create_pull_request(

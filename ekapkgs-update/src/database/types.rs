@@ -95,6 +95,9 @@ pub struct UpdateRecord {
     pub last_checked: Option<DateTime<Utc>>,
     pub last_attempted: Option<DateTime<Utc>>,
     pub next_attempt: Option<DateTime<Utc>>,
+    /// Target version of the last update that built but was not proposed
+    /// (no PR configuration, PR declined); held back until `next_attempt`.
+    pub skipped_version: Option<String>,
 }
 
 impl UpdateRecord {

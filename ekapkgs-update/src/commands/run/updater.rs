@@ -202,6 +202,15 @@ impl<'a> Attempt<'a> {
         }
     }
 
+    /// Record an update that built but is not proposed (`reason`: no PR
+    /// configuration, PR declined) so the version is held back for a while
+    /// instead of being rebuilt on every run or poll, and return the
+    /// [`UpdateResult::Skipped`] to report.
+    pub(super) async fn record_skipped(&self, reason: String) -> UpdateResult {
+        record_skipped(self.db, self.session_id, self.req, &reason).await;
+        UpdateResult::Skipped(reason)
+    }
+
     /// Record a failed attempt (failure log, `failed` status, backoff) and
     /// return the result to report.
     pub(super) async fn record_failure(
@@ -781,12 +790,15 @@ pub(super) async fn perform_update(
                     }
                 } else {
                     info!("{}: Skipping PR creation (user declined)", attr_path);
-                    not_proposed = Some(UpdateResult::Skipped(format!(
-                        "built {new_version}, PR declined"
-                    )));
+                    not_proposed = Some(
+                        attempt
+                            .record_skipped(format!("built {new_version}, PR declined"))
+                            .await,
+                    );
                 }
             } else {
-                not_proposed = Some(not_proposed_without_pr_config(attr_path, new_version));
+                let reason = not_proposed_without_pr_config(attr_path, new_version);
+                not_proposed = Some(attempt.record_skipped(reason).await);
             }
 
             // Clean up the worktree. A PR failure is not preserved: the
@@ -853,17 +865,38 @@ async fn test_after_fix(
     result
 }
 
-/// Result of a worktree update that built but cannot be proposed because
+/// Reason of a worktree update that built but cannot be proposed because
 /// there is no PR configuration. Not recorded as `proposed`: no PR exists,
-/// and the change is gone with the worktree. The package stays `outdated`.
-pub(super) fn not_proposed_without_pr_config(attr_path: &str, new_version: &str) -> UpdateResult {
+/// and the change is gone with the worktree. The package stays `outdated`,
+/// and the version is held back ([`record_skipped`]).
+pub(super) fn not_proposed_without_pr_config(attr_path: &str, new_version: &str) -> String {
     info!(
         "{}: Built {} but not proposed (no PR configuration)",
         attr_path, new_version
     );
-    UpdateResult::Skipped(format!(
-        "built {new_version}, not proposed: no PR configuration"
-    ))
+    format!("built {new_version}, not proposed: no PR configuration")
+}
+
+/// Record that `req` built but was not proposed (`reason`), holding the
+/// version back ([`Database::record_skipped_update`]).
+pub(super) async fn record_skipped(
+    db: &Database,
+    session_id: &str,
+    req: &UpdateRequest,
+    reason: &str,
+) {
+    if let Err(e) = db
+        .record_skipped_update(
+            req.repo(),
+            &req.attr_path,
+            &req.new_version,
+            reason,
+            Some(session_id),
+        )
+        .await
+    {
+        warn!("{}: Failed to record skipped update: {e:#}", req.attr_path);
+    }
 }
 
 /// Do additional processing depending on the result of the update
@@ -984,8 +1017,34 @@ async fn commit_direct_update(
     git_mutex: &Mutex<()>,
     pkg_dir: &str,
     commit_msg: &str,
+    interactive: bool,
 ) -> UpdateResult {
     let attr_path = &attempt.req.attr_path;
+    // `--interactive`: like the PR preview in worktree mode, the commit is
+    // shown and confirmed first. Declined, the update is reverted and held
+    // back like an unproposed worktree update.
+    if interactive {
+        let confirmed = match confirm_direct_commit(snapshot, pkg_dir, commit_msg).await {
+            Ok(confirmed) => confirmed,
+            Err(e) => {
+                warn!("{}: Commit confirmation failed: {e:#}", attr_path);
+                false
+            },
+        };
+        if !confirmed {
+            info!("{}: Not committing (user declined); reverting", attr_path);
+            {
+                let _lock = git_mutex.lock().await;
+                snapshot.revert(attr_path, pkg_dir).await;
+            }
+            return attempt
+                .record_skipped(format!(
+                    "built {}, commit declined",
+                    attempt.req.new_version
+                ))
+                .await;
+        }
+    }
     // Serialize git operations under the mutex to prevent concurrent
     // commits from staging each other's changes
     let committed = {
@@ -1017,6 +1076,37 @@ async fn commit_direct_update(
     }
 }
 
+/// Show a branch-mode update's commit (message, changed paths, diff stat)
+/// and ask whether to make it (`--interactive`).
+async fn confirm_direct_commit(
+    snapshot: &super::branch_git::DirtySnapshot,
+    pkg_dir: &str,
+    commit_msg: &str,
+) -> anyhow::Result<bool> {
+    let mut paths = snapshot.introduced_paths().await?;
+    paths.sort();
+    let stat = tokio::process::Command::new("git")
+        .args(["diff", "--stat", "HEAD", "--"])
+        .args(&paths)
+        .current_dir(snapshot.root())
+        .output()
+        .await?;
+    println!("\n{}", "=".repeat(80));
+    println!("COMMIT PREVIEW (package directory: {pkg_dir})");
+    println!("{}", "=".repeat(80));
+    println!("\n{commit_msg}");
+    println!("\n--- Changed paths ---");
+    for path in &paths {
+        println!("{path}");
+    }
+    if stat.status.success() && !stat.stdout.is_empty() {
+        println!("\n--- Diff ---");
+        println!("{}", String::from_utf8_lossy(&stat.stdout).trim_end());
+    }
+    println!("{}", "=".repeat(80));
+    confirm("Commit this update?")
+}
+
 /// Perform a package update directly in the working tree (no worktree isolation).
 /// Used in commit mode where changes are committed directly to the repo.
 /// On failure, reverts every path the update dirtied (see `branch_git`),
@@ -1030,6 +1120,7 @@ pub(super) async fn perform_direct_update(
     git_mutex: Arc<Mutex<()>>,
     claude_fix: Option<&ClaudeFixConfig>,
     preserve_failures: bool,
+    interactive: bool,
     pending_undo: &super::branch_git::PendingUndo,
 ) -> anyhow::Result<UpdateResult> {
     let attr_path = &req.attr_path;
@@ -1166,7 +1257,15 @@ pub(super) async fn perform_direct_update(
                 "{commit_msg}{}",
                 crate::commands::update::components_commit_lines(&components)
             );
-            Ok(commit_direct_update(&attempt, &snapshot, &git_mutex, &pkg_dir, &commit_msg).await)
+            Ok(commit_direct_update(
+                &attempt,
+                &snapshot,
+                &git_mutex,
+                &pkg_dir,
+                &commit_msg,
+                interactive,
+            )
+            .await)
         },
         Err(e) if e.downcast_ref::<AlreadyAtVersion>().is_some() => {
             // Nothing was edited; the snapshot has nothing of ours to revert.
@@ -1258,6 +1357,7 @@ pub(super) async fn perform_direct_update(
                             &git_mutex,
                             &pkg_dir,
                             &commit_msg,
+                            interactive,
                         )
                         .await);
                     }
@@ -1511,8 +1611,8 @@ async fn create_pr_for_update(
 
     // A branch pushed to a fork must be addressed as `<fork-owner>:<branch>`.
     let branch_name = crate::git::update_branch_name(attr_path, new_version);
-    let push_owner = match crate::git::remote_github_owner(worktree_path, fork).await {
-        Ok(owner) => Some(owner),
+    let push_repo = match crate::git::remote_github_repo(worktree_path, fork).await {
+        Ok(repo) => Some(repo),
         Err(e) => {
             debug!(
                 "{}: could not determine owner of remote '{}': {e:#}",
@@ -1521,6 +1621,7 @@ async fn create_pr_for_update(
             None
         },
     };
+    let push_owner = push_repo.as_ref().map(|r| r.owner.clone());
     let head = crate::git::pr_head(&config.owner, push_owner.as_deref(), &branch_name);
 
     // A retry of a version whose PR already exists (e.g. recording it
@@ -1549,7 +1650,9 @@ async fn create_pr_for_update(
     }
 
     // Our open PRs for this package from any branch: one proposing this
-    // version or a newer one is reused; older ones are superseded.
+    // version or a newer one is reused as it is; the newest older one takes
+    // the new version when its branch can be replaced, and the rest are
+    // superseded.
     let existing = crate::github::existing_prs::scan(
         &config.owner,
         &config.repo,
@@ -1572,12 +1675,29 @@ async fn create_pr_for_update(
             version,
         });
     }
-    let superseded = existing.superseded_numbers();
+    let reuse = crate::github::existing_prs::reusable_pr(
+        &config.owner,
+        &config.repo,
+        attr_path,
+        &existing,
+        push_repo.as_ref(),
+        &github_token,
+    )
+    .await;
+    let superseded = crate::github::existing_prs::still_superseded(&existing, reuse.as_ref());
 
     // Create (or reset) and force-push the branch: a retry after a failed
-    // push / PR replaces what the earlier attempt left behind.
-    crate::git::create_and_push_branch(worktree_path, attr_path, old_version, new_version, fork)
-        .await?;
+    // push / PR replaces what the earlier attempt left behind, and a reused
+    // PR's branch is replaced by the new version.
+    crate::git::create_and_push_branch(
+        worktree_path,
+        attr_path,
+        old_version,
+        new_version,
+        fork,
+        reuse.as_ref().map(|r| r.head_ref.as_str()),
+    )
+    .await?;
 
     // Fetch package metadata for PR body from the updated worktree (not
     // `<nixpkgs>`, which resolves through NIX_PATH to an unrelated tree).
@@ -1710,6 +1830,24 @@ async fn create_pr_for_update(
         &superseded,
     ));
     body.push_str("\n\n🤖 Generated with ekapkgs-update");
+
+    if let Some(reuse) = reuse {
+        // Its draft state is left as it is.
+        let pr = crate::github::update_pull_request(
+            &config.owner,
+            &config.repo,
+            reuse.pr.number,
+            &title,
+            &body,
+            &github_token,
+        )
+        .await?;
+        info!(
+            "{}: updated PR #{} ({}) to {}",
+            attr_path, pr.number, reuse.pr.title, new_version
+        );
+        return Ok((pr.html_url, pr.number).into());
+    }
 
     // Create PR via GitHub API (draft if tests failed)
     let pr = crate::github::create_pull_request_with_options(
