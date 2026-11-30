@@ -11,15 +11,12 @@ use crate::commands::run::preservation::{find_preserved, list_preserved_failures
 
 /// Retry a failed update from preserved worktree
 pub async fn retry(
-    database_path: String,
     attr_path: String,
     repo: Option<String>,
     from_phase: Option<String>,
     apply_patch: Option<PathBuf>,
     version: Option<String>,
 ) -> anyhow::Result<()> {
-    let _expanded_path = shellexpand::tilde(&database_path).to_string();
-
     if let Some(phase) = from_phase {
         bail!(
             "--from-phase is not implemented yet (requested: {phase}); retry only prepares a copy \

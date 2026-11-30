@@ -8,9 +8,7 @@ use super::run::preservation::{
 };
 
 /// List all preserved failed worktrees
-pub async fn list_worktrees(database_path: String, repo: Option<String>) -> anyhow::Result<()> {
-    let _expanded_path = shellexpand::tilde(&database_path).to_string();
-
+pub async fn list_worktrees(repo: Option<String>) -> anyhow::Result<()> {
     let mut artifacts = list_preserved_failures()
         .await
         .context("Failed to list preserved failures")?;
@@ -47,13 +45,7 @@ pub async fn list_worktrees(database_path: String, repo: Option<String>) -> anyh
 }
 
 /// Show details of a specific preserved worktree
-pub async fn show_worktree(
-    database_path: String,
-    attr_path: String,
-    repo: Option<String>,
-) -> anyhow::Result<()> {
-    let _expanded_path = shellexpand::tilde(&database_path).to_string();
-
+pub async fn show_worktree(attr_path: String, repo: Option<String>) -> anyhow::Result<()> {
     let artifacts = list_preserved_failures()
         .await
         .context("Failed to list preserved failures")?;
