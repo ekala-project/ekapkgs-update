@@ -38,7 +38,7 @@ pub use fetch_pypi::{update_fetch_pypi_sdist, update_fetch_pypi_wheel};
 // via method resolution on the `Err` half of the public functions' return
 // type. Tests in `rewrite/tests.rs` use `super::*` to access the type.
 pub use maintainers::replace_maintainers_with_empty;
-pub use patches::{is_patches_array_empty, remove_patch_from_array, remove_patches_attribute};
+pub use patches::{is_patches_array_empty, remove_patch, remove_patches_attribute};
 pub use rev_fixup::{
     align_ref_with_tag, is_single_ref_from, needs_final_attrs_conversion, try_fixup_stale_rev,
 };

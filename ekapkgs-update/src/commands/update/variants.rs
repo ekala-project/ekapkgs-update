@@ -1218,8 +1218,9 @@ pub async fn find_version_in_siblings(
             continue;
         };
 
-        // Count occurrences of version
-        let version_count = content.matches(version).count();
+        // Count occurrences of version (not inside a longer one: `2.0` in
+        // `12.0.1`)
+        let version_count = standalone_version_positions(&content, version).len();
 
         // Count occurrences of hash if provided
         let hash_count = if let Some(h) = hash {
@@ -1240,4 +1241,70 @@ pub async fn find_version_in_siblings(
     }
 
     Ok(None)
+}
+
+/// Byte offsets of the occurrences of `version` in `content` that are not
+/// part of a longer version: no digit or `.` right before or after
+/// (`2.0` is not in `12.0.1` or `2.0.1`).
+pub fn standalone_version_positions(content: &str, version: &str) -> Vec<usize> {
+    let part_of_version = |c: char| c.is_ascii_digit() || c == '.';
+    if version.is_empty() {
+        return Vec::new();
+    }
+    content
+        .match_indices(version)
+        .filter(|&(idx, _)| {
+            let before = content[..idx].chars().next_back();
+            let after = content[idx + version.len()..].chars().next();
+            !before.is_some_and(part_of_version) && !after.is_some_and(part_of_version)
+        })
+        .map(|(idx, _)| idx)
+        .collect()
+}
+
+/// Replace the single standalone occurrence of `old` (see
+/// [`standalone_version_positions`]) with `new`, or `None` unless there is
+/// exactly one.
+pub fn replace_standalone_version(content: &str, old: &str, new: &str) -> Option<String> {
+    match standalone_version_positions(content, old)[..] {
+        [idx] => Some(format!(
+            "{}{new}{}",
+            &content[..idx],
+            &content[idx + old.len()..]
+        )),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn standalone_version_replacement() {
+        let cases = [
+            // the only occurrence is inside a longer version: not a match
+            ("v2 = { version = \"12.0.1\"; };", "2.0", "2.1", None),
+            ("v2 = { version = \"2.0.1\"; };", "2.0", "2.1", None),
+            (
+                "v1 = { version = \"1.2.3\"; hash = \"h\"; }; v12 = { version = \"12.0.0\"; };",
+                "1.2.3",
+                "1.2.4",
+                Some(
+                    "v1 = { version = \"1.2.4\"; hash = \"h\"; }; v12 = { version = \"12.0.0\"; };",
+                ),
+            ),
+            // a `v` prefix is not part of the version
+            ("tag = \"v2.0\";", "2.0", "2.1", Some("tag = \"v2.1\";")),
+            // two standalone occurrences: ambiguous
+            ("a = \"2.0\"; b = \"2.0\";", "2.0", "2.1", None),
+        ];
+        for (content, old, new, expected) in cases {
+            assert_eq!(
+                replace_standalone_version(content, old, new).as_deref(),
+                expected,
+                "{content}"
+            );
+        }
+    }
 }

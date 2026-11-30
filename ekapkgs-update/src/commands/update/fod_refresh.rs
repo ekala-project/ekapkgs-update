@@ -257,7 +257,8 @@ struct HashSite {
 
 /// Placeholders evaluating to the fake hash, left in by an unfinished
 /// package (heroic's, element's `hash = lib.fakeHash;`).
-const FAKE_HASH_PLACEHOLDERS: [&str; 3] = ["lib.fakeHash", "lib.fakeSha256", "lib.fakeSri"];
+pub(super) const FAKE_HASH_PLACEHOLDERS: [&str; 3] =
+    ["lib.fakeHash", "lib.fakeSha256", "lib.fakeSri"];
 
 impl HashSite {
     /// Replace the text at this site with the string literal `new`.
@@ -307,18 +308,7 @@ async fn locate_hash(package_dir: &Path, hash: &str) -> anyhow::Result<HashSite>
     let forms = hash_notations(hash);
     let mut found = Vec::new();
 
-    let mut entries = tokio::fs::read_dir(package_dir)
-        .await
-        .with_context(|| format!("read directory {}", package_dir.display()))?;
-    while let Some(entry) = entries.next_entry().await? {
-        let path = entry.path();
-        let searchable = path
-            .extension()
-            .is_some_and(|ext| ext == "nix" || ext == "json");
-        if !searchable || !entry.file_type().await?.is_file() {
-            continue;
-        }
-        let content = tokio::fs::read_to_string(&path).await?;
+    for (path, content) in super::file_update::package_files(package_dir).await? {
         let quoted: Vec<String> = forms.iter().map(|form| format!("\"{form}\"")).collect();
         let placeholders = (hash == FAKE_HASH).then_some(FAKE_HASH_PLACEHOLDERS);
         let texts = quoted
@@ -358,7 +348,7 @@ async fn locate_hash(package_dir: &Path, hash: &str) -> anyhow::Result<HashSite>
 
 /// Byte offsets of `text`, not as part of a longer identifier
 /// (`lib.fakeHash` but not `lib.fakeHashes`).
-fn text_offsets(content: &str, text: &str) -> Vec<usize> {
+pub(super) fn text_offsets(content: &str, text: &str) -> Vec<usize> {
     let ident = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '\'' | '-' | '.');
     content
         .match_indices(text)
@@ -407,7 +397,7 @@ pub(super) fn same_hash(sri: &str, other: &str) -> bool {
 
 /// The spellings of an SRI hash a package may use: SRI itself and, for
 /// sha256, the bare nix32 and base16 forms (`sha256 = "…";`).
-fn hash_notations(sri: &str) -> Vec<String> {
+pub(super) fn hash_notations(sri: &str) -> Vec<String> {
     let mut forms = vec![sri.to_owned()];
     if let Some(bytes) = sri
         .strip_prefix("sha256-")

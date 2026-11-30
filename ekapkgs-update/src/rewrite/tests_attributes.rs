@@ -158,3 +158,25 @@ fn test_find_and_update_attr_name_boundary() {
         }
     }
 }
+
+#[test]
+fn find_and_update_attr_refuses_several_bindings() {
+    // A helper pinned to the same version string: which binding is the
+    // package's can't be told, so nothing is rewritten.
+    let content = r#"{
+  version = "1.2.0";
+  helper = mkDerivation { version = "1.2.0"; };
+}"#;
+    assert!(matches!(
+        find_and_update_attr(content, "version", "1.3.0", Some("1.2.0")),
+        Err(super::error::RewriteError::Structural(_))
+    ));
+    // One binding of the old value among others is fine.
+    let content = r#"{
+  version = "1.2.0";
+  helper = mkDerivation { version = "0.9"; };
+}"#;
+    let updated = find_and_update_attr(content, "version", "1.3.0", Some("1.2.0")).unwrap();
+    assert!(updated.contains(r#"version = "1.3.0";"#));
+    assert!(updated.contains(r#"version = "0.9";"#));
+}

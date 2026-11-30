@@ -2,8 +2,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use tracing::{debug, info, warn};
+use walkdir::WalkDir;
 
-use super::variants::find_version_in_siblings;
+use super::variants::{find_version_in_siblings, replace_standalone_version};
 use crate::commands::migrate::{convert_to_final_attrs_pattern_generic, fix_closing_brace};
 use crate::nix::is_many_variants_package;
 use crate::rewrite::{
@@ -93,8 +94,16 @@ pub async fn update_nix_file(
                                 .await
                                 .with_context(|| format!("read sibling file {sibling_path}"))?;
 
-                            // Try simple string replacement for mkManyVariants files
-                            let updated = sibling_content.replace(old_version, new_version);
+                            // The sibling has the version exactly once (outside
+                            // longer versions); replace that occurrence
+                            let updated = replace_standalone_version(
+                                &sibling_content,
+                                old_version,
+                                new_version,
+                            )
+                            .with_context(|| {
+                                format!("version {old_version} not found once in {sibling_path}")
+                            })?;
                             (updated, PathBuf::from(sibling_path))
                         },
                         None => {
@@ -179,7 +188,7 @@ pub async fn update_nix_file(
             // wherever it is bound (`cliHash = "…";` in a `let`)
             let hash_attrs = ["hash", "sha256", "outputHash", "src-hash"];
 
-            hash_attrs
+            let in_file = hash_attrs
                 .iter()
                 .find_map(|&attr_name| {
                     find_and_update_attr(&updated_content, attr_name, new_h, Some(old_h))
@@ -189,14 +198,31 @@ pub async fn update_nix_file(
                         })
                 })
                 .or_else(|| replace_unique_literal(&updated_content, old_h, new_h))
-                .with_context(|| {
-                    format!(
-                        "source hash {old_h} is not bound by {} and does not appear exactly once \
-                         as a string in {}",
-                        hash_attrs.join("/"),
-                        file_path.display()
-                    )
-                })?
+                .or_else(|| {
+                    is_placeholder_hash(old_h)
+                        .then(|| replace_hash_placeholder(&updated_content, new_h))
+                        .flatten()
+                });
+            match in_file {
+                Some(content) => content,
+                None => {
+                    // Kept in a data file next to it (`sources.json`,
+                    // `hashes.nix`): the hash's one literal among the
+                    // package directory's other files.
+                    update_hash_in_sibling_file(file_path, old_h, new_h)
+                        .await?
+                        .with_context(|| {
+                            format!(
+                                "source hash {old_h} is not bound by {} in {} and does not \
+                                 appear exactly once as a string among the package directory's \
+                                 .nix/.json files",
+                                hash_attrs.join("/"),
+                                file_path.display()
+                            )
+                        })?;
+                    updated_content
+                },
+            }
         }
     } else {
         updated_content
@@ -207,6 +233,35 @@ pub async fn update_nix_file(
         .await
         .with_context(|| format!("write nix file {}", actual_file_path.display()))?;
     Ok(actual_file_path)
+}
+
+/// Whether `hash` is the value of a `lib.fakeHash`/`lib.fakeSri`/
+/// `lib.fakeSha256` placeholder an unfinished package leaves in.
+fn is_placeholder_hash(hash: &str) -> bool {
+    let hash = hash.strip_prefix("sha256:").unwrap_or(hash);
+    hash == "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+        || (hash.len() == 52 && hash.bytes().all(|b| b == b'0'))
+}
+
+/// Replace the file's one `lib.fakeHash`/`lib.fakeSha256`/`lib.fakeSri` with
+/// the string literal `new`.
+fn replace_hash_placeholder(content: &str, new: &str) -> Option<String> {
+    let mut sites = super::fod_refresh::FAKE_HASH_PLACEHOLDERS
+        .iter()
+        .flat_map(|text| {
+            super::fod_refresh::text_offsets(content, text)
+                .into_iter()
+                .map(move |offset| (offset, text.len()))
+        });
+    let (offset, len) = sites.next()?;
+    if sites.next().is_some() {
+        return None;
+    }
+    Some(format!(
+        "{}\"{new}\"{}",
+        &content[..offset],
+        &content[offset + len..]
+    ))
 }
 
 /// Replace the string literal `"old"` with `"new"` if it appears exactly once.
@@ -300,24 +355,64 @@ pub async fn update_hash_attr(
     Ok(())
 }
 
-/// The `.nix`/`.json` files directly in `dir`, with their content.
+/// Most files [`package_files`] reads below a package directory. A directory
+/// with more is a shared one (`pkgs/top-level`, a scope's directory), where
+/// only the files directly in it are the package's.
+const MAX_PACKAGE_FILES: usize = 256;
+
+/// How deep [`package_files`] looks below the package directory
+/// (`./deps/x86_64-linux/hashes.nix` is depth 3).
+const MAX_PACKAGE_DEPTH: usize = 3;
+
+/// The `.nix`/`.json` files of the package in `dir`, with their content:
+/// those in `dir` and its subdirectories (`./deps/*.nix`; hidden ones
+/// skipped), or only those directly in `dir` when it holds more than
+/// [`MAX_PACKAGE_FILES`].
 pub(super) async fn package_files(dir: &Path) -> anyhow::Result<Vec<(PathBuf, String)>> {
-    let mut files = Vec::new();
-    let mut entries = tokio::fs::read_dir(dir)
+    let root = dir.to_path_buf();
+    let paths = tokio::task::spawn_blocking(move || package_file_paths(&root))
         .await
-        .with_context(|| format!("read directory {}", dir.display()))?;
-    while let Some(entry) = entries.next_entry().await? {
-        let path = entry.path();
-        let wanted = path
-            .extension()
-            .is_some_and(|ext| ext == "nix" || ext == "json");
-        if wanted && entry.file_type().await?.is_file() {
-            let content = tokio::fs::read_to_string(&path).await?;
-            files.push((path, content));
-        }
+        .context("list package files")??;
+    let mut files = Vec::with_capacity(paths.len());
+    for path in paths {
+        let content = tokio::fs::read_to_string(&path)
+            .await
+            .with_context(|| format!("read {}", path.display()))?;
+        files.push((path, content));
     }
-    files.sort();
     Ok(files)
+}
+
+/// The paths for [`package_files`], sorted.
+fn package_file_paths(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    // `cap`: stop once there are more paths than that.
+    let walk = |depth: usize, cap: Option<usize>| -> anyhow::Result<Vec<PathBuf>> {
+        let mut paths = Vec::new();
+        let entries = WalkDir::new(dir)
+            .max_depth(depth)
+            .into_iter()
+            .filter_entry(|e| e.depth() == 0 || !e.file_name().to_string_lossy().starts_with('.'));
+        for entry in entries {
+            let entry = entry.with_context(|| format!("read directory {}", dir.display()))?;
+            let wanted = entry
+                .path()
+                .extension()
+                .is_some_and(|ext| ext == "nix" || ext == "json");
+            if wanted && entry.file_type().is_file() {
+                paths.push(entry.into_path());
+                if cap.is_some_and(|cap| paths.len() > cap) {
+                    return Ok(paths);
+                }
+            }
+        }
+        Ok(paths)
+    };
+    let mut paths = walk(MAX_PACKAGE_DEPTH, Some(MAX_PACKAGE_FILES))?;
+    if paths.len() > MAX_PACKAGE_FILES {
+        paths = walk(1, None)?;
+    }
+    paths.sort();
+    Ok(paths)
 }
 
 /// Replace the string literal `old` where it appears exactly once among
@@ -339,6 +434,32 @@ fn plan_unique_literal(
         path.clone(),
         content.replacen(&quoted, &format!("\"{new}\""), 1),
     ))
+}
+
+/// Replace the source hash `old` where it appears exactly once among the
+/// `.nix`/`.json` files next to `file_path` (`file_path` itself, which does
+/// not contain it, excluded), writing that file. Returns the file written.
+async fn update_hash_in_sibling_file(
+    file_path: &Path,
+    old: &str,
+    new: &str,
+) -> anyhow::Result<Option<PathBuf>> {
+    let Some(dir) = file_path.parent() else {
+        return Ok(None);
+    };
+    let files: Vec<_> = package_files(dir)
+        .await?
+        .into_iter()
+        .filter(|(path, _)| path != file_path)
+        .collect();
+    let Some((path, content)) = plan_unique_literal(&files, old, new) else {
+        return Ok(None);
+    };
+    tokio::fs::write(&path, content)
+        .await
+        .with_context(|| format!("write {}", path.display()))?;
+    info!("Updated source hash in {}", path.display());
+    Ok(Some(path))
 }
 
 async fn replace_unique_literal_in_dir(
@@ -480,6 +601,102 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{plan_unique_literal, replace_unique_literal, update_json_version};
+
+    #[test]
+    fn package_files_include_subdirectories_of_a_package() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for file in [
+            "default.nix",
+            "deps/x86_64-linux/hashes.nix",
+            "deps/sources.json",
+            ".git/config.nix",
+            "README.md",
+        ] {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "{}").unwrap();
+        }
+        let found: Vec<_> = super::package_file_paths(root)
+            .unwrap()
+            .into_iter()
+            .map(|p| p.strip_prefix(root).unwrap().to_path_buf())
+            .collect();
+        assert_eq!(
+            found,
+            [
+                "default.nix",
+                "deps/sources.json",
+                "deps/x86_64-linux/hashes.nix"
+            ]
+            .map(PathBuf::from)
+        );
+
+        // A shared directory (many packages below it): only its own files.
+        for i in 0..=super::MAX_PACKAGE_FILES {
+            let path = root.join(format!("pkgs/p{i}/default.nix"));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "{}").unwrap();
+        }
+        let found = super::package_file_paths(root).unwrap();
+        assert_eq!(found, vec![root.join("default.nix")]);
+    }
+
+    #[tokio::test]
+    async fn source_hash_in_a_data_file_next_to_the_expression() {
+        let dir = tempfile::tempdir().unwrap();
+        let nix = dir.path().join("default.nix");
+        std::fs::write(
+            &nix,
+            "let sources = builtins.fromJSON (builtins.readFile ./sources.json); in {\n  \
+             version = \"1.0\";\n  src = fetchurl { inherit (sources) hash; };\n}\n",
+        )
+        .unwrap();
+        let json = dir.path().join("sources.json");
+        std::fs::write(&json, "{ \"hash\": \"sha256-old\" }\n").unwrap();
+
+        super::update_nix_file(
+            "default.nix",
+            "pkg",
+            &nix,
+            "1.0",
+            "1.1",
+            Some("sha256-old"),
+            Some("sha256-new"),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            std::fs::read_to_string(&nix)
+                .unwrap()
+                .contains("version = \"1.1\";")
+        );
+        assert_eq!(
+            std::fs::read_to_string(&json).unwrap(),
+            "{ \"hash\": \"sha256-new\" }\n"
+        );
+    }
+
+    #[test]
+    fn hash_placeholders() {
+        use super::{is_placeholder_hash, replace_hash_placeholder};
+        assert!(is_placeholder_hash(
+            "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+        ));
+        assert!(is_placeholder_hash(&"0".repeat(52)));
+        assert!(!is_placeholder_hash("sha256-abc"));
+        assert_eq!(
+            replace_hash_placeholder("src = fetchurl { hash = lib.fakeHash; };", "sha256-x")
+                .as_deref(),
+            Some("src = fetchurl { hash = \"sha256-x\"; };")
+        );
+        // Two placeholders (another FOD left unfinished): ambiguous.
+        assert_eq!(
+            replace_hash_placeholder("a = lib.fakeHash; b = lib.fakeSha256;", "sha256-x"),
+            None
+        );
+    }
 
     #[test]
     fn json_data_files() {
