@@ -488,6 +488,142 @@ pub(super) async fn perform_update(
         )
         .await;
 
+    // A failed update that Claude Code fixes continues like one that built
+    // (tests, rebuild limit, interactive confirmation, PR).
+    let update_result = 'outcome: {
+        match update_result {
+            Err(e) => {
+                // Update failed - record the failure log
+                let error_message = format!("{e:#}");
+                warn!("{}: Update failed: {}", attr_path, error_message);
+                let failure = attempt.failure(&error_message);
+
+                // Attempt Claude Code fix if enabled and error is plausibly fixable
+                if let Some(fix_config) = claude_fix {
+                    if !super::claude_fix::should_attempt_claude_fix(&error_message) {
+                        debug!(
+                            "{}: Skipping Claude fix — error is not fixable by editing Nix files",
+                            attr_path
+                        );
+                    } else {
+                        // Read the Nix file content for context
+                        let nix_file_content = tokio::fs::read_to_string(&worktree_file_path)
+                            .await
+                            .unwrap_or_default();
+                        let relative_path = relative_file_location.to_string_lossy().to_string();
+
+                        let handle = attempt.tracker.start(UpdatePhase::AgentFix).await;
+                        let fix_result = super::claude_fix::attempt_claude_fix(
+                            &worktree_path,
+                            &worktree_entry_str,
+                            attr_path,
+                            &error_message,
+                            Some(&error_message),
+                            &relative_path,
+                            &nix_file_content,
+                            current_version,
+                            new_version,
+                            fix_config,
+                        )
+                        .await;
+                        record_agent_fix(handle, &fix_result).await;
+
+                        if matches!(fix_result, ClaudeFixResult::Fixed) {
+                            info!(
+                                "{}: Claude Code fixed the build! Proceeding with update.",
+                                attr_path
+                            );
+                            let test_result = test_after_fix(
+                                &attempt,
+                                &worktree_entry_str,
+                                attr_path,
+                                run_passthru_tests,
+                            )
+                            .await;
+                            break 'outcome Ok(UpdateOutcome {
+                                removed_patches: Vec::new(),
+                                test_result,
+                                components: Vec::new(),
+                            });
+                        }
+                        log_unfixed(attr_path, &fix_result);
+                    } // else (should_attempt_claude_fix)
+                }
+
+                // Preserve failure artifacts if requested
+                let artifacts_path = if preserve_failures {
+                    let test_output = match &failure {
+                        UpdateError::TestError { output, .. } => Some(output.clone()),
+                        _ => None,
+                    };
+                    match preserve_failure(
+                        session_id,
+                        req.repo(),
+                        attr_path,
+                        failure.phase(),
+                        &repo_dir,
+                        &worktree_path,
+                        &worktree_entry_point,
+                        &failure,
+                        Some(error_message.clone()), // Build/update error message
+                        test_output,
+                    )
+                    .await
+                    {
+                        Ok(artifacts) => {
+                            info!("{}: Preserved failure artifacts", attr_path);
+                            let path = artifacts.package_dir().to_string_lossy().to_string();
+                            if let Err(db_err) = db
+                                .set_failed_phase_artifacts(
+                                    session_id,
+                                    req.repo(),
+                                    attr_path,
+                                    &path,
+                                )
+                                .await
+                            {
+                                warn!(
+                                    "{}: Failed to link failure artifacts: {}",
+                                    attr_path, db_err
+                                );
+                            }
+                            Some(path)
+                        },
+                        Err(preserve_err) => {
+                            warn!(
+                                "{}: Failed to preserve failure artifacts: {}",
+                                attr_path, preserve_err
+                            );
+                            None
+                        },
+                    }
+                } else {
+                    None
+                };
+
+                // Clean up the worktree unless it was preserved (preservation
+                // moves it into the artifacts, or keeps it when only a copy
+                // could be made)
+                if artifacts_path.is_none() {
+                    if let Err(cleanup_err) = cleanup_worktree(&repo_dir, &worktree_path).await {
+                        warn!(
+                            "{}: Failed to clean up worktree: {}",
+                            attr_path, cleanup_err
+                        );
+                    }
+                } else {
+                    debug!(
+                        "{}: Skipping worktree cleanup (preserved for inspection)",
+                        attr_path
+                    );
+                }
+
+                return Ok(attempt.record_failure(&failure, &error_message).await);
+            },
+            other => other,
+        }
+    };
+
     match update_result {
         Ok(UpdateOutcome {
             removed_patches,
@@ -655,175 +791,43 @@ pub(super) async fn perform_update(
             let already = e.downcast_ref::<AlreadyAtVersion>().expect("checked");
             Ok(attempt.already_at_version(already).await)
         },
-        Err(e) => {
-            // Update failed - record the failure log
-            let error_message = format!("{e:#}");
-            warn!("{}: Update failed: {}", attr_path, error_message);
-            let failure = attempt.failure(&error_message);
-
-            // Attempt Claude Code fix if enabled and error is plausibly fixable
-            if let Some(fix_config) = claude_fix {
-                if !super::claude_fix::should_attempt_claude_fix(&error_message) {
-                    debug!(
-                        "{}: Skipping Claude fix — error is not fixable by editing Nix files",
-                        attr_path
-                    );
-                } else {
-                    // Read the Nix file content for context
-                    let nix_file_content = tokio::fs::read_to_string(&worktree_file_path)
-                        .await
-                        .unwrap_or_default();
-                    let relative_path = relative_file_location.to_string_lossy().to_string();
-
-                    let handle = attempt.tracker.start(UpdatePhase::AgentFix).await;
-                    let fix_result = super::claude_fix::attempt_claude_fix(
-                        &worktree_path,
-                        &worktree_entry_str,
-                        attr_path,
-                        &error_message,
-                        Some(&error_message),
-                        &relative_path,
-                        &nix_file_content,
-                        current_version,
-                        new_version,
-                        fix_config,
-                    )
-                    .await;
-                    record_agent_fix(handle, &fix_result).await;
-
-                    if matches!(fix_result, ClaudeFixResult::Fixed) {
-                        info!(
-                            "{}: Claude Code fixed the build! Proceeding with update.",
-                            attr_path
-                        );
-
-                        // Create PR if configured (recording success once it
-                        // exists), else record the success right away.
-                        let mut not_proposed = None;
-                        if let Some(config) = pr_config {
-                            let pr = attempt
-                                .tracker
-                                .run(
-                                    UpdatePhase::PrCreation,
-                                    create_pr_for_update(
-                                        db,
-                                        req.repo(),
-                                        &worktree_path,
-                                        &worktree_entry_str,
-                                        attr_path,
-                                        current_version,
-                                        new_version,
-                                        config,
-                                        fork,
-                                        None, // No rebuild analysis for Claude-fixed updates
-                                        pr_enhancements,
-                                        &crate::commands::update::TestResult::NotRequested,
-                                        &[],
-                                    ),
-                                )
-                                .await;
-                            match attempt.record_pr_outcome(None, pr).await {
-                                Ok((pr_url, pr_number)) => {
-                                    info!(
-                                        "{}: Created PR #{} (Claude-fixed): {}",
-                                        attr_path, pr_number, pr_url
-                                    );
-                                },
-                                Err(failed) => not_proposed = Some(failed),
-                            }
-                        } else {
-                            not_proposed =
-                                Some(not_proposed_without_pr_config(attr_path, new_version));
-                        }
-
-                        // Clean up the worktree
-                        if let Err(cleanup_err) = cleanup_worktree(&repo_dir, &worktree_path).await
-                        {
-                            warn!(
-                                "{}: Failed to clean up worktree: {}",
-                                attr_path, cleanup_err
-                            );
-                        }
-
-                        if let Some(result) = not_proposed {
-                            return Ok(result);
-                        }
-
-                        return Ok(UpdateResult::Updated {
-                            old_version: current_version.clone(),
-                            new_version: new_version.clone(),
-                        });
-                    }
-                    log_unfixed(attr_path, &fix_result);
-                } // else (should_attempt_claude_fix)
-            }
-
-            // Preserve failure artifacts if requested
-            let artifacts_path = if preserve_failures {
-                let test_output = match &failure {
-                    UpdateError::TestError { output, .. } => Some(output.clone()),
-                    _ => None,
-                };
-                match preserve_failure(
-                    session_id,
-                    req.repo(),
-                    attr_path,
-                    failure.phase(),
-                    &repo_dir,
-                    &worktree_path,
-                    &worktree_entry_point,
-                    &failure,
-                    Some(error_message.clone()), // Build/update error message
-                    test_output,
-                )
-                .await
-                {
-                    Ok(artifacts) => {
-                        info!("{}: Preserved failure artifacts", attr_path);
-                        let path = artifacts.package_dir().to_string_lossy().to_string();
-                        if let Err(db_err) = db
-                            .set_failed_phase_artifacts(session_id, req.repo(), attr_path, &path)
-                            .await
-                        {
-                            warn!(
-                                "{}: Failed to link failure artifacts: {}",
-                                attr_path, db_err
-                            );
-                        }
-                        Some(path)
-                    },
-                    Err(preserve_err) => {
-                        warn!(
-                            "{}: Failed to preserve failure artifacts: {}",
-                            attr_path, preserve_err
-                        );
-                        None
-                    },
-                }
-            } else {
-                None
-            };
-
-            // Clean up the worktree unless it was preserved (preservation
-            // moves it into the artifacts, or keeps it when only a copy
-            // could be made)
-            if artifacts_path.is_none() {
-                if let Err(cleanup_err) = cleanup_worktree(&repo_dir, &worktree_path).await {
-                    warn!(
-                        "{}: Failed to clean up worktree: {}",
-                        attr_path, cleanup_err
-                    );
-                }
-            } else {
-                debug!(
-                    "{}: Skipping worktree cleanup (preserved for inspection)",
-                    attr_path
-                );
-            }
-
-            Ok(attempt.record_failure(&failure, &error_message).await)
-        },
+        // Only `AlreadyAtVersion` is left (handled above).
+        Err(e) => Err(e),
     }
+}
+
+/// `passthru.tests` of an update whose build Claude Code fixed (the update
+/// workflow stopped before its own test step). Tracked as the `testing`
+/// phase; an evaluation error counts as a failure (a draft PR).
+async fn test_after_fix(
+    attempt: &Attempt<'_>,
+    entry_point: &str,
+    attr_path: &str,
+    run_passthru_tests: bool,
+) -> crate::commands::update::TestResult {
+    use crate::commands::update::TestResult;
+    if !run_passthru_tests {
+        return TestResult::NotRequested;
+    }
+    let handle = attempt.tracker.start(UpdatePhase::Testing).await;
+    let result = crate::commands::update::run_package_tests(entry_point, attr_path, true)
+        .await
+        .unwrap_or_else(|e| TestResult::Failed(format!("{e:#}")));
+    match &result {
+        TestResult::Passed => handle.success().await,
+        TestResult::Failed(output) => {
+            handle
+                .fail(UpdateError::TestError {
+                    phase: UpdatePhase::Testing,
+                    test_name: Some(format!("{attr_path}.passthru.tests")),
+                    output: output.clone(),
+                    exit_code: 1,
+                })
+                .await;
+        },
+        TestResult::NoTests | TestResult::NotRequested => handle.skipped().await,
+    }
+    result
 }
 
 /// Result of a worktree update that built but cannot be proposed because
@@ -1026,10 +1030,8 @@ pub(super) async fn perform_direct_update(
 
     // The update edits the shared working tree in place: nothing may sync
     // or index the checkout until it is committed or reverted.
-    let checkout_lock = get_repo_dir_from_entry_point(eval_entry_point)
-        .await
-        .ok()
-        .map(|dir| crate::git::checkout_lock(&dir));
+    let repo_dir = get_repo_dir_from_entry_point(eval_entry_point).await.ok();
+    let checkout_lock = repo_dir.as_deref().map(crate::git::checkout_lock);
     let _checkout = match &checkout_lock {
         Some(lock) => Some(lock.lock().await),
         None => None,
@@ -1170,19 +1172,25 @@ pub(super) async fn perform_direct_update(
                         .await
                         .unwrap_or_default();
 
-                    // In branch mode, use the repo working directory as the "worktree"
-                    let repo_dir = std::path::Path::new(&file_location)
-                        .parent()
-                        .unwrap_or(std::path::Path::new("."));
+                    // In branch mode the checkout is the "worktree": claude
+                    // works from its root, like in a worktree, with the
+                    // package file relative to it.
+                    let package_dir = Path::new(&file_location).parent().unwrap_or(Path::new("."));
+                    let claude_dir = repo_dir.as_deref().unwrap_or(package_dir);
+                    let relative_file = relative_to_repo(Path::new(&file_location), claude_dir)
+                        .map_or_else(
+                            || file_location.clone(),
+                            |p| p.to_string_lossy().into_owned(),
+                        );
 
                     let handle = attempt.tracker.start(UpdatePhase::AgentFix).await;
                     let fix_result = super::claude_fix::attempt_claude_fix(
-                        repo_dir,
+                        claude_dir,
                         eval_entry_point,
                         attr_path,
                         &error_message,
                         Some(&error_message),
-                        &file_location,
+                        &relative_file,
                         &nix_file_content,
                         current_version,
                         new_version,
@@ -1192,7 +1200,39 @@ pub(super) async fn perform_direct_update(
                     record_agent_fix(handle, &fix_result).await;
 
                     if matches!(fix_result, ClaudeFixResult::Fixed) {
-                        info!("{}: Claude Code fixed the build! Committing.", attr_path);
+                        info!("{}: Claude Code fixed the build!", attr_path);
+                        // Branch mode fails an update whose tests fail (see
+                        // above), fixed or not.
+                        if let crate::commands::update::TestResult::Failed(stderr) = test_after_fix(
+                            &attempt,
+                            eval_entry_point,
+                            attr_path,
+                            run_passthru_tests,
+                        )
+                        .await
+                        {
+                            let error_message = format!(
+                                "passthru.tests failed after the fixed update to \
+                                 {new_version}:\n{stderr}"
+                            );
+                            let failure = attempt.failure(&error_message);
+                            {
+                                let _lock = git_mutex.lock().await;
+                                if preserve_failures {
+                                    preserve_direct_failure(
+                                        &attempt,
+                                        &snapshot,
+                                        eval_entry_point,
+                                        &failure,
+                                        &error_message,
+                                    )
+                                    .await;
+                                }
+                                info!("{}: Reverting {}...", attr_path, pkg_dir);
+                                snapshot.revert(attr_path, &pkg_dir).await;
+                            }
+                            return Ok(attempt.record_failure(&failure, &error_message).await);
+                        }
 
                         return Ok(commit_direct_update(
                             &attempt,

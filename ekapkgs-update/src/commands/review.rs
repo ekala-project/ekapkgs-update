@@ -1195,6 +1195,8 @@ async fn run_best_practices_review(
         command.env_remove(var);
     }
     let mut child = command.spawn().context("spawn best-practices agent")?;
+    // Kill the agent's process group if this task is aborted mid-run.
+    let mut group_guard = crate::commands::run::claude_fix::ProcessGroupGuard::new(&child);
 
     if let Some(mut stdin) = child.stdin.take() {
         stdin
@@ -1220,15 +1222,18 @@ async fn run_best_practices_review(
     let stdout = match tokio::time::timeout(timeout, read_output).await {
         Ok(Ok(out)) => {
             let _ = child.wait().await;
+            group_guard.disarm();
             String::from_utf8_lossy(&out).to_string()
         },
         Ok(Err(e)) => {
             crate::commands::run::claude_fix::kill_process_group(&mut child).await;
+            group_guard.disarm();
             anyhow::bail!("agent process error: {e}")
         },
         Err(_) => {
             // The agent's own subprocesses share its process group.
             crate::commands::run::claude_fix::kill_process_group(&mut child).await;
+            group_guard.disarm();
             anyhow::bail!("best-practices agent timed out after {timeout_secs}s")
         },
     };
