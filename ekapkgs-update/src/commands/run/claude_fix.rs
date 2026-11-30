@@ -30,6 +30,36 @@ where
     })
 }
 
+/// Kills a child's process group when dropped while armed: the task running
+/// it was aborted (shutdown), and `kill_on_drop` alone would only kill the
+/// child, orphaning what it started (a `nix-build` from claude's Bash tool).
+/// Declare it after the child, so it is dropped first, while the child (not
+/// yet reaped) still holds its pid as the group id. Disarm it once the child
+/// was waited for or killed.
+pub(crate) struct ProcessGroupGuard(Option<u32>);
+
+impl ProcessGroupGuard {
+    pub(crate) fn new(child: &tokio::process::Child) -> Self {
+        Self(child.id())
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0.take() {
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", "--", &format!("-{pid}")])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
 /// Kill `child` and everything in its process group (it was spawned with
 /// `process_group(0)`, so the group id is its pid), then reap it.
 pub(crate) async fn kill_process_group(child: &mut tokio::process::Child) {
@@ -164,6 +194,10 @@ pub async fn attempt_claude_fix(
         worktree_entry_point,
     );
 
+    // The tree as Claude finds it (the failed bump is uncommitted too), to
+    // tell a no-op run from one that changed something.
+    let before = tree_fingerprint(worktree_path).await;
+
     info!(
         "{}: Invoking Claude Code CLI to attempt build fix (max_turns={}, timeout={}s)",
         attr_path, config.max_turns, config.timeout_secs
@@ -199,6 +233,8 @@ pub async fn attempt_claude_fix(
         },
     };
 
+    let mut group_guard = ProcessGroupGuard::new(&child);
+
     // Write prompt to stdin
     if let Some(mut stdin) = child.stdin.take() {
         if let Err(e) = stdin.write_all(prompt.as_bytes()).await {
@@ -215,10 +251,14 @@ pub async fn attempt_claude_fix(
     let timeout = Duration::from_secs(config.timeout_secs);
     let stdout_reader = spawn_reader(child.stdout.take());
     let stderr_reader = spawn_reader(child.stderr.take());
-    let status = match tokio::time::timeout(timeout, child.wait()).await {
+    let waited = tokio::time::timeout(timeout, child.wait()).await;
+    if !matches!(waited, Ok(Ok(_))) {
+        kill_process_group(&mut child).await;
+    }
+    group_guard.disarm();
+    let status = match waited {
         Ok(Ok(status)) => status,
         Ok(Err(e)) => {
-            kill_process_group(&mut child).await;
             return ClaudeFixResult::InvocationError {
                 message: format!("Failed to wait for claude process: {e}"),
             };
@@ -228,7 +268,6 @@ pub async fn attempt_claude_fix(
                 "{}: Claude Code fix attempt timed out after {}s, killing it",
                 attr_path, config.timeout_secs
             );
-            kill_process_group(&mut child).await;
             stdout_reader.abort();
             stderr_reader.abort();
             return ClaudeFixResult::TimedOut;
@@ -265,8 +304,8 @@ pub async fn attempt_claude_fix(
     // Verify Claude actually changed files before running a (potentially expensive)
     // validation build. Without this check, a no-op Claude run would "succeed"
     // because the old code still builds fine.
-    let has_changes = has_uncommitted_changes(worktree_path).await;
-    if !has_changes {
+    let after = tree_fingerprint(worktree_path).await;
+    if before.is_some() && before == after {
         info!(
             "{}: Claude made no file changes — skipping validation",
             attr_path
@@ -405,20 +444,54 @@ pub fn should_attempt_claude_fix(error_message: &str) -> bool {
     !dominated.iter().any(|pat| error_message.contains(pat))
 }
 
-/// Check if a directory has uncommitted changes (staged or unstaged).
-async fn has_uncommitted_changes(dir: &Path) -> bool {
-    let output = Command::new("git")
-        .args(["-C", &dir.to_string_lossy(), "status", "--porcelain"])
-        .output()
-        .await;
-
-    match output {
-        Ok(o) if o.status.success() => {
-            let stdout = String::from_utf8_lossy(&o.stdout);
-            !stdout.trim().is_empty()
-        },
-        _ => false,
+/// The whole working tree of the checkout containing `dir`, tracked and
+/// untracked (not ignored) files alike, as a git tree id: a copy of the
+/// index (so unchanged files are not rehashed) with everything added.
+/// `None` when git fails; the caller then validates rather than guess.
+async fn tree_fingerprint(dir: &Path) -> Option<String> {
+    let git = |args: &[&str], index: Option<&Path>| {
+        let mut cmd = Command::new("git");
+        cmd.arg("-C").arg(dir).args(args);
+        if let Some(index) = index {
+            cmd.env("GIT_INDEX_FILE", index);
+        }
+        cmd.stdin(Stdio::null());
+        cmd.output()
+    };
+    let path = git(
+        &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+        None,
+    )
+    .await
+    .ok()
+    .filter(|o| o.status.success())?;
+    let real_index = String::from_utf8_lossy(&path.stdout).trim().to_owned();
+    let tmp = tempfile::tempdir().ok()?;
+    let index = tmp.path().join("index");
+    if tokio::fs::copy(&real_index, &index).await.is_ok() {
+        // Keep the real index's mtime: git trusts an entry's cached stat
+        // unless it is "racily clean" (not older than the index file), so
+        // a fresh mtime on the copy would hide same-size edits made within
+        // the filesystem's timestamp granularity, and make the result
+        // depend on timing.
+        if let Ok(modified) = std::fs::metadata(&real_index).and_then(|m| m.modified()) {
+            let _ = std::fs::File::options()
+                .write(true)
+                .open(&index)
+                .and_then(|f| f.set_modified(modified));
+        }
+    } else {
+        // A fresh repository without an index: start empty.
+        let _ = tokio::fs::remove_file(&index).await;
     }
+    let added = git(&["add", "-A", "--", ":/"], Some(&index)).await.ok()?;
+    if !added.status.success() {
+        return None;
+    }
+    let tree = git(&["write-tree"], Some(&index)).await.ok()?;
+    tree.status
+        .success()
+        .then(|| String::from_utf8_lossy(&tree.stdout).trim().to_owned())
 }
 
 /// Generate a git diff of uncommitted changes in the worktree.
@@ -453,6 +526,53 @@ fn truncate_tail(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+
+    /// A no-op Claude run leaves the fingerprint alone even though the
+    /// failed bump is uncommitted; any edit or new file changes it.
+    #[tokio::test]
+    async fn tree_fingerprint_tells_edits_from_no_ops() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        git(repo, &["init", "-q"]);
+        std::fs::create_dir(repo.join("pkgs")).unwrap();
+        std::fs::write(repo.join("pkgs/default.nix"), "1").unwrap();
+        git(repo, &["add", "-A"]);
+        git(repo, &["commit", "-qm", "init"]);
+        // The failed bump, uncommitted.
+        std::fs::write(repo.join("pkgs/default.nix"), "2").unwrap();
+
+        let pkg = repo.join("pkgs");
+        let before = tree_fingerprint(&pkg).await;
+        assert!(before.is_some());
+        assert_eq!(tree_fingerprint(&pkg).await, before);
+
+        std::fs::write(repo.join("pkgs/default.nix"), "3").unwrap();
+        let edited = tree_fingerprint(&pkg).await;
+        assert_ne!(edited, before);
+
+        std::fs::write(repo.join("new.patch"), "x").unwrap();
+        assert_ne!(tree_fingerprint(&pkg).await, edited);
+        // The real index is untouched.
+        let status = std::process::Command::new("git")
+            .args(["status", "--porcelain"])
+            .current_dir(repo)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&status.stdout),
+            " M pkgs/default.nix\n?? new.patch\n"
+        );
+    }
 
     #[test]
     fn test_build_claude_prompt_contains_required_sections() {
