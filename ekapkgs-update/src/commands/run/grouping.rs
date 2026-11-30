@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
 
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use super::types::{GroupRequest, UpdateJob, UpdateRequest};
 use crate::database::Database;
@@ -28,6 +28,19 @@ pub async fn group_jobs(
     repo: &str,
     requests: Vec<UpdateRequest>,
     roots: &BTreeMap<String, String>,
+) -> Vec<UpdateJob> {
+    group_jobs_excluding(db, repo, requests, roots, &HashSet::new()).await
+}
+
+/// As [`group_jobs`], but members in `dispatched_alone` (already sent as
+/// single jobs this run) are not added for their pending update: they are
+/// still verified, but not edited and proposed a second time.
+pub(super) async fn group_jobs_excluding(
+    db: &Database,
+    repo: &str,
+    requests: Vec<UpdateRequest>,
+    roots: &BTreeMap<String, String>,
+    dispatched_alone: &HashSet<String>,
 ) -> Vec<UpdateJob> {
     let mut jobs = Vec::new();
     let mut grouped: BTreeMap<&str, Vec<UpdateRequest>> = BTreeMap::new();
@@ -63,6 +76,11 @@ pub async fn group_jobs(
             verify.push(member.attr_path.clone());
             if let Some(req) = by_attr.remove(&member.attr_path) {
                 group_members.push(req);
+            } else if dispatched_alone.contains(&member.attr_path) {
+                debug!(
+                    "group {root}: {} was already dispatched alone this run",
+                    member.attr_path
+                );
             } else if let Some((current, latest)) = member.pending_update(now) {
                 group_members.push(UpdateRequest {
                     attr_path: member.attr_path.clone(),
@@ -149,6 +167,9 @@ pub(super) struct RunGroups {
     /// The enumeration stopped early (stream error, failed `iets`): `known`
     /// is partial, so the stored groups must not be replaced from it.
     incomplete: std::sync::atomic::AtomicBool,
+    /// Requests passed through as single jobs (a root checked before any
+    /// child declared it): not to be proposed again by a group job.
+    dispatched_alone: Mutex<HashSet<String>>,
 }
 
 impl RunGroups {
@@ -174,6 +195,11 @@ impl RunGroups {
     pub(super) fn note_incomplete(&self) {
         self.incomplete
             .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// `attr` was sent on as a single job.
+    pub(super) fn note_dispatched_alone(&self, attr: &str) {
+        lock(&self.dispatched_alone).insert(attr.to_owned());
     }
 
     pub(super) fn note_declaration(&self, attr: &str, parent: Option<String>) {
@@ -238,7 +264,8 @@ impl RunGroups {
         } else if let Err(e) = db.replace_groups(repo, &parents, &roots).await {
             warn!("Failed to store update groups: {e:#}");
         }
-        group_jobs(db, repo, held, &roots).await
+        let dispatched_alone = lock(&self.dispatched_alone).clone();
+        group_jobs_excluding(db, repo, held, &roots, &dispatched_alone).await
     }
 }
 
@@ -282,5 +309,47 @@ mod tests {
         groups.note_known("aws-crt-cpp");
         groups.finish(&db, "", Vec::new()).await;
         assert!(db.group_roots("").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_root_dispatched_alone_is_not_proposed_again_by_its_group() {
+        let db = setup_db().await;
+        for attr in ["aws-c-io", "aws-crt-cpp"] {
+            db.upsert_package_info("", attr, "1.0", &PackageInfo::default())
+                .await
+                .unwrap();
+            db.record_update_available("", attr, "1.0", "1.1")
+                .await
+                .unwrap();
+        }
+        let request = |attr: &str| UpdateRequest {
+            attr_path: attr.to_owned(),
+            drv_path: None,
+            current_version: "1.0".to_owned(),
+            new_version: "1.1".to_owned(),
+            repo_name: None,
+            eval_entry_point: None,
+            pr_config: None,
+            fork: None,
+        };
+
+        // First run: the root is evaluated before its child declares it,
+        // so it goes out as a single job.
+        let groups = RunGroups::load(&db, "").await;
+        groups.note_known("aws-crt-cpp");
+        groups.note_declaration("aws-crt-cpp", None);
+        assert!(!groups.should_hold("aws-crt-cpp"));
+        groups.note_dispatched_alone("aws-crt-cpp");
+        groups.note_known("aws-c-io");
+        groups.note_declaration("aws-c-io", Some("aws-crt-cpp".to_owned()));
+        assert!(groups.should_hold("aws-c-io"));
+
+        let jobs = groups.finish(&db, "", vec![request("aws-c-io")]).await;
+        let [UpdateJob::Group(group)] = jobs.as_slice() else {
+            panic!("expected one group job: {jobs:?}");
+        };
+        let members: Vec<&str> = group.members.iter().map(|m| m.attr_path.as_str()).collect();
+        assert_eq!(members, ["aws-c-io"]);
+        assert!(group.verify.iter().any(|a| a == "aws-crt-cpp"));
     }
 }

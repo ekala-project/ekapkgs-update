@@ -268,6 +268,27 @@ async fn live_foreign_owner(worktree_path: &Path) -> Option<i64> {
     (same_host && pid != ours && crate::host::pid_alive(pid) == Some(true)).then_some(pid)
 }
 
+/// The commit checked out in `dir`.
+///
+/// # Errors
+///
+/// Returns an error if `git rev-parse HEAD` fails.
+pub async fn head_commit(dir: &Path) -> anyhow::Result<String> {
+    let output = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(dir)
+        .output()
+        .await
+        .context("run git rev-parse HEAD")?;
+    anyhow::ensure!(
+        output.status.success(),
+        "git rev-parse HEAD in {}: {}",
+        dir.display(),
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
 /// Clean up a git worktree
 ///
 /// # Arguments
@@ -452,10 +473,12 @@ pub fn commit_message(title: &str) -> String {
     )
 }
 
-/// Stage every change in `worktree_path` and commit it as `title`.
+/// Stage every change in `worktree_path` and commit it as `title`; with a
+/// GitHub App, as its bot (the identity of `remote`'s installation, like
+/// [`create_and_push_branch`]).
 ///
 /// Returns `false` (without committing) when there is nothing to commit.
-pub async fn commit_all(worktree_path: &Path, title: &str) -> anyhow::Result<bool> {
+pub async fn commit_all(worktree_path: &Path, title: &str, remote: &str) -> anyhow::Result<bool> {
     let output = run_git(Some(worktree_path), ["add", "-A"]).await?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -469,9 +492,11 @@ pub async fn commit_all(worktree_path: &Path, title: &str) -> anyhow::Result<boo
     if output.status.success() {
         return Ok(false);
     }
-    let output = run_git(
+    let env = github_git_env(Some(worktree_path), remote).await?;
+    let output = run_git_env(
         Some(worktree_path),
         ["commit", "-m", &commit_message(title)],
+        &env,
     )
     .await?;
     if !output.status.success() {
@@ -499,10 +524,13 @@ pub async fn force_push_branch(
         let stderr = String::from_utf8_lossy(&output.stderr);
         anyhow::bail!("Failed to create branch '{branch_name}': {stderr}");
     }
+    // With a GitHub App: push with its installation token.
+    let env = github_git_env(Some(worktree_path), remote_repo).await?;
     let push_target = format!("+{branch_name}:{branch_name}");
-    let output = run_git(
+    let output = run_git_env(
         Some(worktree_path),
         ["push", "-u", remote_repo, &push_target],
+        &env,
     )
     .await?;
     if !output.status.success() {

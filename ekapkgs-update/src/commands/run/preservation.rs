@@ -97,6 +97,9 @@ fn package_dir_name(repo_name: &str, attr_path: &str) -> String {
 
 /// Preserve a failed update's context for later inspection.
 ///
+/// `changes.diff` holds everything changed in the worktree since
+/// `diff_base` (a group's start commit, so its member commits are in it).
+///
 /// The worktree itself ends up in `<artifacts>/worktree`: it is moved there
 /// with `git worktree move` (the original location is gone afterwards, and
 /// the preserved copy stays a working git worktree, which `autofix` and
@@ -111,6 +114,7 @@ pub async fn preserve_failure(
     phase: UpdatePhase,
     repo_dir: &Path,
     worktree_path: &Path,
+    diff_base: &str,
     entry_point: &Path,
     error: &UpdateError,
     build_log: Option<String>,
@@ -124,6 +128,7 @@ pub async fn preserve_failure(
         phase,
         repo_dir,
         worktree_path,
+        diff_base,
         entry_point,
         error,
         build_log,
@@ -141,6 +146,7 @@ async fn preserve_failure_in(
     phase: UpdatePhase,
     repo_dir: &Path,
     worktree_path: &Path,
+    diff_base: &str,
     entry_point: &Path,
     error: &UpdateError,
     build_log: Option<String>,
@@ -176,7 +182,7 @@ async fn preserve_failure_in(
     };
 
     // Generate and save diff
-    let diff = generate_diff(worktree_path).await?;
+    let diff = generate_diff(worktree_path, diff_base).await?;
     let diff_path = base_path.join("changes.diff");
     fs::write(&diff_path, diff).await?;
     debug!("{}: Diff generated and saved", attr_path);
@@ -364,6 +370,7 @@ async fn preserve_branch_failure_in(
             ctx.error.phase(),
             repo_dir,
             &staging,
+            &base,
             &staging.join(&relative_entry),
             ctx.error,
             Some(ctx.error_log.to_owned()),
@@ -477,9 +484,11 @@ fn copy_dir_all<'a>(
 }
 
 /// Generate a git diff of uncommitted changes in the worktree
-async fn generate_diff(worktree_path: &Path) -> anyhow::Result<String> {
+/// Everything changed since `base` (a group's member commits as well as the
+/// uncommitted rest; `HEAD` for a single update, which commits nothing).
+async fn generate_diff(worktree_path: &Path, base: &str) -> anyhow::Result<String> {
     let output = Command::new("git")
-        .args(["-C", &worktree_path.to_string_lossy(), "diff", "HEAD"])
+        .args(["-C", &worktree_path.to_string_lossy(), "diff", base])
         .output()
         .await?;
 
