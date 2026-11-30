@@ -14,6 +14,7 @@ mod github;
 mod gitlab;
 mod groups;
 mod hash_discovery;
+mod http;
 mod init;
 mod llm;
 mod nix;
@@ -23,6 +24,7 @@ mod pypi;
 mod repology;
 mod rewrite;
 mod sourcehut;
+mod text;
 mod variant_strategy;
 mod vcs_sources;
 

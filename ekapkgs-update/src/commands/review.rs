@@ -1369,7 +1369,7 @@ fn parse_best_practices_output(output: &str) -> BestPracticesResult {
             findings: vec![BestPracticesFinding {
                 message: format!(
                     "Agent did not produce a VERDICT line. Raw output (last 500 chars): {}",
-                    &output[output.len().saturating_sub(500)..]
+                    crate::text::tail(output, 500)
                 ),
                 file: None,
                 line: None,

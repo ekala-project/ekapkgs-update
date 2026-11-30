@@ -108,7 +108,7 @@ pub async fn fetch_vulnerabilities(
         ecosystem, package_name, version
     );
 
-    let client = reqwest::Client::new();
+    let client = crate::http::client();
     let response = client
         .post(url)
         .header("User-Agent", "ekapkgs-update")

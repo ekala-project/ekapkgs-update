@@ -148,7 +148,7 @@ pub async fn fetch_sourcehut_tags(
 
     debug!("Fetching tags from SourceHut for ~{}/{}", username, repo);
 
-    let client = reqwest::Client::new();
+    let client = crate::http::client();
     let mut tags = Vec::new();
     let mut cursor: Option<String> = None;
     for _ in 0..MAX_REFERENCE_PAGES {

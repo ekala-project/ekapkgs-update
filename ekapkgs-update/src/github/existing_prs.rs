@@ -11,7 +11,6 @@ use std::cmp::Ordering;
 use std::sync::{Mutex, OnceLock};
 
 use anyhow::Context;
-use reqwest::Client;
 use serde::Deserialize;
 use tracing::{debug, warn};
 
@@ -95,7 +94,7 @@ struct GithubUser {
 
 async fn token_login(token: &str) -> anyhow::Result<String> {
     let url = "https://api.github.com/user";
-    let client = Client::new();
+    let client = crate::http::client();
     let response = github_request_builder(&client, reqwest::Method::GET, url, Some(token))
         .send()
         .await
@@ -145,7 +144,7 @@ pub async fn search_open_update_prs(
 ) -> anyhow::Result<Vec<OpenPr>> {
     let url = "https://api.github.com/search/issues";
     let query = search_query(owner, repo, attr_path, author);
-    let client = Client::new();
+    let client = crate::http::client();
     let response = github_request_builder(&client, reqwest::Method::GET, url, Some(token))
         .query(&[("q", query.as_str()), ("per_page", "100")])
         .send()

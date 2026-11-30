@@ -233,7 +233,7 @@ fn export_markdown(context: &LlmContext) -> anyhow::Result<String> {
         let truncated = if diff.len() > 10000 {
             format!(
                 "{}...\n\n(diff truncated to 10KB, full diff available in artifacts)",
-                &diff[..10000]
+                crate::text::head(diff, 10000)
             )
         } else {
             diff.clone()
@@ -247,7 +247,7 @@ fn export_markdown(context: &LlmContext) -> anyhow::Result<String> {
         md.push_str("```\n");
         // Show last 5000 chars of build log (most relevant errors are at the end)
         let truncated = if build_log.len() > 5000 {
-            format!("...\n\n{}", &build_log[build_log.len() - 5000..])
+            format!("...\n\n{}", crate::text::tail(build_log, 5000))
         } else {
             build_log.clone()
         };
@@ -259,7 +259,7 @@ fn export_markdown(context: &LlmContext) -> anyhow::Result<String> {
         md.push_str("## Test Output\n\n");
         md.push_str("```\n");
         let truncated = if test_output.len() > 5000 {
-            format!("...\n\n{}", &test_output[test_output.len() - 5000..])
+            format!("...\n\n{}", crate::text::tail(test_output, 5000))
         } else {
             test_output.clone()
         };

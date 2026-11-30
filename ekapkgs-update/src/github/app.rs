@@ -82,7 +82,7 @@ impl GithubApp {
         Ok(Self {
             client_id: client_id.to_owned(),
             key,
-            client: Client::new(),
+            client: crate::http::client(),
             installations: Mutex::new(HashMap::new()),
             tokens: Mutex::new(HashMap::new()),
             identity: OnceCell::new(),
@@ -186,6 +186,9 @@ impl GithubApp {
     }
 
     async fn token_for_installation(&self, id: u64) -> anyhow::Result<String> {
+        // Held across the mint, so concurrent callers wait for one token
+        // instead of each minting their own; the shared client's timeout
+        // (`crate::http`) bounds the wait.
         let mut tokens = self.tokens.lock().await;
         if let Some(cached) = tokens.get(&id) {
             if cached.expires_at - Utc::now() > TOKEN_RENEW_BEFORE {

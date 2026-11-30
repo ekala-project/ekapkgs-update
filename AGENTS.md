@@ -131,6 +131,7 @@ ekapkgs-update/                     # Main CLI crate
     rewrite/                        # Nix file rewriting (regex + rnix AST validation): attributes, rev_update, rev_fixup, patches,
                                     #   maintainers, teams, variants, fetch_pypi, error.rs; table tests in tests_*.rs
     hash_discovery.rs               # Extract correct hash from nix-build stderr
+    http.rs                         # Shared reqwest client with connect/request timeouts (API clients use `http::client()`, never `Client::new()`)
     nix/                            # Nix eval helpers, `iets eval-jobs` (run_eval.rs: --impure, --select/--apply, exit status; nix_eval_jobs.rs: its nix-eval-jobs-format JSON), eval_cache.rs, flake.rs (flake packages), rebuild_count.rs
     git/                            # Git worktree/branch/PR operations
     cve/                            # OSV.dev CVE analysis: PR-body diff (24h cache) + package scans
@@ -141,6 +142,7 @@ ekapkgs-update/                     # Main CLI crate
     repology/                       # Repology cross-distro version check (72h cache; api.rs, cache.rs, types.rs)
     cachix/                         # Binary cache pushing (push.rs, types.rs)
     directory_diff/                 # Compare build outputs for PR body (compare.rs, format.rs, types.rs)
+    text.rs                         # head/tail: truncate text on char boundaries (never slice logs or LLM output by byte offset)
     variant_strategy.rs             # Semver strategy inference (effective_strategy, mkManyVariants)
     groups.rs                       # Update groups (pure): parent resolution, roots, dependency order
   tests/
@@ -511,7 +513,7 @@ The `audit` command inspects built Nix package outputs for correctness issues. I
 |-------|----------|----------|-------------|
 | `broken_symlink` | BrokenReferences | Error | Symlinks that don't resolve |
 | `missing_store_reference` | BrokenReferences | Warning | Hardcoded `/nix/store/...` paths that don't exist (scans first 8KB) |
-| `missing_shared_lib` | BrokenReferences | Error | `ldd` reports "not found" for shared libraries |
+| `missing_shared_lib` | BrokenReferences | Error | A `DT_NEEDED` library found neither in RPATH/RUNPATH (`$ORIGIN` expanded) nor next to the interpreter (read with `patchelf`, never `ldd`, which can run the package's own interpreter; direct dependencies only) |
 | `pkg_config_bad_path` | BrokenReferences | Error | `.pc` file path fields or `-L`/`-I` flags reference non-existent dirs |
 | `empty_output` | LayoutIssues | Error | Output directory contains no entries |
 | `no_regular_files` | LayoutIssues | Warning | Output has directories but no regular files |
@@ -536,7 +538,7 @@ The `audit` command inspects built Nix package outputs for correctness issues. I
 | `eval_of_remote_content` | SecurityIssues | Warning | Dynamic code execution of fetched content (`eval "$(curl ...)"`) |
 | `high_entropy_strings` | SecurityIssues | Info | High-entropy strings (≥40 chars, >4.5 bits/char) that may be secrets or obfuscated code |
 
-Checks that depend on external tools (`ldd`, `patchelf`) gracefully skip if the tool is unavailable.
+Checks that depend on `patchelf` gracefully skip if it is unavailable. Checks walk outputs without following symlinks (they point into other store paths, or anywhere); `no_regular_files` counts symlinks as files.
 
 The pkg-config check parses `.pc` variable definitions, resolves `${var}` substitutions, and validates that path-valued fields (`prefix`, `libdir`, `includedir`, etc.) and `-L`/`-I` flags in `Libs`/`Cflags` lines point to existing directories.
 
@@ -647,7 +649,6 @@ Runtime tools (provided by Nix dev shell):
 - `nixfmt` — Optional Nix file formatting
 - `cachix` — Optional binary cache pushing
 - `patchelf` — Optional RPATH inspection (used by audit)
-- `ldd` — Optional shared library checking (used by audit)
 
 API integrations (via reqwest):
 
