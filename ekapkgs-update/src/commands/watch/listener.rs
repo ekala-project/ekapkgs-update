@@ -37,8 +37,9 @@ use tokio::time::MissedTickBehavior;
 use tracing::{debug, info, warn};
 
 use super::feeds::{
-    ApiGate, ApiSkipped, PolledSource, failure_health, poll_source, release_flagged_prerelease,
-    releases_usable, update_version_for_entry, upstream_source_from_index,
+    ApiGate, ApiSkipped, PolledSource, api_platform, failure_health, poll_source,
+    release_flagged_prerelease, releases_usable, update_version_for_entry,
+    upstream_source_from_index,
 };
 use super::refresh::{self, index_config, index_repo_locked};
 use super::webhook::{self, WebhookState};
@@ -660,7 +661,7 @@ async fn poll_one_source(
         // (checked per dispatch candidate only), by tag.
         let mut checked: HashMap<String, bool> = HashMap::new();
         for entry in &entries {
-            if let Some(observation) = observe(
+            match observe(
                 db,
                 &source,
                 entry,
@@ -672,7 +673,19 @@ async fn poll_one_source(
             )
             .await
             {
-                outcome.observations.push(observation);
+                Ok(Some(observation)) => outcome.observations.push(observation),
+                Ok(None) => {},
+                Err(PrereleaseCheckDeferred) => {
+                    // Like an API-skipped source: nothing dispatched or
+                    // recorded for the source, so it stays due.
+                    debug!(
+                        "{}/{}: prerelease check rate limited, poll deferred",
+                        kind, key
+                    );
+                    outcome.observations.clear();
+                    outcome.skipped = true;
+                    return outcome;
+                },
             }
         }
         resolve_siblings(&mut outcome.observations);
@@ -705,6 +718,11 @@ async fn poll_one_source(
     outcome
 }
 
+/// A dispatch candidate's prerelease check could not run: its platform's
+/// API is rate limited ([`ApiGate`]). The source is polled again later.
+#[derive(Debug)]
+struct PrereleaseCheckDeferred;
+
 /// Observe one package: pick its target, decide, record the observation.
 ///
 /// The current version is the newer of the indexed one and the one
@@ -716,7 +734,10 @@ async fn poll_one_source(
 /// asked once whether that release is a prerelease (GitHub) or yanked (PyPI);
 /// if so it is marked as one in `releases` and the target is picked again.
 /// Only dispatch candidates are checked, so polling stays one feed request
-/// per source; when the check fails, the release is dispatched.
+/// per source; when the check fails, the release is dispatched, except when
+/// the platform's API is rate limited: then the source is deferred
+/// ([`PrereleaseCheckDeferred`]) rather than dispatching an unchecked
+/// release.
 async fn observe(
     db: &Database,
     source: &crate::vcs_sources::UpstreamSource,
@@ -726,8 +747,10 @@ async fn observe(
     checked: &mut HashMap<String, bool>,
     gate: &ApiGate,
     now: DateTime<Utc>,
-) -> Option<Observation> {
-    let indexed = entry.current_version.as_deref().filter(|v| !v.is_empty())?;
+) -> Result<Option<Observation>, PrereleaseCheckDeferred> {
+    let Some(indexed) = entry.current_version.as_deref().filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
     let prev = match db
         .get_update_record(&entry.repo_name, &entry.attr_path)
         .await
@@ -735,7 +758,7 @@ async fn observe(
         Ok(prev) => prev,
         Err(e) => {
             warn!("{}: failed to read update record: {:#}", entry.attr_path, e);
-            return None;
+            return Ok(None);
         },
     };
     let current = effective_current_version(
@@ -760,7 +783,9 @@ async fn observe(
         };
         let flagged = match checked.get(&tag) {
             Some(&flagged) => flagged,
-            None if gate.is_rate_limited() => false,
+            None if gate.is_rate_limited(&api_platform(source)) => {
+                return Err(PrereleaseCheckDeferred);
+            },
             None => {
                 let release = Release {
                     tag_name: tag.clone(),
@@ -769,7 +794,9 @@ async fn observe(
                 let flagged = match release_flagged_prerelease(source, &release).await {
                     Ok(flagged) => flagged,
                     Err(e) => {
-                        gate.note_error(&e);
+                        if gate.note_error(&api_platform(source), &e) {
+                            return Err(PrereleaseCheckDeferred);
+                        }
                         debug!(
                             "{}: prerelease check of {} failed: {:#}",
                             entry.attr_path, tag, e
@@ -798,14 +825,14 @@ async fn observe(
         .await
     {
         warn!("{}: failed to record observation: {:#}", entry.attr_path, e);
-        return None;
+        return Ok(None);
     }
-    Some(Observation {
+    Ok(Some(Observation {
         entry,
         current,
         latest,
         decision,
-    })
+    }))
 }
 
 /// The sources due for polling now ([`source_due`]); every source when the

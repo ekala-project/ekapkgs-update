@@ -6,8 +6,8 @@
 //!   platform clients via [`UpstreamSource::fetch_all_releases`]
 
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 use anyhow::Context;
 use tracing::{debug, warn};
@@ -76,26 +76,44 @@ pub struct PolledSource {
     pub from_feed: bool,
 }
 
-/// Shared by a poll cycle's sources: once a platform API answered 429 (or
-/// GitHub's rate-limit 403), the rest of the cycle makes no more API
-/// fallback requests. Feeds (not rate limited the same way) are still read.
+/// Shared by a poll cycle's sources: once a platform's API throttled us
+/// (429, or a 403 with rate-limit headers: [`HttpStatusError::is_rate_limited`]),
+/// the rest of the cycle makes no more API requests to that platform
+/// ([`api_platform`]: GitHub, each GitLab instance, PyPI, ...). Other
+/// platforms are unaffected, and feeds (not rate limited the same way) are
+/// still read.
 #[derive(Debug, Default)]
 pub struct ApiGate {
-    rate_limited: AtomicBool,
+    limited: std::sync::Mutex<HashSet<String>>,
 }
 
 impl ApiGate {
-    pub fn is_rate_limited(&self) -> bool {
-        self.rate_limited.load(AtomicOrdering::Relaxed)
+    fn limited(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+        self.limited
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Note an API failure; returns whether it was a rate limit.
-    pub fn note_error(&self, err: &anyhow::Error) -> bool {
+    pub fn is_rate_limited(&self, platform: &str) -> bool {
+        self.limited().contains(platform)
+    }
+
+    /// Note an API failure of `platform`; returns whether it was a rate limit.
+    pub fn note_error(&self, platform: &str, err: &anyhow::Error) -> bool {
         let limited = HttpStatusError::find(err).is_some_and(HttpStatusError::is_rate_limited);
-        if limited && !self.rate_limited.swap(true, AtomicOrdering::Relaxed) {
-            warn!("Upstream API rate limited ({err:#}); no more API polls this cycle");
+        if limited && self.limited().insert(platform.to_owned()) {
+            warn!("{platform} API rate limited ({err:#}); no more {platform} API polls this cycle");
         }
         limited
+    }
+}
+
+/// The rate-limit domain of a source's API: its type, plus the instance for
+/// GitLab (gitlab.com and gitlab.gnome.org throttle independently).
+pub fn api_platform(source: &UpstreamSource) -> String {
+    match source {
+        UpstreamSource::GitLab { instance, .. } => format!("gitlab:{instance}"),
+        other => other.source_type().to_owned(),
     }
 }
 
@@ -129,6 +147,7 @@ pub async fn poll_source(
     let label = format!("{}/{}", source.source_type(), source.source_key());
     poll_with(
         &label,
+        &api_platform(source),
         source.feed_urls(),
         |url| async move {
             let (releases, final_url) = poll_feed(&url).await?;
@@ -150,6 +169,7 @@ pub async fn poll_source(
 /// `feed` returns a feed's releases and the relocation it showed.
 pub async fn poll_with<F, FFut, A, AFut>(
     label: &str,
+    platform: &str,
     feed_urls: Vec<String>,
     feed: F,
     api: A,
@@ -193,7 +213,7 @@ where
         moved_to: moved_to.clone(),
         from_feed: true,
     };
-    if gate.is_rate_limited() {
+    if gate.is_rate_limited(platform) {
         return match unusable {
             Some(releases) => Ok(from_feed(releases)),
             None => Err(ApiSkipped.into()),
@@ -209,7 +229,7 @@ where
             from_feed: false,
         }),
         Err(e) => {
-            gate.note_error(&e);
+            gate.note_error(platform, &e);
             match unusable {
                 Some(releases) => {
                     debug!("{label}: API fallback failed, using the feed: {e:#}");
@@ -520,6 +540,7 @@ mod tests {
         let urls = feeds.iter().map(|(u, _)| (*u).to_owned()).collect();
         let result = poll_with(
             "test",
+            "github",
             urls,
             |url: String| {
                 calls.lock().unwrap().push(url.clone());
@@ -630,13 +651,14 @@ mod tests {
         // Every feed failed, API failed: the API's error.
         let (r, _) = run_poll(vec![("releases", None)], None, None, wanted, &gate).await;
         assert_eq!(r.unwrap_err().to_string(), "api failed");
-        assert!(!gate.is_rate_limited());
+        assert!(!gate.is_rate_limited("github"));
     }
 
     #[tokio::test]
     async fn rate_limit_stops_api_fallbacks() {
         let gate = ApiGate::default();
         let any = |_: &[Release]| true;
+        // A 403 without rate-limit headers is a permission error.
         let (r, _) = run_poll(
             Vec::new(),
             None,
@@ -646,7 +668,20 @@ mod tests {
         )
         .await;
         assert!(HttpStatusError::find(&r.unwrap_err()).is_some());
-        assert!(gate.is_rate_limited());
+        assert!(!gate.is_rate_limited("github"));
+
+        let (r, _) = run_poll(
+            Vec::new(),
+            None,
+            Some(reqwest::StatusCode::TOO_MANY_REQUESTS),
+            any,
+            &gate,
+        )
+        .await;
+        assert!(HttpStatusError::find(&r.unwrap_err()).is_some());
+        assert!(gate.is_rate_limited("github"));
+        // Only that platform.
+        assert!(!gate.is_rate_limited("gitlab:gitlab.com"));
 
         // Later sources needing the API are skipped without a request.
         let (r, calls) = run_poll(

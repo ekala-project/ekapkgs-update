@@ -215,6 +215,8 @@ pub async fn build_upstream_index(
     // resolve parents against.
     let mut declared: Vec<(String, String)> = Vec::new();
     let mut known: HashSet<String> = HashSet::new();
+    // Packages that failed to evaluate: their rows are kept.
+    let mut failed_attrs: Vec<String> = Vec::new();
 
     while let Some(result) = stream.next().await {
         match result {
@@ -244,6 +246,7 @@ pub async fn build_upstream_index(
                         e.error.lines().last().unwrap_or(&e.error)
                     );
                     stats.errors += 1;
+                    failed_attrs.push(e.attr.clone());
                 }
             },
             Err(e) => {
@@ -267,7 +270,7 @@ pub async fn build_upstream_index(
     };
     let (entries, infos): (Vec<_>, Vec<_>) = indexed.into_iter().unzip();
     match db
-        .replace_upstream_index(target.repo_name, &entries, prune)
+        .replace_upstream_index(target.repo_name, &entries, prune, &failed_attrs)
         .await
     {
         Ok(pruned) => stats.pruned = pruned,
@@ -342,10 +345,20 @@ fn declared_parent(drv: &NixEvalDrv) -> Option<String> {
 }
 
 /// Whether rows not refreshed by this run may be deleted. A run that looks
-/// incomplete keeps the previous index rather than forgetting packages.
+/// incomplete keeps the previous index rather than forgetting packages: the
+/// stream failed, the index shrank to under half (repos of 20+ packages;
+/// smaller ones legitimately halve), or evaluation errors outnumber the
+/// indexed packages (a broken tree, at any size). Packages that failed to
+/// evaluate are kept even when pruning.
 fn prune_decision(stats: &IndexStats, previous: i64) -> Result<(), String> {
     if let Some(e) = &stats.stream_error {
         return Err(format!("evaluation incomplete ({e})"));
+    }
+    if stats.errors > 0 && stats.errors >= stats.indexed {
+        return Err(format!(
+            "{} evaluation errors, {} packages indexed",
+            stats.errors, stats.indexed
+        ));
     }
     let indexed = i64::try_from(stats.indexed).unwrap_or(i64::MAX);
     if previous >= 20 && indexed * 2 < previous {
@@ -554,6 +567,16 @@ mod tests {
         assert!(prune_decision(&stats(0, None), 0).is_ok());
         assert!(prune_decision(&stats(40, None), 100).is_err());
         assert!(prune_decision(&stats(100, Some("boom")), 100).is_err());
+        // Mostly evaluation errors: a broken tree, even in a small repo.
+        let broken = |indexed, errors| IndexStats {
+            evaluated: indexed + errors,
+            indexed,
+            errors,
+            ..IndexStats::default()
+        };
+        assert!(prune_decision(&broken(1, 9), 10).is_err());
+        assert!(prune_decision(&broken(0, 1), 1).is_err());
+        assert!(prune_decision(&broken(90, 2), 100).is_ok());
     }
 
     #[test]

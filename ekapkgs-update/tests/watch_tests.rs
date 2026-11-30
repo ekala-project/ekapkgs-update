@@ -643,6 +643,7 @@ async fn replace_upstream_index_is_per_repo_and_keeps_policy() {
             ),
         ],
         true,
+        &[],
     )
     .await
     .unwrap();
@@ -655,6 +656,7 @@ async fn replace_upstream_index_is_per_repo_and_keeps_policy() {
             policy(SemverStrategy::Latest),
         )],
         true,
+        &[],
     )
     .await
     .unwrap();
@@ -669,6 +671,7 @@ async fn replace_upstream_index_is_per_repo_and_keeps_policy() {
             policy(SemverStrategy::Minor),
         )],
         true,
+        &[],
     )
     .await
     .unwrap();
@@ -689,6 +692,55 @@ async fn replace_upstream_index_is_per_repo_and_keeps_policy() {
     assert_eq!(entries[0].version_policy(), policy(SemverStrategy::Minor));
 }
 
+/// A package that failed to evaluate is broken, not gone: pruning keeps it.
+#[tokio::test]
+async fn prune_keeps_packages_that_failed_to_evaluate() {
+    let db = setup_db().await;
+    let strategy = || policy(SemverStrategy::Latest);
+    db.replace_upstream_index(
+        "corepkgs",
+        &[
+            new_entry("ripgrep", "BurntSushi/ripgrep", "14.1.0", strategy()),
+            new_entry("fd", "sharkdp/fd", "10.0.0", strategy()),
+            new_entry("bat", "sharkdp/bat", "0.24.0", strategy()),
+        ],
+        true,
+        &[],
+    )
+    .await
+    .unwrap();
+
+    // `fd` failed to evaluate, `bat` is gone.
+    let pruned = db
+        .replace_upstream_index(
+            "corepkgs",
+            &[new_entry(
+                "ripgrep",
+                "BurntSushi/ripgrep",
+                "14.1.1",
+                strategy(),
+            )],
+            true,
+            &["fd".to_owned()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(pruned, 1);
+    assert_eq!(db.upstream_index_count(Some("corepkgs")).await.unwrap(), 2);
+    let fd = db
+        .get_attr_paths_for_source("github", "sharkdp/fd", None)
+        .await
+        .unwrap();
+    assert_eq!(fd.len(), 1);
+    assert_eq!(fd[0].current_version.as_deref(), Some("10.0.0"));
+    assert!(
+        db.get_attr_paths_for_source("github", "sharkdp/bat", None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
 #[tokio::test]
 async fn prune_removes_unconfigured_repos() {
     let db = setup_db().await;
@@ -702,6 +754,7 @@ async fn prune_removes_unconfigured_repos() {
                 policy(SemverStrategy::Latest),
             )],
             true,
+            &[],
         )
         .await
         .unwrap();
@@ -740,6 +793,7 @@ async fn dispatch_respects_version_policy() {
             ),
         ],
         true,
+        &[],
     )
     .await
     .unwrap();
@@ -787,6 +841,7 @@ async fn dispatch_uses_version_regex_and_prerelease_policy() {
             },
         )],
         true,
+        &[],
     )
     .await
     .unwrap();
@@ -817,6 +872,7 @@ async fn incomplete_index_keeps_stale_entries() {
             new_entry("jq", "jqlang/jq", "1.7.1", policy(SemverStrategy::Latest)),
         ],
         true,
+        &[],
     )
     .await
     .unwrap();
@@ -833,6 +889,7 @@ async fn incomplete_index_keeps_stale_entries() {
                 policy(SemverStrategy::Latest),
             )],
             false,
+            &[],
         )
         .await
         .unwrap();
@@ -855,6 +912,7 @@ async fn incomplete_index_keeps_stale_entries() {
                 policy(SemverStrategy::Latest),
             )],
             true,
+            &[],
         )
         .await
         .unwrap();
@@ -875,6 +933,7 @@ async fn replace_upstream_index_prunes_orphaned_sources() {
             entry("rg", "BurntSushi/ripgrep"),
         ],
         true,
+        &[],
     )
     .await
     .unwrap();
@@ -904,7 +963,7 @@ async fn replace_upstream_index_prunes_orphaned_sources() {
     };
 
     // An incomplete evaluation (no prune) keeps everything.
-    db.replace_upstream_index("ekapkgs", &[entry("tidyp", "petdance/tidyp")], false)
+    db.replace_upstream_index("ekapkgs", &[entry("tidyp", "petdance/tidyp")], false, &[])
         .await
         .unwrap();
     assert_eq!(sources(&db).await.len(), 2);
@@ -916,6 +975,7 @@ async fn replace_upstream_index_prunes_orphaned_sources() {
             entry("rg", "BurntSushi/ripgrep"),
         ],
         true,
+        &[],
     )
     .await
     .unwrap();

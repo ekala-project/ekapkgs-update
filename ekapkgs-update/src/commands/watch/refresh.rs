@@ -47,13 +47,14 @@ pub(super) fn index_config(repo: &ResolvedRepo) -> String {
 
 /// Build one repo's index at `commit` (its `HEAD`), recording it as an
 /// `index` watch cycle and in `watched_repos`. The caller holds the checkout
-/// lock, so `HEAD` cannot move during the build.
+/// lock, so `HEAD` cannot move during the build. Returns whether the build
+/// succeeded.
 pub(super) async fn index_repo_locked(
     repo: &ResolvedRepo,
     db: &Database,
     config: String,
     commit: Option<String>,
-) {
+) -> bool {
     let cycle = db
         .start_watch_cycle(WatchCycleKind::Index, Some(&repo.name))
         .await
@@ -97,6 +98,7 @@ pub(super) async fn index_repo_locked(
             warn!("[{}] Failed to finish index cycle: {:#}", repo.label(), e);
         }
     }
+    outcome.error.is_none()
 }
 
 /// Check every repo for new commits every `interval`, and the repos named
@@ -108,9 +110,7 @@ pub(super) async fn watch_heads(
     interval: Option<Duration>,
     mut triggers: Option<mpsc::UnboundedReceiver<String>>,
 ) {
-    // Upstream heads already synced to, per repo. Starts empty, so the first
-    // check syncs every managed checkout once.
-    let mut synced: HashMap<String, String> = HashMap::new();
+    let mut heads = Heads::default();
     let mut ticker = interval.map(|interval| {
         let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -120,7 +120,7 @@ pub(super) async fn watch_heads(
         tokio::select! {
             () = tick(ticker.as_mut()) => {
                 for repo in repos.iter() {
-                    check_repo(repo, &db, &mut synced).await;
+                    check_repo(repo, &db, &mut heads).await;
                 }
             },
             name = recv(triggers.as_mut()) => {
@@ -137,9 +137,11 @@ pub(super) async fn watch_heads(
                 }
                 for repo in repos.iter().filter(|r| names.contains(&r.name)) {
                     debug!("[{}] Checking for new commits (webhook)", repo.label());
-                    // Sync even if the upstream head looks unchanged.
-                    synced.remove(&repo.name);
-                    check_repo(repo, &db, &mut synced).await;
+                    // Sync, and retry a failed index, even if nothing
+                    // looks changed.
+                    heads.synced.remove(&repo.name);
+                    heads.failed.remove(&repo.name);
+                    check_repo(repo, &db, &mut heads).await;
                 }
             },
         }
@@ -162,8 +164,23 @@ async fn recv(rx: Option<&mut mpsc::UnboundedReceiver<String>>) -> Option<String
     }
 }
 
+/// What the head watcher remembers per repo between checks.
+#[derive(Default)]
+struct Heads {
+    /// Upstream heads already synced to. Starts empty, so the first check
+    /// syncs every managed checkout once.
+    synced: HashMap<String, String>,
+    /// The commit whose index build failed last. A failed build keeps the
+    /// old `indexed_commit`, so without this every check would rebuild it;
+    /// it is retried when `HEAD` moves, on a webhook delivery, or by the
+    /// periodic re-index.
+    failed: HashMap<String, String>,
+}
+
 /// Sync and re-index `repo` if its upstream branch or its `HEAD` moved.
-async fn check_repo(repo: &ResolvedRepo, db: &Database, synced: &mut HashMap<String, String>) {
+async fn check_repo(repo: &ResolvedRepo, db: &Database, heads: &mut Heads) {
+    let synced = &mut heads.synced;
+    let failed = heads.failed.get(&repo.name).map(String::as_str);
     let remote = sync::remote_head(repo).await.unwrap_or_else(|e| {
         debug!(
             "[{}] Could not read the upstream head: {:#}",
@@ -175,7 +192,7 @@ async fn check_repo(repo: &ResolvedRepo, db: &Database, synced: &mut HashMap<Str
     let local = sync::local_head(&repo.repo_dir).await;
     let indexed = indexed_commit(repo, db).await;
     let upstream_moved = remote_moved(remote.as_deref(), synced.get(&repo.name));
-    if !upstream_moved && !head_moved(local.as_deref(), indexed.as_deref()) {
+    if !upstream_moved && !needs_index(local.as_deref(), indexed.as_deref(), failed) {
         return;
     }
 
@@ -193,14 +210,20 @@ async fn check_repo(repo: &ResolvedRepo, db: &Database, synced: &mut HashMap<Str
     // meanwhile.
     let head = sync::local_head(&repo.repo_dir).await;
     let indexed = indexed_commit(repo, db).await;
-    if head_moved(head.as_deref(), indexed.as_deref()) {
+    let failed = heads.failed.get(&repo.name).map(String::as_str);
+    if needs_index(head.as_deref(), indexed.as_deref(), failed) {
         info!(
             "[{}] Checkout moved to {} (indexed at {}); re-indexing",
             repo.label(),
             short(head.as_deref()),
             short(indexed.as_deref())
         );
-        index_repo_locked(repo, db, index_config(repo), head).await;
+        let commit = head.clone();
+        if index_repo_locked(repo, db, index_config(repo), head).await {
+            heads.failed.remove(&repo.name);
+        } else if let Some(commit) = commit {
+            heads.failed.insert(repo.name.clone(), commit);
+        }
     }
 }
 
@@ -224,6 +247,12 @@ fn remote_moved(remote: Option<&str>, synced: Option<&String>) -> bool {
 /// unreadable `HEAD` is left alone.
 pub(super) fn head_moved(head: Option<&str>, indexed: Option<&str>) -> bool {
     head.is_some() && head != indexed
+}
+
+/// Whether the head watcher should index `head`: it moved off the indexed
+/// commit and is not the commit whose build just failed.
+fn needs_index(head: Option<&str>, indexed: Option<&str>, failed: Option<&str>) -> bool {
+    head_moved(head, indexed) && head != failed
 }
 
 fn short(sha: Option<&str>) -> &str {
@@ -261,6 +290,22 @@ mod tests {
             (Some("aaa"), Some("aaa"), false),
             (Some("bbb"), Some("aaa"), true),
         ];
+        // A commit whose build failed is not rebuilt until HEAD moves on.
+        // (HEAD, indexed commit, failed commit, index)
+        let index_cases = [
+            (Some("bbb"), Some("aaa"), None, true),
+            (Some("bbb"), Some("aaa"), Some("bbb"), false),
+            (Some("ccc"), Some("aaa"), Some("bbb"), true),
+            (Some("aaa"), Some("aaa"), Some("bbb"), false),
+            (None, Some("aaa"), None, false),
+        ];
+        for (head, indexed, failed, expected) in index_cases {
+            assert_eq!(
+                needs_index(head, indexed, failed),
+                expected,
+                "{head:?} {indexed:?} {failed:?}"
+            );
+        }
         for (head, indexed, expected) in head_cases {
             assert_eq!(head_moved(head, indexed), expected, "{head:?} {indexed:?}");
         }
