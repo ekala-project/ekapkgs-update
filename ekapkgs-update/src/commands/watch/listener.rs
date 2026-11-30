@@ -414,7 +414,9 @@ enum Decision {
     Backlog,
     /// This version was already proposed.
     AlreadyProposed,
-    /// This version failed recently; waiting for the backoff to expire.
+    /// This version failed, or built without being proposed (no PR
+    /// configuration, PR declined), recently; waiting for the backoff to
+    /// expire.
     Backoff,
     /// Another attr path with the same source, current and target version
     /// (typically an alias) is handled instead.
@@ -445,7 +447,9 @@ fn dispatch_decision(
     if prev.proposed_version.as_deref() == Some(latest) {
         return Decision::AlreadyProposed;
     }
-    if prev.failed_version.as_deref() == Some(latest) && prev.in_backoff(now) {
+    let held_back = prev.failed_version.as_deref() == Some(latest)
+        || prev.skipped_version.as_deref() == Some(latest);
+    if held_back && prev.in_backoff(now) {
         return Decision::Backoff;
     }
     Decision::Dispatch
@@ -1480,6 +1484,7 @@ mod tests {
             last_checked: None,
             last_attempted: None,
             next_attempt: None,
+            skipped_version: None,
         }
     }
 
@@ -1508,6 +1513,21 @@ mod tests {
             next_attempt: Some(future),
             ..record(Some("1.1"))
         };
+        let skipped = UpdateRecord {
+            skipped_version: Some("1.3".into()),
+            next_attempt: Some(future),
+            ..record(Some("1.1"))
+        };
+        let skipped_expired = UpdateRecord {
+            skipped_version: Some("1.3".into()),
+            next_attempt: Some(past),
+            ..record(Some("1.1"))
+        };
+        let skipped_older = UpdateRecord {
+            skipped_version: Some("1.2".into()),
+            next_attempt: Some(future),
+            ..record(Some("1.1"))
+        };
 
         let cases: Vec<(&str, &str, Option<UpdateRecord>, Decision)> = vec![
             ("1.0", "1.3", None, Decision::Baseline),
@@ -1523,6 +1543,11 @@ mod tests {
             ("1.0", "1.3", Some(failed_expired), Decision::Dispatch),
             // A failure of an older target doesn't block a new release.
             ("1.0", "1.3", Some(failed_other), Decision::Dispatch),
+            // Built but not proposed: held back, unless a newer release
+            // came out or the backoff expired.
+            ("1.0", "1.3", Some(skipped), Decision::Backoff),
+            ("1.0", "1.3", Some(skipped_expired), Decision::Dispatch),
+            ("1.0", "1.3", Some(skipped_older), Decision::Dispatch),
         ];
         for (current, latest, prev, expected) in cases {
             assert_eq!(

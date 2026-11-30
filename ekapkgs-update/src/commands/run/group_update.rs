@@ -248,10 +248,9 @@ pub(super) async fn perform_group_update(
         info!("group {}: skipping PR creation (user declined)", group.root);
         for u in &updated {
             let req = attempts[u.index].req;
-            results[u.index] = Some(UpdateResult::Skipped(format!(
-                "built {}, PR declined",
-                req.new_version
-            )));
+            let reason = format!("built {}, PR declined", req.new_version);
+            super::updater::record_skipped(opts.db, opts.session_id, req, &reason).await;
+            results[u.index] = Some(UpdateResult::Skipped(reason));
         }
     } else if let Some(config) = opts.pr_config {
         let pr_tracker = PhaseTracker::new(
@@ -269,6 +268,7 @@ pub(super) async fn perform_group_update(
                     &updated_members,
                     &worktree_path,
                     &worktree_entry_str,
+                    start.as_deref(),
                     config,
                     rebuild_analysis.as_ref(),
                     &test_result,
@@ -308,10 +308,10 @@ pub(super) async fn perform_group_update(
         // members stay `outdated`.
         for u in &updated {
             let req = attempts[u.index].req;
-            results[u.index] = Some(super::updater::not_proposed_without_pr_config(
-                &req.attr_path,
-                &req.new_version,
-            ));
+            let reason =
+                super::updater::not_proposed_without_pr_config(&req.attr_path, &req.new_version);
+            super::updater::record_skipped(opts.db, opts.session_id, req, &reason).await;
+            results[u.index] = Some(UpdateResult::Skipped(reason));
         }
     }
 
@@ -611,6 +611,46 @@ async fn branch_group_update(
         }
         record_group_failure(group, &attempts, &mut results, &failure).await;
         return collect(group, results);
+    }
+
+    // `--interactive`: like the group PR preview in worktree mode, the
+    // commits are shown and confirmed. Declined, they are undone and the
+    // members held back like an unproposed group.
+    if opts.interactive && !updated.is_empty() {
+        let members: Vec<&UpdateRequest> = updated.iter().map(|u| attempts[u.index].req).collect();
+        let confirmed = match confirm_group_commits(group, &members, &checkpoint).await {
+            Ok(confirmed) => confirmed,
+            Err(e) => {
+                warn!("group {}: commit confirmation failed: {e:#}", group.root);
+                false
+            },
+        };
+        if !confirmed {
+            info!(
+                "group {}: keeping no commits (user declined); undoing",
+                group.root
+            );
+            let undone = {
+                let _lock = git_mutex.lock().await;
+                checkpoint.undo(&group.root).await
+            };
+            if let Err(e) = undone {
+                tracing::error!(
+                    "group {}: could not undo the group's commits ({}) and changes: {e:#}. \
+                     The branch and working tree are left as they are and need manual \
+                     cleanup.",
+                    group.root,
+                    checkpoint.created().join(", ")
+                );
+            }
+            for u in &updated {
+                let req = attempts[u.index].req;
+                let reason = format!("built {}, commit declined", req.new_version);
+                super::updater::record_skipped(opts.db, opts.session_id, req, &reason).await;
+                results[u.index] = Some(UpdateResult::Skipped(reason));
+            }
+            return collect(group, results);
+        }
     }
 
     log_removed_patches(group, &updated);
@@ -1292,6 +1332,81 @@ async fn confirm_group_pr(
     super::updater::confirm("Create this PR?")
 }
 
+/// Show a branch-mode group's commits and ask whether to keep them
+/// (`--interactive`).
+async fn confirm_group_commits(
+    group: &GroupRequest,
+    updated: &[&UpdateRequest],
+    checkpoint: &GroupCheckpoint,
+) -> anyhow::Result<bool> {
+    let commits = tokio::process::Command::new("git")
+        .args(["log", "--oneline", &format!("{}..HEAD", checkpoint.start())])
+        .current_dir(checkpoint.root())
+        .output()
+        .await?;
+    let commits = if commits.status.success() {
+        String::from_utf8_lossy(&commits.stdout).into_owned()
+    } else {
+        "(Unable to retrieve commits)".to_owned()
+    };
+    println!("\n{}", "=".repeat(80));
+    println!("COMMIT PREVIEW for group {}", group.root);
+    println!("{}", "=".repeat(80));
+    println!("\n--- Packages ---");
+    for req in updated {
+        println!(
+            "{}: {} -> {}",
+            req.attr_path, req.current_version, req.new_version
+        );
+    }
+    println!("\n--- Commits ---");
+    println!("{}", commits.trim());
+    println!("{}", "=".repeat(80));
+    super::updater::confirm("Keep these commits?")
+}
+
+/// Directory diffs of the updated members between `start` (where the
+/// group's commits begin) and the group's `HEAD`, one section per member,
+/// for the PR body (empty when disabled or nothing could be compared).
+async fn group_directory_diffs(
+    opts: &GroupUpdateOptions<'_>,
+    worktree_path: &Path,
+    worktree_entry: &str,
+    updated: &[&UpdateRequest],
+    start: &str,
+) -> String {
+    let entry = normalize_entry_point(worktree_entry);
+    let attrs: Vec<&str> = updated.iter().map(|r| r.attr_path.as_str()).collect();
+    let diffs = match opts
+        .pr_enhancements
+        .perform_worktree_directory_diffs(worktree_path, &entry, &attrs, start)
+        .await
+    {
+        Ok(diffs) => diffs,
+        Err(e) => {
+            warn!("directory diff failed: {e:#}");
+            return String::new();
+        },
+    };
+    let mut sections = String::new();
+    for (attr, diff) in diffs {
+        match diff {
+            Ok(md) => sections.push_str(&format!("\n\n{}", member_diff_section(&attr, &md))),
+            Err(e) => warn!("{attr}: directory diff failed: {e:#}"),
+        }
+    }
+    sections
+}
+
+/// A member's directory diff, its heading naming the member.
+fn member_diff_section(attr: &str, markdown: &str) -> String {
+    markdown.replacen(
+        "## Directory Diff",
+        &format!("## Directory Diff: `{attr}`"),
+        1,
+    )
+}
+
 /// Push the group branch and open (or refresh) its PR.
 async fn create_group_pr(
     opts: &GroupUpdateOptions<'_>,
@@ -1299,12 +1414,22 @@ async fn create_group_pr(
     updated: &[&UpdateRequest],
     worktree_path: &Path,
     worktree_entry: &str,
+    start: Option<&str>,
     config: &PrConfig,
     rebuild_analysis: Option<&crate::nix::rebuild_count::RebuildAnalysis>,
     test_result: &TestResult,
     fixed_by_claude: bool,
 ) -> anyhow::Result<(String, i64)> {
     let token = crate::github::auth::token_for(&config.owner, &config.repo).await?;
+
+    // Each member against the commit the group started from (before the
+    // push, which moves the worktree onto the group branch).
+    let diff_sections = match start {
+        Some(start) => {
+            group_directory_diffs(opts, worktree_path, worktree_entry, updated, start).await
+        },
+        None => String::new(),
+    };
 
     let branch = crate::git::group_branch_name(&group.root);
     crate::git::force_push_branch(worktree_path, &branch, opts.fork).await?;
@@ -1427,14 +1552,9 @@ async fn create_group_pr(
     }
     body.push_str(&cve_sections);
     body.push_str(&audit_sections);
+    body.push_str(&diff_sections);
     let (tests, draft) = super::updater::test_section(test_result);
     body.push_str(&tests);
-    body.push_str(
-        "\n\n---\n\nThis branch is regenerated from the base branch (and force-pushed) whenever \
-         a member of the group has a new release.\n\n🤖 Generated with ekapkgs-update",
-    );
-
-    let title = group_title(&group.root, updated);
 
     let push_owner = match crate::git::remote_github_owner(worktree_path, opts.fork).await {
         Ok(owner) => Some(owner),
@@ -1448,11 +1568,36 @@ async fn create_group_pr(
     };
     let head_owner = push_owner.as_deref().unwrap_or(&config.owner);
     let qualified_head = format!("{head_owner}:{branch}");
-
-    if let Some(existing) =
+    let existing =
         crate::github::find_open_pull_request(&config.owner, &config.repo, &qualified_head, &token)
-            .await?
-    {
+            .await?;
+
+    // Our single-package PRs for members, from any branch, that this PR
+    // replaces.
+    let members: Vec<(&str, &str)> = updated
+        .iter()
+        .map(|r| (r.attr_path.as_str(), r.new_version.as_str()))
+        .collect();
+    let superseded = crate::github::existing_prs::scan_group(
+        &config.owner,
+        &config.repo,
+        &members,
+        existing.as_ref().map(|pr| pr.number),
+        &token,
+    )
+    .await;
+    body.push_str(&crate::github::existing_prs::supersedes_section(
+        &superseded,
+    ));
+
+    body.push_str(
+        "\n\n---\n\nThis branch is regenerated from the base branch (and force-pushed) whenever \
+         a member of the group has a new release.\n\n🤖 Generated with ekapkgs-update",
+    );
+
+    let title = group_title(&group.root, updated);
+
+    if let Some(existing) = existing {
         let pr = crate::github::update_pull_request(
             &config.owner,
             &config.repo,
@@ -1497,6 +1642,14 @@ mod tests {
             pr_config: None,
             fork: None,
         }
+    }
+
+    #[test]
+    fn member_diffs_name_their_member() {
+        assert_eq!(
+            member_diff_section("aws-c-io", "## Directory Diff\n\nNo changes.\n"),
+            "## Directory Diff: `aws-c-io`\n\nNo changes.\n"
+        );
     }
 
     #[test]

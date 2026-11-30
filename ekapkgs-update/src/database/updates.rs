@@ -152,7 +152,7 @@ impl Database {
             r#"
             SELECT status, current_version, latest_upstream_version, proposed_version,
                    baseline_version, failed_version, failure_count, last_error,
-                   last_checked, last_attempted, next_attempt
+                   last_checked, last_attempted, next_attempt, skipped_version
             FROM updates
             WHERE repo_name = ? AND attr_path = ?
             "#,
@@ -177,6 +177,7 @@ impl Database {
                 last_checked: parse_rfc3339(row.try_get("last_checked")?),
                 last_attempted: parse_rfc3339(row.try_get("last_attempted")?),
                 next_attempt: parse_rfc3339(row.try_get("next_attempt")?),
+                skipped_version: row.try_get("skipped_version")?,
             })
         })
         .transpose()
@@ -622,7 +623,9 @@ impl Database {
                 rebuild_count = COALESCE(excluded.rebuild_count, updates.rebuild_count),
                 last_session_id = excluded.last_session_id,
                 pr_url = NULL,
-                pr_number = NULL
+                pr_number = NULL,
+                skipped_version = NULL,
+                skipped_reason = NULL
             "#,
         )
         .bind(repo_name)
@@ -638,6 +641,49 @@ impl Database {
         .await
         .context("Failed to record successful update")?;
 
+        Ok(())
+    }
+
+    /// An update of `attr_path` to `version` built but was not proposed
+    /// (`reason`: no PR configuration, PR declined). The status is left as
+    /// it is (`outdated`); `skipped_version`/`skipped_reason` record the
+    /// outcome and `next_attempt` holds the version back for
+    /// [`FIRST_BACKOFF_DAYS`], so it is not rebuilt on every run or poll.
+    pub async fn record_skipped_update(
+        &self,
+        repo_name: &str,
+        attr_path: &str,
+        version: &str,
+        reason: &str,
+        session_id: Option<&str>,
+    ) -> Result<()> {
+        let now = Utc::now();
+        let next_attempt = now + Duration::days(FIRST_BACKOFF_DAYS);
+        sqlx::query(
+            r#"
+            INSERT INTO updates (repo_name, attr_path, status, latest_upstream_version,
+                                 skipped_version, skipped_reason, last_attempted,
+                                 next_attempt, last_session_id)
+            VALUES (?, ?, 'outdated', ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(repo_name, attr_path) DO UPDATE SET
+                skipped_version = excluded.skipped_version,
+                skipped_reason = excluded.skipped_reason,
+                last_attempted = excluded.last_attempted,
+                next_attempt = excluded.next_attempt,
+                last_session_id = excluded.last_session_id
+            "#,
+        )
+        .bind(repo_name)
+        .bind(attr_path)
+        .bind(version)
+        .bind(version)
+        .bind(reason)
+        .bind(now.to_rfc3339())
+        .bind(next_attempt.to_rfc3339())
+        .bind(session_id)
+        .execute(&self.pool)
+        .await
+        .context("Failed to record skipped update")?;
         Ok(())
     }
 
@@ -834,7 +880,9 @@ impl Database {
                 last_session_id = excluded.last_session_id,
                 last_attempted = excluded.last_attempted,
                 next_attempt = CASE updates.failure_count + 1
-                    WHEN 1 THEN ? WHEN 2 THEN ? ELSE ? END
+                    WHEN 1 THEN ? WHEN 2 THEN ? ELSE ? END,
+                skipped_version = NULL,
+                skipped_reason = NULL
             "#,
         )
         .bind(failure.repo_name)
@@ -1122,6 +1170,7 @@ mod tests {
             last_checked: None,
             last_attempted: None,
             next_attempt: None,
+            skipped_version: None,
         }
     }
 
@@ -1255,6 +1304,38 @@ mod tests {
         let curl = db.get_update_record("", "curl").await.unwrap().unwrap();
         assert_eq!(curl.last_error.as_deref(), Some("build: error: boom"));
         assert_eq!(curl.failure_count, 1);
+    }
+
+    /// A built but unproposed update holds its version back, keeps the row
+    /// `outdated`, and is forgotten by the next failure.
+    #[tokio::test]
+    async fn skipped_updates_are_held_back_until_the_next_attempt() {
+        let db = setup_db().await;
+        db.record_skipped_update("", "curl", "8.10", "built 8.10, PR declined", None)
+            .await
+            .unwrap();
+        let curl = db.get_update_record("", "curl").await.unwrap().unwrap();
+        assert_eq!(curl.skipped_version.as_deref(), Some("8.10"));
+        assert!(curl.in_backoff(Utc::now()));
+        assert_eq!(curl.status, UpdateStatus::Outdated);
+        assert_eq!(curl.failure_count, 0);
+
+        db.record_failed_update(&FailedUpdate {
+            repo_name: "",
+            attr_path: "curl",
+            drv_path: None,
+            error_log: "error: boom",
+            old_version: Some("8.9"),
+            new_version: Some("8.10"),
+            session_id: None,
+            phase: Some("build"),
+            error_type: None,
+        })
+        .await
+        .unwrap();
+        let curl = db.get_update_record("", "curl").await.unwrap().unwrap();
+        assert_eq!(curl.skipped_version, None);
+        assert_eq!(curl.status, UpdateStatus::Failed);
     }
 
     #[tokio::test]

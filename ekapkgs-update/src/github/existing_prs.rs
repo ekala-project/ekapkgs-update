@@ -12,7 +12,7 @@ use std::sync::{Mutex, OnceLock};
 
 use anyhow::Context;
 use serde::Deserialize;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use super::github_request_builder;
 use crate::vcs_sources::compare_version_components;
@@ -266,6 +266,145 @@ pub async fn scan(
     }
 }
 
+/// Our PRs among `prs` that an update group's PR replaces for member
+/// `attr_path`: titled as an update of it to `new_version` or an older
+/// version. `except` is the group's own PR (a one-member group is titled
+/// like a single update).
+fn superseded_by_group(
+    prs: &[OpenPr],
+    attr_path: &str,
+    new_version: &str,
+    author: &str,
+    except: Option<i64>,
+) -> Vec<i64> {
+    prs.iter()
+        .filter(|pr| is_author(&pr.author, author) && Some(pr.number) != except)
+        .filter(|pr| {
+            proposed_version(&pr.title, attr_path)
+                .is_some_and(|v| compare_version_components(v, new_version).is_le())
+        })
+        .map(|pr| pr.number)
+        .collect()
+}
+
+/// Our open PRs that an update group's PR replaces: for each `(attr_path,
+/// new_version)` member, single updates of it to that version or an older
+/// one, from any branch. `except` is the group's own PR. Failures are
+/// logged and skip that member.
+pub async fn scan_group(
+    owner: &str,
+    repo: &str,
+    members: &[(&str, &str)],
+    except: Option<i64>,
+    token: &str,
+) -> Vec<i64> {
+    let Some(author) = pr_author(token).await else {
+        return Vec::new();
+    };
+    let mut numbers = Vec::new();
+    for (attr_path, new_version) in members {
+        match search_open_update_prs(owner, repo, attr_path, &author, token).await {
+            Ok(prs) => numbers.extend(superseded_by_group(
+                &prs,
+                attr_path,
+                new_version,
+                &author,
+                except,
+            )),
+            Err(e) => warn!("{attr_path}: scan for existing PRs failed: {e:#}"),
+        }
+    }
+    numbers.sort_unstable();
+    numbers.dedup();
+    numbers
+}
+
+/// An older PR of ours whose branch takes the new version, so the update
+/// replaces that PR instead of opening one that supersedes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReusablePr {
+    pub pr: OpenPr,
+    /// The PR's head branch (in the repository we push to).
+    pub head_ref: String,
+}
+
+/// The superseded PR proposing the newest version: the one to reuse.
+fn newest<'a>(prs: &'a [OpenPr], attr_path: &str) -> Option<&'a OpenPr> {
+    prs.iter()
+        .filter_map(|pr| Some((pr, proposed_version(&pr.title, attr_path)?)))
+        .max_by(|(_, a), (_, b)| compare_version_components(a, b))
+        .map(|(pr, _)| pr)
+}
+
+/// Whether a PR's branch can be replaced: it lives in `push_repo`
+/// (`owner/repo` of the remote we push to) and holds exactly one commit, the
+/// update itself, so nobody's added work is pushed over.
+fn replaceable_head(head_repo: Option<&str>, commits: Option<u64>, push_repo: &str) -> bool {
+    head_repo.is_some_and(|repo| repo.eq_ignore_ascii_case(push_repo)) && commits == Some(1)
+}
+
+/// The older PR to carry `new_version` instead of opening a new one: the
+/// newest of `existing`'s superseded PRs, when its branch can be replaced
+/// ([`replaceable_head`]). `None` (open a new PR) otherwise, or when its
+/// details can't be fetched.
+pub async fn reusable_pr(
+    owner: &str,
+    repo: &str,
+    attr_path: &str,
+    existing: &ExistingPrs,
+    push_repo: Option<&super::GithubRepo>,
+    token: &str,
+) -> Option<ReusablePr> {
+    let ExistingPrs::Superseded(prs) = existing else {
+        return None;
+    };
+    let pr = newest(prs, attr_path)?;
+    let Some(push_repo) = push_repo else {
+        debug!(
+            "{attr_path}: push remote unknown, not reusing PR #{}",
+            pr.number
+        );
+        return None;
+    };
+    let push_repo = format!("{}/{}", push_repo.owner, push_repo.repo);
+    let number = u64::try_from(pr.number).ok()?;
+    let detail = match super::get_pull_request(owner, repo, number, Some(token)).await {
+        Ok(detail) => detail,
+        Err(e) => {
+            warn!("{attr_path}: could not fetch PR #{}: {e:#}", pr.number);
+            return None;
+        },
+    };
+    let head_repo = detail.head.repo.as_ref().map(|r| r.full_name.as_str());
+    if detail.state != "open" || !replaceable_head(head_repo, detail.commits, &push_repo) {
+        info!(
+            "{attr_path}: PR #{} can't take the new version (branch in {}, {} commits); \
+             superseding it",
+            pr.number,
+            head_repo.unwrap_or("a deleted repository"),
+            detail
+                .commits
+                .map_or_else(|| "?".to_owned(), |n| n.to_string()),
+        );
+        return None;
+    }
+    Some(ReusablePr {
+        pr: pr.clone(),
+        head_ref: detail.head.ref_name,
+    })
+}
+
+/// PR numbers in `existing` still superseded once `reused` carries the new
+/// version.
+#[must_use]
+pub fn still_superseded(existing: &ExistingPrs, reused: Option<&ReusablePr>) -> Vec<i64> {
+    existing
+        .superseded_numbers()
+        .into_iter()
+        .filter(|n| reused.is_none_or(|r| r.pr.number != *n))
+        .collect()
+}
+
 /// `Supersedes #1, #2` for older open update PRs of the same package.
 #[must_use]
 pub fn supersedes_section(numbers: &[i64]) -> String {
@@ -358,6 +497,57 @@ mod tests {
         assert_eq!(
             decide(&newest, "foo", "1.3", "bot"),
             ExistingPrs::Covered(newest[1].clone())
+        );
+    }
+
+    #[test]
+    fn the_newest_superseded_pr_is_reused() {
+        let prs = [
+            pr(1, "foo: 1.0 -> 1.1", "bot"),
+            pr(2, "foo: 1.0 -> 1.10", "bot"),
+            pr(3, "foo: 1.0 -> 1.9", "bot"),
+        ];
+        assert_eq!(newest(&prs, "foo").map(|p| p.number), Some(2));
+        assert_eq!(newest(&[], "foo"), None);
+
+        let existing = ExistingPrs::Superseded(prs.to_vec());
+        let reused = ReusablePr {
+            pr: prs[1].clone(),
+            head_ref: "update/foo/1.10".to_owned(),
+        };
+        assert_eq!(still_superseded(&existing, Some(&reused)), [1, 3]);
+        assert_eq!(still_superseded(&existing, None), [1, 2, 3]);
+    }
+
+    #[test]
+    fn only_our_single_commit_branches_are_replaced() {
+        assert!(replaceable_head(Some("bot/pkgs"), Some(1), "bot/pkgs"));
+        assert!(replaceable_head(Some("Bot/Pkgs"), Some(1), "bot/pkgs"));
+        // Someone pushed more work onto the PR.
+        assert!(!replaceable_head(Some("bot/pkgs"), Some(2), "bot/pkgs"));
+        assert!(!replaceable_head(Some("bot/pkgs"), None, "bot/pkgs"));
+        // Another deployment's fork, or a deleted one.
+        assert!(!replaceable_head(Some("other/pkgs"), Some(1), "bot/pkgs"));
+        assert!(!replaceable_head(None, Some(1), "bot/pkgs"));
+    }
+
+    #[test]
+    fn group_prs_supersede_same_or_older_single_updates() {
+        let prs = [
+            pr(1, "aws-c-io: 0.14.0 -> 0.14.5", "bot"),
+            pr(2, "aws-c-io: 0.14.0 -> 0.15.0", "bot"),
+            pr(3, "aws-c-io: 0.14.0 -> 0.16.0", "bot"),
+            pr(4, "aws-c-io: 0.14.0 -> 0.15.0", "someone"),
+            pr(5, "aws-c-io-extra: 1 -> 2", "bot"),
+            pr(6, "aws-c-io: 0.14.0 -> 0.15.0", "bot"),
+        ];
+        assert_eq!(
+            superseded_by_group(&prs, "aws-c-io", "0.15.0", "bot", Some(6)),
+            [1, 2]
+        );
+        assert_eq!(
+            superseded_by_group(&prs, "aws-c-io", "0.15.0", "bot", None),
+            [1, 2, 6]
         );
     }
 

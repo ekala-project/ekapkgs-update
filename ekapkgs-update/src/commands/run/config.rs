@@ -950,6 +950,7 @@ impl UpdaterServiceConfig {
                                 Arc::clone(&git_mutex_clone),
                                 claude_fix_clone.as_deref(),
                                 preserve_failures,
+                                interactive,
                                 &pending_undo,
                             )
                             .await;

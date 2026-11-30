@@ -99,6 +99,9 @@ pub struct GithubPullRequestDetail {
     pub head: GithubPrRef,
     pub base: GithubPrRef,
     pub mergeable: Option<bool>,
+    /// Number of commits on the PR.
+    #[serde(default)]
+    pub commits: Option<u64>,
     /// The PR's author (`None` for a deleted account).
     #[serde(default)]
     pub user: Option<GithubPrUser>,
@@ -119,6 +122,16 @@ pub struct GithubPrRef {
     pub ref_name: String,
     /// Full commit SHA.
     pub sha: String,
+    /// Repository the ref lives in (`None` when it was deleted).
+    #[serde(default)]
+    pub repo: Option<GithubPrRepo>,
+}
+
+/// The repository of a PR's head or base.
+#[derive(Debug, Deserialize)]
+pub struct GithubPrRepo {
+    /// `owner/repo`.
+    pub full_name: String,
 }
 
 /// A file changed in a pull request.

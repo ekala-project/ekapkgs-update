@@ -126,6 +126,19 @@ pub async fn repo_toplevel(dir: &Path) -> anyhow::Result<PathBuf> {
 ///
 /// Returns an error if the remote does not exist or does not point at GitHub.
 pub async fn remote_github_owner(repo_dir: &Path, remote: &str) -> anyhow::Result<String> {
+    Ok(remote_github_repo(repo_dir, remote).await?.owner)
+}
+
+/// GitHub repository (`owner/repo`) of `remote` as configured in the
+/// repository at `repo_dir`.
+///
+/// # Errors
+///
+/// Returns an error if the remote does not exist or does not point at GitHub.
+pub async fn remote_github_repo(
+    repo_dir: &Path,
+    remote: &str,
+) -> anyhow::Result<crate::github::GithubRepo> {
     let output = run_git(Some(repo_dir), ["remote", "get-url", remote]).await?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -133,7 +146,6 @@ pub async fn remote_github_owner(repo_dir: &Path, remote: &str) -> anyhow::Resul
     }
     let url = decode_git_stdout(output, "remote get-url")?;
     parse_github_url(url.trim())
-        .map(|r| r.owner)
         .ok_or_else(|| anyhow::anyhow!("Remote '{remote}' is not a GitHub URL: {}", url.trim()))
 }
 
@@ -391,6 +403,10 @@ pub fn update_title(attr_path: &str, old_version: &str, new_version: &str) -> St
 /// caller checks for an open PR from the branch first and reuses it rather
 /// than pushing over it.
 ///
+/// `remote_branch` pushes the commit to another branch of the remote: the
+/// branch of an older PR of ours that now carries the new version
+/// ([`crate::github::existing_prs::reusable_pr`]).
+///
 /// # Errors
 ///
 /// Returns an error if any git command (`checkout -B`, `add -A`, `commit`, or `push`)
@@ -401,6 +417,7 @@ pub async fn create_and_push_branch(
     old_version: &str,
     new_version: &str,
     remote_repo: &str,
+    remote_branch: Option<&str>,
 ) -> anyhow::Result<String> {
     let branch_name = update_branch_name(attr_path, new_version);
 
@@ -444,25 +461,26 @@ pub async fn create_and_push_branch(
     );
 
     // Force-push to remote (replacing an earlier attempt's branch)
-    let push_target = format!("+{branch_name}:{branch_name}");
+    let target = remote_branch.unwrap_or(&branch_name);
+    let push_target = format!("+{branch_name}:refs/heads/{target}");
     let output = run_git_env(
         Some(worktree_path),
-        ["push", "-u", remote_repo, &push_target],
+        ["push", remote_repo, &push_target],
         &env,
     )
     .await?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("Failed to push branch '{branch_name}' to remote '{remote_repo}': {stderr}");
+        anyhow::bail!("Failed to push branch '{target}' to remote '{remote_repo}': {stderr}");
     }
 
     debug!(
-        "{}: Pushed branch '{}' to remote '{}'",
-        attr_path, branch_name, remote_repo
+        "{}: Pushed '{}' to branch '{}' of remote '{}'",
+        attr_path, branch_name, target, remote_repo
     );
 
-    Ok(branch_name)
+    Ok(target.to_owned())
 }
 
 /// Commit message for a tool-generated commit with the given title.
@@ -866,7 +884,7 @@ mod tests {
                 &["worktree", "add", "-q", worktree.to_str().unwrap(), "HEAD"],
             );
             std::fs::write(worktree.join("pkg.nix"), content).unwrap();
-            let branch = create_and_push_branch(&worktree, "foo", "1", "2", remote_str)
+            let branch = create_and_push_branch(&worktree, "foo", "1", "2", remote_str, None)
                 .await
                 .unwrap();
             assert_eq!(branch, "update/foo/2");
@@ -878,6 +896,51 @@ mod tests {
 
         let pushed = git(&remote, &["show", "update/foo/2:pkg.nix"]);
         assert_eq!(pushed, "v2-second");
+    }
+
+    /// A newer version can be pushed onto an older PR's branch, replacing it.
+    #[tokio::test]
+    async fn an_update_can_replace_an_older_prs_branch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let repo = root.join("repo");
+        let remote = root.join("remote.git");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["config", "user.email", "test@example.com"]);
+        git(&repo, &["config", "user.name", "test"]);
+        git(&repo, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(repo.join("pkg.nix"), "v1").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "init"]);
+        git(&root, &["init", "-q", "--bare", remote.to_str().unwrap()]);
+        let remote_str = remote.to_str().unwrap();
+
+        for (attempt, (version, target)) in [("2", None), ("3", Some("update/foo/2"))]
+            .into_iter()
+            .enumerate()
+        {
+            let worktree = root.join(format!("wt{attempt}"));
+            git(
+                &repo,
+                &["worktree", "add", "-q", worktree.to_str().unwrap(), "HEAD"],
+            );
+            std::fs::write(worktree.join("pkg.nix"), format!("v{version}")).unwrap();
+            let branch = create_and_push_branch(&worktree, "foo", "1", version, remote_str, target)
+                .await
+                .unwrap();
+            assert_eq!(branch, "update/foo/2");
+            cleanup_worktree(&repo, &worktree).await.unwrap();
+        }
+
+        assert_eq!(git(&remote, &["show", "update/foo/2:pkg.nix"]), "v3");
+        assert_eq!(
+            git(&remote, &["log", "--format=%s", "update/foo/2"])
+                .lines()
+                .next(),
+            Some("foo: 1 -> 3")
+        );
+        assert!(git(&remote, &["branch", "--list", "update/foo/3"]).is_empty());
     }
 
     #[test]
