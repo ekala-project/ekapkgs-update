@@ -499,34 +499,42 @@ const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 async fn supervise_services(
     db: &Database,
     session_id: &str,
-    mut checker_handle: tokio::task::JoinHandle<CheckerCounts>,
-    mut grouper_handle: tokio::task::JoinHandle<()>,
-    mut updater_handle: tokio::task::JoinHandle<UpdaterStats>,
+    checker_handle: tokio::task::JoinHandle<CheckerCounts>,
+    grouper_handle: tokio::task::JoinHandle<()>,
+    updater_handle: tokio::task::JoinHandle<UpdaterStats>,
     shutdown: impl std::future::Future<Output = &'static str>,
 ) -> anyhow::Result<(CheckerCounts, UpdaterStats)> {
     use crate::database::SessionStatus;
 
+    let aborts = [
+        checker_handle.abort_handle(),
+        grouper_handle.abort_handle(),
+        updater_handle.abort_handle(),
+    ];
+    // One join for both outcomes: a handle that already completed (the
+    // checker, once it has evaluated everything) must not be polled again
+    // after a signal, which panics ("JoinHandle polled after completion").
+    let joined = async { tokio::join!(checker_handle, grouper_handle, updater_handle) };
+    tokio::pin!(joined);
     let finished = tokio::select! {
-        results = async {
-            tokio::join!(&mut checker_handle, &mut grouper_handle, &mut updater_handle)
-        } => Ok(results),
+        results = &mut joined => Ok(results),
         signal = shutdown => Err(signal),
     };
     let (checker_result, grouper_result, updater_result) = match finished {
         Ok(results) => results,
         Err(signal) => {
             tracing::warn!("Received {}, stopping the run", signal);
-            checker_handle.abort();
-            grouper_handle.abort();
-            updater_handle.abort();
+            for abort in &aborts {
+                abort.abort();
+            }
             // Aborting the updater drops its tasks (and their worktrees'
             // processes); wait for that before closing the session, but
             // not forever: a task blocked outside an await point (the
             // `--interactive` prompt) only stops when it yields.
-            let stopped = async {
-                let _ = tokio::join!(checker_handle, grouper_handle, updater_handle);
-            };
-            if tokio::time::timeout(SHUTDOWN_GRACE, stopped).await.is_err() {
+            if tokio::time::timeout(SHUTDOWN_GRACE, &mut joined)
+                .await
+                .is_err()
+            {
                 tracing::warn!("Some update tasks did not stop within {:?}", SHUTDOWN_GRACE);
             }
             if let Err(e) = db.close_session(session_id, SessionStatus::Cancelled).await {
@@ -1120,6 +1128,36 @@ mod tests {
             ("cancelled".to_owned(), 0, 1, true),
             "cancelled, counters kept"
         );
+    }
+
+    /// A signal after the checker finished (the updater still busy) must
+    /// not poll the checker's completed handle again.
+    #[tokio::test]
+    async fn shutdown_after_checker_finished_does_not_panic() {
+        let db = setup_db().await;
+        let session = db.create_session(SessionMode::Run, None).await.unwrap();
+        let checker = tokio::spawn(async { (3, 0, 0) });
+        let shutdown = async {
+            // Let the checker complete and the join observe it first.
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            "SIGINT"
+        };
+
+        let err = supervise_services(
+            &db,
+            &session,
+            checker,
+            tokio::spawn(async {}),
+            pending(),
+            shutdown,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(format!("{err}").contains("interrupted by SIGINT"), "{err}");
+        assert_eq!(session_row(&db, &session).await.0, "cancelled".to_owned());
     }
 
     #[tokio::test]

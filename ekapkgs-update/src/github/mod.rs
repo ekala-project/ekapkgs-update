@@ -60,6 +60,10 @@ fn github_request_builder(
 pub struct GithubRelease {
     pub tag_name: String,
     pub prerelease: bool,
+    /// Unpublished; only listed to accounts with push access, and its tag
+    /// may not exist yet.
+    #[serde(default)]
+    pub draft: bool,
 }
 
 /// Represents a GitHub repository with owner and name
@@ -152,7 +156,11 @@ pub fn parse_github_url(url: &str) -> Option<GithubRepo> {
         // `downloads/` is GitHub's retired file hosting
         // (`github.com/downloads/<owner>/<repo>/<file>`). `.git` only ends
         // the repo name as a suffix: `notofonts.github.io` is a repo name.
-        Regex::new(r"github\.com[:/](?:downloads/)?([^/]+)/([^/]+?)(?:\.git)?(?:/|$)")
+        // API URLs (`api.github.com/repos/<owner>/<repo>/tarball/<ref>`) put
+        // the repo after `repos/`.
+        Regex::new(
+            r"(?:api\.github\.com/repos/|github\.com[:/](?:downloads/)?)([^/]+)/([^/]+?)(?:\.git)?(?:/|$)",
+        )
             .expect("hard-coded GitHub URL regex must compile")
     });
     let caps = github_regex.captures(url)?;
@@ -180,55 +188,55 @@ pub async fn fetch_github_tags(
     repo: &str,
     token: Option<&str>,
 ) -> anyhow::Result<Vec<GithubTag>> {
+    let tags = fetch_paginated(owner, repo, "tags", "GitHub tags API request", token).await?;
+    debug!("Fetched {} total tags for {}/{}", tags.len(), owner, repo);
+    Ok(tags)
+}
+
+/// Pages of `GET /repos/{owner}/{repo}/{endpoint}` at 100 items each, up to
+/// [`MAX_PAGES`] pages, newest first (the order of both list endpoints).
+async fn fetch_paginated<T: serde::de::DeserializeOwned>(
+    owner: &str,
+    repo: &str,
+    endpoint: &str,
+    what: &'static str,
+    token: Option<&str>,
+) -> anyhow::Result<Vec<T>> {
+    const PER_PAGE: usize = 100;
     let client = Client::new();
-    let mut all_tags = Vec::new();
-    let mut page = 1u32;
-    let per_page = 100;
-    // Cap at 10 pages (1000 tags) to avoid runaway pagination
-    let max_pages = 10;
-
-    loop {
+    let mut all = Vec::new();
+    for page in 1..=MAX_PAGES {
         let url = format!(
-            "https://api.github.com/repos/{owner}/{repo}/tags?per_page={per_page}&page={page}"
+            "https://api.github.com/repos/{owner}/{repo}/{endpoint}?per_page={PER_PAGE}&page={page}"
         );
-
-        debug!("Fetching tags from {} (page {})", url, page);
+        debug!("Fetching {} from {} (page {})", endpoint, url, page);
 
         let response = github_request_builder(&client, reqwest::Method::GET, &url, token)
             .send()
             .await
             .with_context(|| format!("GET {url}"))?;
-
         if !response.status().is_success() {
-            return Err(HttpStatusError::new("GitHub tags API request", response.status()).into());
+            return Err(HttpStatusError::new(what, response.status()).into());
         }
-
-        let tags: Vec<GithubTag> = response
+        let items: Vec<T> = response
             .json()
             .await
             .with_context(|| format!("decode JSON from {url}"))?;
-
-        let count = tags.len();
-        all_tags.extend(tags);
-
-        if count < per_page || page >= max_pages {
+        let count = items.len();
+        all.extend(items);
+        if count < PER_PAGE {
             break;
         }
-        page += 1;
     }
-
-    debug!(
-        "Fetched {} total tags for {}/{}",
-        all_tags.len(),
-        owner,
-        repo
-    );
-    Ok(all_tags)
+    Ok(all)
 }
+
+/// Cap on list pagination (1000 tags or releases), against runaway paging.
+const MAX_PAGES: u32 = 10;
 
 /// Fetch all releases from GitHub API
 ///
-/// Retrieves all releases from a repository.
+/// Retrieves the repository's releases (paginated, up to 1000).
 /// Releases are returned in reverse chronological order (newest first).
 ///
 /// # Arguments
@@ -243,25 +251,14 @@ pub async fn fetch_github_releases(
     repo: &str,
     token: Option<&str>,
 ) -> anyhow::Result<Vec<GithubRelease>> {
-    let url = format!("https://api.github.com/repos/{owner}/{repo}/releases");
-
-    debug!("Fetching all releases from {}", url);
-
-    let client = Client::new();
-    let response = github_request_builder(&client, reqwest::Method::GET, &url, token)
-        .send()
-        .await
-        .with_context(|| format!("GET {url}"))?;
-
-    if !response.status().is_success() {
-        return Err(HttpStatusError::new("GitHub releases API request", response.status()).into());
-    }
-
-    let releases: Vec<GithubRelease> = response
-        .json()
-        .await
-        .with_context(|| format!("decode JSON from {url}"))?;
-    Ok(releases)
+    fetch_paginated(
+        owner,
+        repo,
+        "releases",
+        "GitHub releases API request",
+        token,
+    )
+    .await
 }
 
 /// Fetch the release published for one tag (`GET /repos/{o}/{r}/releases/tags/{tag}`).
@@ -742,6 +739,30 @@ mod tests {
         let url = "https://gitlab.com/owner/repo";
         let result = parse_github_url(url);
         assert!(result.is_none());
+    }
+
+    #[test]
+    fn test_extract_version_from_tag_names_with_digits() {
+        let cases = [
+            ("e2fsprogs-v1.47.0", "1.47.0"),
+            ("x264-r3108", "3108"),
+            ("icu4c-74_2", "74_2"),
+            ("v8-12.0.1", "12.0.1"),
+            ("python3.12-3.12.1", "3.12.1"),
+            ("lua5.4-5.4.6", "5.4.6"),
+            ("lz4-1.9.4", "1.9.4"),
+            ("gtk4-4.12.0", "4.12.0"),
+            ("py3_2.0", "2.0"),
+            ("release/v2.3.4", "2.3.4"),
+            ("1.2.3-rc-1", "1.2.3-rc-1"),
+            ("2024-01-15", "2024-01-15"),
+            ("v1-2", "1-2"),
+            ("foo1.2", "1.2"),
+            ("stable", "stable"),
+        ];
+        for (tag, expected) in cases {
+            assert_eq!(extract_version_from_tag(tag), expected, "{tag}");
+        }
     }
 
     #[test]

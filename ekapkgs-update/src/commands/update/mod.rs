@@ -154,7 +154,7 @@ pub async fn update_from_file_path(
     // with its prefix stripped. A tag matched by name alone falls back.
     let new_version = best_release
         .resolved_version(version_regex)
-        .unwrap_or_else(|_| best_release.version().to_owned());
+        .unwrap_or_else(|_| best_release.version().into_owned());
     let new_version = new_version.as_str();
     info!(
         "Found compatible version ({:?}): {} -> {}",

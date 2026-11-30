@@ -603,6 +603,20 @@ fn test_version_looks_prerelease() {
     assert!(version_looks_prerelease("1.0.0-preview.3"));
     assert!(version_looks_prerelease("3.1.0rc2"));
     assert!(version_looks_prerelease("1.0.0pre4"));
+    // PEP 440 short forms
+    assert!(version_looks_prerelease("2.0.0a1"));
+    assert!(version_looks_prerelease("3.0b2"));
+    assert!(version_looks_prerelease("1.0c1"));
+    assert!(version_looks_prerelease("6.0a1"));
+    // Snapshot / channel / milestone builds
+    assert!(version_looks_prerelease("1.0.0-canary.3"));
+    assert!(version_looks_prerelease("15.0.0-next.1"));
+    assert!(version_looks_prerelease("2.0-SNAPSHOT"));
+    assert!(version_looks_prerelease("1.2.0-nightly.20240101"));
+    assert!(version_looks_prerelease("5.0-M1"));
+    assert!(version_looks_prerelease("1.0.0-insiders"));
+    assert!(version_looks_prerelease("21-ea"));
+    assert!(version_looks_prerelease("1.0.0-prerelease"));
 
     // These should NOT be flagged as prerelease
     assert!(!version_looks_prerelease("1.2.3"));
@@ -610,6 +624,28 @@ fn test_version_looks_prerelease() {
     assert!(!version_looks_prerelease("2.0.0"));
     // "process" contains "pre" but not in a version context
     assert!(!version_looks_prerelease("1.0.0"));
+    // Letter releases, post releases and unstable snapshots are not prereleases
+    assert!(!version_looks_prerelease("1.1.1w"));
+    assert!(!version_looks_prerelease("1.1.1a"));
+    assert!(!version_looks_prerelease("2.0.0.post1"));
+    assert!(!version_looks_prerelease("0-unstable-2024-02-01"));
+    assert!(!version_looks_prerelease("1.2.3-unstable-2024-01-01"));
+    assert!(!version_looks_prerelease("9.1m"));
+
+    // Ordering agrees: prereleases rank below their release.
+    for pre in [
+        "1.0.0-canary.3",
+        "1.0.0-SNAPSHOT",
+        "1.0c1",
+        "1.0-M2",
+        "1.0.0-next.1",
+    ] {
+        assert_eq!(
+            compare_version_components(pre, "1.0.0"),
+            std::cmp::Ordering::Less,
+            "{pre}"
+        );
+    }
 }
 
 #[test]
@@ -868,7 +904,7 @@ fn test_find_best_release_order() {
         Option<&'a str>,
         &'a str,
     );
-    let cases: [Case<'_>; 7] = [
+    let cases: [Case<'_>; 9] = [
         (
             &["1.9", "1.10"],
             "1.8",
@@ -919,6 +955,21 @@ fn test_find_best_release_order() {
             Some(r"v(.*)-release"),
             "v1.10-release",
         ),
+        // Underscore tags compare like the dotted version packages write.
+        (
+            &["R_2_5_0", "R_2_7_0", "R_2_6_0"],
+            "2.6.0",
+            SemverStrategy::Minor,
+            None,
+            "R_2_7_0",
+        ),
+        (
+            &["OpenSSL_1_1_1v", "OpenSSL_1_1_1w"],
+            "1.1.1v",
+            SemverStrategy::Patch,
+            None,
+            "OpenSSL_1_1_1w",
+        ),
     ];
     for (names, current, strategy, regex, expected) in cases {
         let best = find_best_release(tags(names), current, strategy, None, None, regex, false)
@@ -938,9 +989,11 @@ fn test_resolved_version_and_tag_prefixes() {
         ("py3_2.0", None, "2.0"),
         ("release-2.3.4", None, "2.3.4"),
         ("myapp-v2.3.4", None, "2.3.4"),
-        ("v2-1.0", None, "2-1.0"),
-        ("x264-r3108", None, "264-r3108"),
-        ("curl-8_5_0", None, "8_5_0"),
+        ("v2-1.0", None, "1.0"),
+        ("x264-r3108", None, "3108"),
+        ("curl-8_5_0", None, "8.5.0"),
+        ("R_2_6_0_RC1", None, "2.6.0_RC1"),
+        ("2024_01_15.1", None, "2024_01_15.1"),
         ("1.2.3-rc1", None, "1.2.3-rc1"),
         ("2024-01-15", None, "2024-01-15"),
     ];
@@ -991,4 +1044,180 @@ async fn releases_or_tags_falls_back_when_empty_or_failed() {
         .await
         .unwrap_err();
     assert_eq!(err.to_string(), "tags down");
+}
+
+#[test]
+fn test_regex_capture_does_not_hide_prerelease_suffix() {
+    let release = |tag: &str| Release {
+        tag_name: tag.to_owned(),
+        is_prerelease: false,
+    };
+    let regex = Some("release-([0-9.]+)");
+    for (tag, expected) in [
+        ("release-2.0.0-rc1", false),
+        ("release-2.0.0", true),
+        // A package name before the version is not a prerelease marker.
+        ("dev-tools-2.0.0", true),
+    ] {
+        let regex = if tag.starts_with("release-") {
+            regex
+        } else {
+            Some("dev-tools-([0-9.]+)")
+        };
+        assert_eq!(
+            release(tag).matches("1.9.0", SemverStrategy::Latest, None, regex, false),
+            expected,
+            "{tag}"
+        );
+    }
+    assert!(release("release-2.0.0-rc1").matches(
+        "1.9.0",
+        SemverStrategy::Latest,
+        None,
+        regex,
+        true
+    ));
+}
+
+#[test]
+fn github_draft_releases_are_left_out() {
+    let release = |tag: &str, prerelease, draft| crate::github::GithubRelease {
+        tag_name: tag.to_owned(),
+        prerelease,
+        draft,
+    };
+    let releases = published_github_releases(vec![
+        release("v2.0.0", false, true),
+        release("v1.1.0-rc1", true, false),
+        release("v1.0.0", false, false),
+    ]);
+    let tags: Vec<_> = releases
+        .iter()
+        .map(|r| (r.tag_name.as_str(), r.is_prerelease))
+        .collect();
+    assert_eq!(tags, [("v1.1.0-rc1", true), ("v1.0.0", false)]);
+}
+
+#[test]
+fn yanked_and_empty_pypi_releases_are_left_out() {
+    let files = |yanked: &[bool]| -> Vec<crate::pypi::PypiArtifact> {
+        yanked
+            .iter()
+            .map(|&yanked| crate::pypi::PypiArtifact { yanked })
+            .collect()
+    };
+    let releases = available_pypi_releases(vec![
+        ("2.0.0".to_owned(), files(&[true, true])),
+        ("1.9.0".to_owned(), files(&[])),
+        ("1.8.0".to_owned(), files(&[true, false])),
+        ("1.8.0rc1".to_owned(), files(&[false])),
+        ("1.7.0".to_owned(), files(&[false])),
+    ]);
+    let got: Vec<_> = releases
+        .iter()
+        .map(|r| (r.tag_name.as_str(), r.is_prerelease))
+        .collect();
+    assert_eq!(
+        got,
+        [("1.8.0", false), ("1.8.0rc1", true), ("1.7.0", false)]
+    );
+}
+
+#[test]
+fn pypi_urls_keep_dotted_and_dashed_names() {
+    for (url, expected) in [
+        (
+            "https://files.pythonhosted.org/packages/ab/cd/zope.interface-5.4.0.tar.gz",
+            Some("zope.interface"),
+        ),
+        (
+            "https://files.pythonhosted.org/packages/ab/cd/foo-bar-1.0.tar.gz#sha256=00",
+            Some("foo-bar"),
+        ),
+        (
+            "https://files.pythonhosted.org/packages/py3/f/foo_bar/foo_bar-1.0-py3-none-any.whl",
+            Some("foo_bar"),
+        ),
+        (
+            "https://files.pythonhosted.org/packages/source/z/zope.event/zope.event-5.0.tar.gz",
+            Some("zope.event"),
+        ),
+        (
+            "https://files.pythonhosted.org/packages/ab/cd/noversion.tar.gz",
+            None,
+        ),
+    ] {
+        assert_eq!(parse_pypi_url(url).as_deref(), expected, "{url}");
+    }
+}
+
+#[test]
+fn github_api_urls_name_the_repo_after_repos() {
+    for (url, owner, repo) in [
+        (
+            "https://api.github.com/repos/owner/repo/tarball/v1.0",
+            "owner",
+            "repo",
+        ),
+        (
+            "https://codeload.github.com/owner/repo/tar.gz/v1.0",
+            "owner",
+            "repo",
+        ),
+        (
+            "https://github.com/owner/repo/archive/v1.0.tar.gz",
+            "owner",
+            "repo",
+        ),
+    ] {
+        let parsed = crate::github::parse_github_url(url).expect(url);
+        assert_eq!(
+            (parsed.owner.as_str(), parsed.repo.as_str()),
+            (owner, repo),
+            "{url}"
+        );
+    }
+}
+
+#[test]
+fn version_prefix_matches_whole_components() {
+    for (version, prefix, expected) in [
+        ("1.2.5", "1.2", true),
+        ("1.2", "1.2", true),
+        ("1.20.0", "1.2", false),
+        ("1.2.5", "1", true),
+        ("10.0", "1", false),
+        ("1.3.0", "1.2", false),
+    ] {
+        assert_eq!(
+            matches_version_prefix(version, prefix),
+            expected,
+            "{version} in {prefix}"
+        );
+    }
+}
+
+#[test]
+fn revision_number_versions_are_compared() {
+    assert!(is_version_acceptable(
+        "r3100",
+        "r3108",
+        SemverStrategy::Latest
+    ));
+    assert!(is_version_acceptable(
+        "r3100",
+        "3108",
+        SemverStrategy::Latest
+    ));
+    assert!(!is_version_acceptable(
+        "r3108",
+        "r3100",
+        SemverStrategy::Latest
+    ));
+    // A word starting with `r` is not a revision number.
+    assert!(!is_version_acceptable(
+        "1.0",
+        "release",
+        SemverStrategy::Latest
+    ));
 }

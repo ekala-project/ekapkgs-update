@@ -79,14 +79,24 @@ pub async fn token_for(owner: &str, repo: &str) -> anyhow::Result<String> {
     if let Some(app) = app() {
         return app.installation_token(owner, repo).await;
     }
-    std::env::var("GITHUB_TOKEN")
+    env_token()
         .context("no GitHub credentials: configure a GitHub App ([github_app]) or set GITHUB_TOKEN")
+}
+
+/// `$GITHUB_TOKEN`, unless unset or blank: an `EnvironmentFile` line
+/// `GITHUB_TOKEN=` must not shadow the app or send an empty bearer token.
+fn env_token() -> Option<String> {
+    non_blank(std::env::var("GITHUB_TOKEN").ok())
+}
+
+fn non_blank(token: Option<String>) -> Option<String> {
+    token.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty())
 }
 
 /// An optional token for reading public data (higher rate limits):
 /// `$GITHUB_TOKEN`, else an installation token of the app, else none.
 pub async fn read_token() -> Option<String> {
-    if let Ok(token) = std::env::var("GITHUB_TOKEN") {
+    if let Some(token) = env_token() {
         return Some(token);
     }
     let app = app()?;
@@ -179,6 +189,22 @@ mod tests {
     async fn without_an_app_git_is_left_alone() {
         if app().is_none() {
             assert!(git_env("o", "r").await.unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn blank_tokens_count_as_unset() {
+        for (input, expected) in [
+            (None, None),
+            (Some(""), None),
+            (Some("  \n"), None),
+            (Some("ghp_x\n"), Some("ghp_x")),
+        ] {
+            assert_eq!(
+                non_blank(input.map(str::to_owned)).as_deref(),
+                expected,
+                "{input:?}"
+            );
         }
     }
 }

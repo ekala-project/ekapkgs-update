@@ -6,7 +6,8 @@
 //!
 //! Prerelease words rank below the release they precede, separated or not
 //! (`1.0-rc1`, `1.0rc1`, `1.0.0-beta.2`, PEP 440 `1.0a1`/`1.0b2`/`1.0.dev1`):
-//! `dev < alpha (a<n>) < beta (b<n>) < pre/preview < rc < <end of version>`.
+//! `snapshot/nightly/canary/next/dev < alpha (a<n>) < beta (b<n>) <
+//! milestone (M<n>)/pre/preview < rc (c<n>) < <end of version>`.
 //! Any other word ranks above the end of a version but below a number, so
 //! `1.1.1 < 1.1.1w`, `1.2.3 < 1.2.3-unstable-2024-01-01`, `1.0.post1 > 1.0`,
 //! and `0-unstable-2024-02-01 < 0.1` (a word against a number: the number
@@ -51,19 +52,36 @@ impl PartialOrd for Num<'_> {
     }
 }
 
-/// Prerelease rank of a word, if it is one. `a`/`b` only count when a number
-/// follows directly (`1.0a1`), so a letter release (`1.1.1a`) stays a word.
+/// Prerelease rank of a word, if it is one. `a`/`b`/`c`/`m` only count when a
+/// number follows directly (`1.0a1`, PEP 440 `1.0c1`, Maven `1.0-M2`), so a
+/// letter release (`1.1.1a`) stays a word. Snapshot and channel builds
+/// (`-SNAPSHOT`, `-nightly.1`, `-canary.3`, `-next.2`, `-insiders`, `-ea`)
+/// rank lowest: they precede the release they are named after.
 fn prerelease_rank(word: &str, digit_follows: bool) -> Option<u8> {
     match word {
-        "dev" => Some(0),
+        "snapshot" | "nightly" | "canary" | "next" | "insiders" | "ea" | "experimental" | "dev" => {
+            Some(0)
+        },
         "alpha" => Some(1),
         "a" if digit_follows => Some(1),
         "beta" => Some(2),
         "b" if digit_follows => Some(2),
-        "pre" | "preview" => Some(3),
-        "rc" => Some(4),
+        "m" | "milestone" if digit_follows || word == "milestone" => Some(3),
+        "pre" | "preview" | "prerelease" => Some(3),
+        "rc" | "cr" => Some(4),
+        "c" if digit_follows => Some(4),
         _ => None,
     }
+}
+
+/// Whether `version` is a prerelease: it contains a prerelease marker in the
+/// sense of [`compare_version_components`] (`2.0.0a1`, `1.0-rc.1`,
+/// `3.0b2`, `1.0c1`, `1.0.0-canary.3`, `2.0-SNAPSHOT`, `1.0.dev4`), so
+/// detection and ordering always agree.
+pub fn is_prerelease(version: &str) -> bool {
+    tokenize(version)
+        .iter()
+        .any(|token| matches!(token, Token::Pre(_)))
 }
 
 fn tokenize(version: &str) -> Vec<Token<'_>> {

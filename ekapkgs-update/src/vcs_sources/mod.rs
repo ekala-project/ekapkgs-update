@@ -1,5 +1,6 @@
 //! VCS source abstraction for GitHub, GitLab, and other code hosting platforms
 
+use std::borrow::Cow;
 use std::str::FromStr;
 use std::sync::OnceLock;
 use std::{env, fmt};
@@ -31,13 +32,10 @@ impl Release {
     /// Extract the clean version string from this release.
     ///
     /// Removes common tag prefixes like `v`, `release-`, etc. by delegating to
-    /// [`extract_version_from_tag`]. The returned slice is borrowed from
-    /// [`Release::tag_name`], so no allocation is performed.
-    ///
-    /// # Returns
-    /// The version substring of [`Release::tag_name`].
-    pub fn version(&self) -> &str {
-        extract_version_from_tag(&self.tag_name)
+    /// [`extract_version_from_tag`], and writes an underscore-separated
+    /// version with dots ([`underscores_as_dots`]: `R_2_6_0` → `2.6.0`).
+    pub fn version(&self) -> Cow<'_, str> {
+        underscores_as_dots(extract_version_from_tag(&self.tag_name))
     }
 
     /// Resolve this release's version string, optionally via a regex extractor.
@@ -51,8 +49,23 @@ impl Release {
     pub fn resolved_version(&self, version_regex: Option<&str>) -> anyhow::Result<String> {
         match version_regex {
             Some(regex) => extract_version_with_regex(&self.tag_name, regex),
-            None => Ok(extract_version_from_tag(&self.tag_name).to_owned()),
+            None => Ok(self.version().into_owned()),
         }
+    }
+
+    /// Whether this release looks like a prerelease, given its resolved
+    /// `version`: the version itself, or what follows it in the tag. A
+    /// `version-regex` capture can leave the marker out
+    /// (`release-([0-9.]+)` on `release-2.0.0-rc1` captures `2.0.0`); the
+    /// part of the tag before the version (a package name) is not checked.
+    pub fn looks_prerelease(&self, version: &str) -> bool {
+        if version_looks_prerelease(version) {
+            return true;
+        }
+        self.tag_name
+            .rfind(version)
+            .filter(|_| !version.is_empty())
+            .is_some_and(|i| version_looks_prerelease(&self.tag_name[i + version.len()..]))
     }
 
     /// Check whether this release passes the version-prefix and semver filters.
@@ -89,7 +102,7 @@ impl Release {
         };
 
         // Detect prereleases from version string even if the API didn't flag them
-        if !include_prereleases && version_looks_prerelease(&version) {
+        if !include_prereleases && self.looks_prerelease(&version) {
             debug!(
                 "Skipping release {} - version string contains prerelease indicator",
                 version
@@ -98,7 +111,7 @@ impl Release {
         }
 
         if let Some(prefix) = version_prefix {
-            if !version.starts_with(prefix) {
+            if !matches_version_prefix(&version, prefix) {
                 debug!(
                     "Skipping release {} - doesn't match version prefix {}",
                     version, prefix
@@ -109,6 +122,15 @@ impl Release {
 
         is_version_acceptable(current_version, &version, strategy)
     }
+}
+
+/// Whether `version` belongs to the series `prefix` (a variant's `1.2`):
+/// it starts with the prefix at a component boundary, so `1.2` takes
+/// `1.2.5` but not `1.20.0`.
+fn matches_version_prefix(version: &str, prefix: &str) -> bool {
+    version
+        .strip_prefix(prefix)
+        .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit()))
 }
 
 /// Semver update strategy
@@ -270,44 +292,70 @@ fn parse_pypi_url(url: &str) -> Option<String> {
 
     // Match files.pythonhosted.org or pypi.python.org packages
     // URL format: https://files.pythonhosted.org/packages/hash/hash/package-version.tar.gz
+    // or https://files.pythonhosted.org/packages/source/p/package/package-version.tar.gz
     if url.contains("pythonhosted.org") || url.contains("pypi.python.org") {
-        // Extract filename from URL
-        if let Some(filename) = url.split('/').next_back() {
-            // Remove file extension and version suffix to get package name
-            // This is a heuristic and may not work for all cases
-            if let Some(name_with_version) = filename.split('.').next() {
-                // Try to extract package name by removing version suffix
-                // Common pattern: package-name-1.0.0
-                if let Some(idx) = name_with_version.rfind('-') {
-                    let potential_name = &name_with_version[..idx];
-                    // Check if what follows looks like a version (starts with digit)
-                    if name_with_version[idx + 1..]
-                        .chars()
-                        .next()
-                        .is_some_and(|c| c.is_ascii_digit())
-                    {
-                        return Some(potential_name.to_owned());
-                    }
-                    trace!(
-                        "parse_pypi_url: pythonhosted heuristic: text after '-' is not a \
-                         version-like token in {filename}"
-                    );
-                } else {
-                    trace!(
-                        "parse_pypi_url: pythonhosted heuristic: no '-' separator in {filename}"
-                    );
+        let path = url.split(['?', '#']).next().unwrap_or(url);
+        let segments: Vec<&str> = path.split('/').collect();
+        if let Some(pos) = segments.iter().position(|s| *s == "source") {
+            if let Some(name) = segments.get(pos + 2).filter(|n| !n.is_empty()) {
+                if pos + 3 < segments.len() {
+                    return Some((*name).to_owned());
                 }
-            } else {
-                trace!("parse_pypi_url: pythonhosted heuristic: empty filename component in {url}");
             }
-        } else {
-            trace!("parse_pypi_url: pythonhosted heuristic: URL has no path segments: {url}");
         }
+        let filename = segments.last().copied().unwrap_or_default();
+        // Heuristic: the name ends before the first `-` that starts a version
+        // (`zope.interface-5.0.tar.gz`, `foo_bar-1.0-py3-none-any.whl`).
+        if let Some(name) = name_before_version(filename) {
+            return Some(name.to_owned());
+        }
+        trace!("parse_pypi_url: pythonhosted heuristic: no `-<version>` in {filename}");
     } else {
         trace!("parse_pypi_url: URL does not match any PyPI shape: {url}");
     }
 
     None
+}
+
+/// The project name of a PyPI file name: everything before the first `-`
+/// followed by a digit.
+fn name_before_version(filename: &str) -> Option<&str> {
+    let idx = filename
+        .match_indices('-')
+        .map(|(i, _)| i)
+        .find(|&i| filename[i + 1..].starts_with(|c: char| c.is_ascii_digit()))?;
+    Some(&filename[..idx]).filter(|name| !name.is_empty())
+}
+
+/// GitHub releases as [`Release`]s, leaving out drafts (unpublished, and
+/// possibly without a tag).
+fn published_github_releases(releases: Vec<crate::github::GithubRelease>) -> Vec<Release> {
+    releases
+        .into_iter()
+        .filter(|r| !r.draft)
+        .map(|r| Release {
+            tag_name: r.tag_name,
+            is_prerelease: r.prerelease,
+        })
+        .collect()
+}
+
+/// PyPI releases as [`Release`]s, leaving out yanked ones (every file
+/// yanked, PEP 592) and ones without files: neither can be fetched or
+/// installed. A release with only some files yanked is still available.
+/// Prereleases are recognised by their version.
+fn available_pypi_releases<I>(releases: I) -> Vec<Release>
+where
+    I: IntoIterator<Item = (String, Vec<crate::pypi::PypiArtifact>)>,
+{
+    releases
+        .into_iter()
+        .filter(|(_, files)| files.iter().any(|f| !f.yanked))
+        .map(|(version, _)| Release {
+            is_prerelease: version_order::is_prerelease(&version),
+            tag_name: version,
+        })
+        .collect()
 }
 
 impl UpstreamSource {
@@ -417,15 +465,7 @@ impl UpstreamSource {
                     debug!("GitHub releases endpoint failed, falling back to tags: {e}");
                 }
 
-                let releases = all_releases.map(|releases| {
-                    releases
-                        .into_iter()
-                        .map(|r| Release {
-                            tag_name: r.tag_name,
-                            is_prerelease: r.prerelease,
-                        })
-                        .collect()
-                });
+                let releases = all_releases.map(published_github_releases);
                 releases_or_tags(releases, || async {
                     Ok(fetch_github_tags(owner, repo, token.as_deref())
                         .await?
@@ -502,14 +542,7 @@ impl UpstreamSource {
             },
             UpstreamSource::PyPI { pname } => {
                 let pypi_response = fetch_pypi_releases(pname).await?;
-                Ok(pypi_response
-                    .releases
-                    .into_iter()
-                    .map(|(version, artifacts)| Release {
-                        tag_name: version,
-                        is_prerelease: artifacts.iter().any(|a| a.yanked),
-                    })
-                    .collect())
+                Ok(available_pypi_releases(pypi_response.releases))
             },
             UpstreamSource::DirectoryListing { base_url, pname } => {
                 fetch_directory_listing_releases(base_url, pname).await
@@ -807,7 +840,7 @@ pub fn find_best_release(
     // version; they are rejected by the filter anyway).
     let sort_key = |r: &Release| {
         r.resolved_version(version_regex)
-            .unwrap_or_else(|_| r.version().to_owned())
+            .unwrap_or_else(|_| r.version().into_owned())
     };
     let mut releases: Vec<(String, Release)> =
         releases.into_iter().map(|r| (sort_key(&r), r)).collect();
@@ -843,7 +876,7 @@ fn version_cmp_desc(a: &str, b: &str) -> std::cmp::Ordering {
 /// Extract version from tag name by pruning leading non-numerical characters
 /// and truncating '-unstable' suffixes
 ///
-/// Removes all leading non-numerical characters from tag names to extract the version,
+/// Drops the name in front of the version (see [`version_start`]),
 /// and truncates everything from '-unstable' onwards if present.
 /// This handles various tag naming conventions like "v1.0.0", "release-1.0.0", "version-2.3.4",
 /// etc., as well as unstable versions like "1.2.3-unstable-2024-01-01".
@@ -864,6 +897,8 @@ fn version_cmp_desc(a: &str, b: &str) -> std::cmp::Ordering {
 /// assert_eq!(extract_version_from_tag("version-1.2.3"), "1.2.3");
 /// assert_eq!(extract_version_from_tag("1.0.0"), "1.0.0");
 /// assert_eq!(extract_version_from_tag("lz4-1.9.4"), "1.9.4");
+/// assert_eq!(extract_version_from_tag("e2fsprogs-v1.47.0"), "1.47.0");
+/// assert_eq!(extract_version_from_tag("python3.12-3.12.1"), "3.12.1");
 /// assert_eq!(extract_version_from_tag("1.2.3-unstable"), "1.2.3");
 /// assert_eq!(
 ///     extract_version_from_tag("v2.0.0-unstable-2024-01-01"),
@@ -871,28 +906,7 @@ fn version_cmp_desc(a: &str, b: &str) -> std::cmp::Ordering {
 /// );
 /// ```
 pub fn extract_version_from_tag(tag: &str) -> &str {
-    // Find the first digit in the tag
-    let Some(pos) = tag.find(|c: char| c.is_ascii_digit()) else {
-        // If no digit found, return the original tag
-        return tag;
-    };
-    let mut version = &tag[pos..];
-
-    // A name ending in digits (`lz4-1.9.4`, `gtk4-4.12.0`, `py3_2.0`): the
-    // first digit belongs to the name when it follows at least two letters
-    // and its number is followed by `-`/`_` and another number.
-    let letters_before = tag[..pos]
-        .bytes()
-        .rev()
-        .take_while(u8::is_ascii_alphabetic)
-        .count();
-    if letters_before >= 2 {
-        let digits = version.bytes().take_while(u8::is_ascii_digit).count();
-        let rest = &version.as_bytes()[digits..];
-        if rest.len() > 1 && matches!(rest[0], b'-' | b'_') && rest[1].is_ascii_digit() {
-            version = &version[digits + 1..];
-        }
-    }
+    let version = version_start(tag).map_or(tag, |pos| &tag[pos..]);
 
     // Truncate '-unstable' suffix if present
     if let Some(unstable_pos) = version.find("-unstable") {
@@ -900,6 +914,85 @@ pub fn extract_version_from_tag(tag: &str) -> &str {
     } else {
         version
     }
+}
+
+/// Where the version starts in `tag`.
+///
+/// A version starts a token: at the start of the tag, after a separator
+/// (`-`, `_`, `/`, space), or after a `v`/`r` prefix that itself starts a
+/// token (`v1.2`, `release/v1.2`, `x264-r3108`). Digits inside a name
+/// (`e2fsprogs`, `lz4`, `python3.12`) never start one. When the first
+/// candidate is a bare number directly followed by a longer dotted version
+/// (`v8-12.0.1`), that one is the version.
+///
+/// Without any candidate, the first digit (`foo1.2`).
+fn version_start(tag: &str) -> Option<usize> {
+    let bytes = tag.as_bytes();
+    let separator = |i: usize| i == 0 || matches!(bytes[i - 1], b'-' | b'_' | b'/' | b' ');
+    let candidates: Vec<usize> = (0..bytes.len())
+        .filter(|&i| bytes[i].is_ascii_digit())
+        .filter(|&i| {
+            separator(i) || (matches!(bytes[i - 1], b'v' | b'V' | b'r' | b'R') && separator(i - 1))
+        })
+        .collect();
+    let Some(&first) = candidates.first() else {
+        return tag.find(|c: char| c.is_ascii_digit());
+    };
+
+    // Leading run of digits and dots, and its number of components.
+    let run = |i: usize| {
+        let len = bytes[i..]
+            .iter()
+            .take_while(|b| b.is_ascii_digit() || **b == b'.')
+            .count();
+        (
+            len,
+            tag[i..i + len].split('.').filter(|c| !c.is_empty()).count(),
+        )
+    };
+    let mut pos = first;
+    for &next in &candidates[1..] {
+        let (len, parts) = run(pos);
+        let follows = pos + len + 1 == next || pos + len + 2 == next;
+        if !follows || !matches!(bytes[pos + len], b'-' | b'_') {
+            break;
+        }
+        let (_, next_parts) = run(next);
+        if parts == 1 && next_parts > 1 {
+            pos = next;
+        } else {
+            break;
+        }
+    }
+    Some(pos)
+}
+
+/// A version separated by underscores only (`2_6_0`, `1_1_1w`, from tags like
+/// `R_2_6_0`, `OpenSSL_1_1_1w`, `curl-8_5_0`) with its underscores between
+/// digits turned into dots, the way packages write it. Versions with a dot
+/// are returned as they are.
+pub fn underscores_as_dots(version: &str) -> Cow<'_, str> {
+    let bytes = version.as_bytes();
+    let between_digits = |i: usize| {
+        i > 0
+            && i + 1 < bytes.len()
+            && bytes[i - 1].is_ascii_digit()
+            && bytes[i + 1].is_ascii_digit()
+    };
+    if version.contains('.') || !(0..bytes.len()).any(|i| bytes[i] == b'_' && between_digits(i)) {
+        return Cow::Borrowed(version);
+    }
+    let dotted: String = version
+        .char_indices()
+        .map(|(i, c)| {
+            if c == '_' && between_digits(i) {
+                '.'
+            } else {
+                c
+            }
+        })
+        .collect();
+    Cow::Owned(dotted)
 }
 
 /// Extract version from tag name using a custom regex pattern
@@ -954,34 +1047,19 @@ pub fn extract_version_with_regex(tag: &str, regex_pattern: &str) -> anyhow::Res
 /// Check whether a version string contains common prerelease indicators
 /// (alpha, beta, rc, dev, pre) that the upstream API may not have flagged.
 pub fn version_looks_prerelease(version: &str) -> bool {
-    let lower = version.to_lowercase();
-    // Check for common prerelease keywords
-    if lower.contains("alpha")
-        || lower.contains("beta")
-        || lower.contains("dev")
-        || lower.contains("preview")
-    {
-        return true;
-    }
-    // Check for "rc" or "pre" as a distinct segment: either after a dash/dot,
-    // or directly after digits (e.g., "4.7.0rc1", "1.0.0-rc.2")
-    if lower.contains("-rc")
-        || lower.contains(".rc")
-        || lower.contains("-pre")
-        || lower.contains(".pre")
-    {
-        return true;
-    }
-    // Detect embedded rc/pre without separator: "1.2.3rc1", "1.2.3pre4"
-    // Match digit followed by "rc" or "pre" followed by digit
-    for pattern in &["rc", "pre"] {
-        if let Some(pos) = lower.find(pattern) {
-            if pos > 0 && lower.as_bytes()[pos - 1].is_ascii_digit() {
-                return true;
-            }
-        }
-    }
-    false
+    version_order::is_prerelease(version)
+}
+
+/// A version without its common prefix: `v1.2`, `version-1.2` and
+/// revision numbers `r123` (an `r` directly followed by a digit).
+fn strip_version_prefix(version: &str) -> &str {
+    let version = version
+        .trim_start_matches('v')
+        .trim_start_matches("version-");
+    version
+        .strip_prefix('r')
+        .filter(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+        .unwrap_or(version)
 }
 
 /// Check if a new version is acceptable based on the semver strategy
@@ -1045,11 +1123,8 @@ pub fn version_looks_prerelease(version: &str) -> bool {
 pub fn is_version_acceptable(current: &str, new: &str, strategy: SemverStrategy) -> bool {
     use std::cmp::Ordering;
 
-    // Strip common prefixes like 'v' or 'version-'
-    let clean_current = current
-        .trim_start_matches('v')
-        .trim_start_matches("version-");
-    let clean_new = new.trim_start_matches('v').trim_start_matches("version-");
+    let clean_current = strip_version_prefix(current);
+    let clean_new = strip_version_prefix(new);
 
     let starts_with_digit = |v: &str| v.starts_with(|c: char| c.is_ascii_digit());
     if !starts_with_digit(clean_current) || !starts_with_digit(clean_new) {
