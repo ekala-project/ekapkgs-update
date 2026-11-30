@@ -292,10 +292,13 @@ Config: [[repos]] (name, upstream, entrypoint, select, eval_entrypoint, fork, pa
 
 **NixOS deployment**: Third systemd service (`ekapkgs-update-watch.service`) alongside the main daemon and web portal. Same user/group, shared database (`/var/lib/ekapkgs-update/updates.db` via the generated config file), `Restart=always`. `watch.repos` option configures multi-repo mode (`select`, `evalEntrypoint`). Module notes:
 
+- `watch.pollIntervalMinutes`/`watch.indexRefreshHours` are always passed as flags, so they default to `settings.watch.poll_interval_minutes`/`index_refresh_hours` (a value set only in `settings` would otherwise be overridden).
 - `web.database` defaults to `settings.database` (then the state directory's `updates.db`), so the dashboard reads the database the services write.
 - `cachix.cacheName` is passed to watch as `--cachix-cache` too. Watch accepts the same PR-enhancement flags as `run` (`--skip-repology`, `--analyze-rebuilds`, `--max-rebuilds`, `--skip-cachix`, `--cachix-cache`, `--audit`, `--no-security`, `--skip-cve`), collected in `WatchConfig.pr_enhancements`; the directory diff stays off in watch.
 
 - `run.enable` (default true) / `run.startAt`: the batch `run` service is a one-shot; give it a timer or disable it when watch covers the same repos. `packagesFile` is only required when it is enabled.
+- Run/watch use `ProtectSystem=strict`; `ReadWritePaths` (`runWritablePaths`/`watchWritablePaths`) adds the `packagesFile` directory, each watched repo's parent (so it can be cloned) and `writablePaths`, all `-`-prefixed (skipped while missing).
+- `packagesFile` is an absolute path string (`strMatching "/.*"`), not `types.path`: a path literal would be copied into the store alone, outside its git checkout.
 - `extraPackages`: added to the run/watch services' `PATH` (e.g. `pkgs.claude-code` for `--claude-fix`; `environment.systemPackages` is not visible to services).
 - `git.userName`/`git.userEmail`/`git.githubTokenCredentialHelper`: a generated git config (`GIT_CONFIG_SYSTEM`) with the commit identity and a credential helper that answers github.com HTTPS auth with `GITHUB_TOKEN` from `environmentFile`.
 

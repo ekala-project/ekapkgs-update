@@ -136,7 +136,7 @@ ekapkgs-update retry python312Packages.tensorflow
 {
   services.ekapkgs-update = {
     enable = true;
-    packagesFile = ./packages/default.nix;
+    packagesFile = "/var/lib/ekapkgs-update/repos/packages/default.nix";
     environmentFile = config.sops.secrets.ekapkgs-tokens.path;
     extraArgs = [
       "--max-rebuilds" "200"

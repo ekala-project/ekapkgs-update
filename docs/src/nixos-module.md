@@ -10,7 +10,7 @@ The ekapkgs-update NixOS module provides a systemd service for automated package
 {
   services.ekapkgs-update = {
     enable = true;
-    packagesFile = ./packages/default.nix;
+    packagesFile = "/var/lib/ekapkgs-update/repos/packages/default.nix";
   };
 }
 ```
@@ -33,7 +33,7 @@ This creates a systemd service running as user `eka-ci` that:
     package = pkgs.ekapkgs-update;
 
     # File containing packages to update
-    packagesFile = ./my-packages/default.nix;
+    packagesFile = "/var/lib/ekapkgs-update/repos/my-packages/default.nix";
 
     # User/group for the service
     user = "eka-ci";  # default
@@ -91,10 +91,10 @@ This creates a systemd service running as user `eka-ci` that:
 - **Description**: The ekapkgs-update package to use
 
 #### `packagesFile`
-- **Type**: `path`
-- **Required**: Yes
-- **Example**: `./default.nix`
-- **Description**: Path to the Nix file containing packages to update
+- **Type**: `null or string` (an absolute path)
+- **Required**: When `run.enable` is set
+- **Example**: `"/var/lib/ekapkgs-update/repos/packages/default.nix"`
+- **Description**: Absolute path to the Nix file containing packages to update, inside a git checkout the service can write to. A path literal (`./default.nix`) is rejected: Nix would copy the file into the store on its own, away from its repository.
 
 ### User & State Management
 
@@ -262,7 +262,7 @@ services.ekapkgs-update = {
   # Configure service
   services.ekapkgs-update = {
     enable = true;
-    packagesFile = ./packages/default.nix;
+    packagesFile = "/var/lib/ekapkgs-update/repos/packages/default.nix";
     environmentFile = config.sops.secrets.ekapkgs-env.path;
 
     extraArgs = [
@@ -284,7 +284,7 @@ services.ekapkgs-update = {
 {
   services.ekapkgs-update = {
     enable = true;
-    packagesFile = /srv/packages/default.nix;
+    packagesFile = "/srv/packages/default.nix";
     environmentFile = config.age.secrets.ekapkgs-tokens.path;
 
     extraArgs = [
@@ -323,7 +323,7 @@ services.ekapkgs-update = {
 {
   services.ekapkgs-update = {
     enable = true;
-    packagesFile = /var/lib/ekapkgs-update/packages.nix;
+    packagesFile = "/var/lib/ekapkgs-update/packages.nix";
 
     environmentFile = config.sops.secrets.ci-tokens.path;
 
@@ -476,7 +476,7 @@ sudo nixos-rebuild dry-build
 
 Ensure the service user has access to:
 - `/var/lib/ekapkgs-update/` (created automatically)
-- `packagesFile` path (must be readable)
+- `packagesFile`'s repository: the services run with `ProtectSystem=strict`, so only the state directory, the directory of `packagesFile`, each watched repo's parent directory and `writablePaths` are writable. Add the repository root to `writablePaths` when `packagesFile` is in a subdirectory. Checkouts under `/home` are not accessible (`ProtectHome`).
 - `environmentFile` (check owner/permissions)
 
 ### Database locked
