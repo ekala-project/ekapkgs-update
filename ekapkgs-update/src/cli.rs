@@ -560,8 +560,9 @@ pub enum Commands {
         /// Run a best-practices agent review on the changed Nix files
         #[arg(long)]
         best_practices: bool,
-        /// Agent CLI command to use for best-practices review (must accept --print
-        /// and --dangerously-skip-permissions flags, like Claude Code)
+        /// Agent CLI command to use for best-practices review (must accept --print,
+        /// --max-turns and --allowedTools, like Claude Code). It runs with read-only
+        /// tools and without our credentials in its environment
         #[arg(long, default_value = "claude")]
         best_practices_agent: String,
         /// Maximum agent turns for best-practices review
@@ -576,7 +577,12 @@ pub enum Commands {
         /// Skip merging the PR even if all checks pass
         #[arg(long)]
         no_merge: bool,
-        /// Drop into an interactive shell with built packages available on PATH
+        /// Review (and merge) even when the PR changes files that belong to no
+        /// package that is built (CI workflows, the top-level package set, lib)
+        #[arg(long)]
+        allow_unmapped_files: bool,
+        /// Drop into an interactive shell with built packages available on PATH;
+        /// exiting it non-zero aborts the review (nothing posted, not merged)
         #[arg(short, long)]
         interactive: bool,
         /// Nix builders to use for builds (passed as --builders to nix-build)
@@ -1303,6 +1309,7 @@ impl Commands {
                 best_practices_timeout,
                 merge_method,
                 no_merge,
+                allow_unmapped_files,
                 interactive,
                 builders,
                 max_jobs,
@@ -1322,6 +1329,7 @@ impl Commands {
                     best_practices_timeout,
                     merge_method,
                     no_merge,
+                    allow_unmapped_files,
                     interactive,
                     build_timeout: commands::review::build_timeout_from_minutes(build_timeout),
                 })

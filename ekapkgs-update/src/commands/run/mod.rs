@@ -1,6 +1,6 @@
 mod branch_git;
 mod checker;
-mod claude_fix;
+pub(crate) mod claude_fix;
 mod config;
 mod group_update;
 mod grouping;

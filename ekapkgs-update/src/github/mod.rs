@@ -602,6 +602,7 @@ pub async fn merge_pull_request(
     repo: &str,
     pr_number: u64,
     merge_method: &str,
+    head_sha: &str,
     token: &str,
 ) -> anyhow::Result<()> {
     let url = format!("https://api.github.com/repos/{owner}/{repo}/pulls/{pr_number}/merge");
@@ -611,8 +612,11 @@ pub async fn merge_pull_request(
     );
 
     let client = Client::new();
+    // `sha`: GitHub refuses the merge (409) when the PR's head has moved
+    // since, so commits pushed after the review are never merged unreviewed.
     let request_body = serde_json::json!({
         "merge_method": merge_method,
+        "sha": head_sha,
     });
 
     let response = github_request_builder(&client, reqwest::Method::PUT, &url, Some(token))

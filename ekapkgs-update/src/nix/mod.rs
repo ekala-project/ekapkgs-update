@@ -306,9 +306,18 @@ pub async fn has_attr(
     }
 }
 
+/// Whether `attr_path` has `passthru.tests`. Unlike [`has_attr`], an
+/// evaluation error is returned: a package whose tests were asked for and
+/// can't be evaluated must not count as having none (and pass).
 pub async fn has_passthru_tests(eval_entry_point: &str, attr_path: &str) -> anyhow::Result<bool> {
-    let passthru_attr = format!("{}.{}", attr_path, "passthru");
-    has_attr(eval_entry_point, &passthru_attr, "tests").await
+    let normalized_entry = normalize_entry_point(eval_entry_point);
+    let check_expr = format!(
+        "let pkgs = import {normalized_entry} {{ }}; pkg = pkgs.{attr_path}; in \
+         pkg ? passthru && pkg.passthru ? tests"
+    );
+    eval_nix_bool(&check_expr)
+        .await
+        .with_context(|| format!("evaluate {attr_path}.passthru.tests"))
 }
 
 #[cfg(test)]
