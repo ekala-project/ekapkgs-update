@@ -151,7 +151,7 @@ fn encoded_project_path(owner: &str, project: &str) -> String {
 
 /// Fetch tags from GitLab API
 ///
-/// Retrieves all tags from a repository.
+/// Retrieves the repository's tags (paginated, up to 1000).
 /// Tags are returned in reverse chronological order (newest first).
 ///
 /// # Arguments
@@ -171,33 +171,52 @@ pub async fn fetch_gitlab_tags(
     let url = format!(
         "https://{instance}/api/v4/projects/{encoded_path}/repository/tags?order_by=updated&sort=desc"
     );
+    fetch_paginated(&url, "GitLab tags API request", token).await
+}
 
-    debug!("Fetching tags from {}", url);
-
+/// Pages of a GitLab list endpoint (`url` may carry a query) at 100 items
+/// each, up to 10 pages; GitLab returns 20 per page by default.
+async fn fetch_paginated<T: serde::de::DeserializeOwned>(
+    url: &str,
+    what: &'static str,
+    token: Option<&str>,
+) -> anyhow::Result<Vec<T>> {
+    const PER_PAGE: usize = 100;
+    const MAX_PAGES: u32 = 10;
+    let sep = if url.contains('?') { '&' } else { '?' };
     let client = reqwest::Client::new();
-    let mut request = client.get(&url).header("User-Agent", "ekapkgs-update");
+    let mut all = Vec::new();
+    for page in 1..=MAX_PAGES {
+        let page_url = format!("{url}{sep}per_page={PER_PAGE}&page={page}");
+        debug!("Fetching {} (page {})", page_url, page);
 
-    // Add authorization header if token is provided
-    if let Some(token_str) = token {
-        request = request.header("PRIVATE-TOKEN", token_str);
+        let mut request = client.get(&page_url).header("User-Agent", "ekapkgs-update");
+        if let Some(token_str) = token {
+            request = request.header("PRIVATE-TOKEN", token_str);
+        }
+        let response = request
+            .send()
+            .await
+            .with_context(|| format!("GET {page_url}"))?;
+        if !response.status().is_success() {
+            return Err(HttpStatusError::new(what, response.status()).into());
+        }
+        let items: Vec<T> = response
+            .json()
+            .await
+            .with_context(|| format!("decode JSON from {page_url}"))?;
+        let count = items.len();
+        all.extend(items);
+        if count < PER_PAGE {
+            break;
+        }
     }
-
-    let response = request.send().await.with_context(|| format!("GET {url}"))?;
-
-    if !response.status().is_success() {
-        return Err(HttpStatusError::new("GitLab tags API request", response.status()).into());
-    }
-
-    let tags: Vec<GitlabTag> = response
-        .json()
-        .await
-        .with_context(|| format!("decode JSON from {url}"))?;
-    Ok(tags)
+    Ok(all)
 }
 
 /// Fetch all releases from GitLab API
 ///
-/// Retrieves all releases from a project.
+/// Retrieves the project's releases (paginated, up to 1000).
 /// Releases are returned in reverse chronological order (newest first).
 ///
 /// # Arguments
@@ -215,28 +234,7 @@ pub async fn fetch_gitlab_releases(
 ) -> anyhow::Result<Vec<GitlabRelease>> {
     let encoded_path = encoded_project_path(owner, project);
     let url = format!("https://{instance}/api/v4/projects/{encoded_path}/releases");
-
-    debug!("Fetching all releases from {}", url);
-
-    let client = reqwest::Client::new();
-    let mut request = client.get(&url).header("User-Agent", "ekapkgs-update");
-
-    // Add authorization header if token is provided
-    if let Some(token_str) = token {
-        request = request.header("PRIVATE-TOKEN", token_str);
-    }
-
-    let response = request.send().await.with_context(|| format!("GET {url}"))?;
-
-    if !response.status().is_success() {
-        return Err(HttpStatusError::new("GitLab releases API request", response.status()).into());
-    }
-
-    let releases: Vec<GitlabRelease> = response
-        .json()
-        .await
-        .with_context(|| format!("decode JSON from {url}"))?;
-    Ok(releases)
+    fetch_paginated(&url, "GitLab releases API request", token).await
 }
 
 #[cfg(test)]

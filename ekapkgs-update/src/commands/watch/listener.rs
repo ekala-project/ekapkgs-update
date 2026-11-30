@@ -523,7 +523,7 @@ fn newest_stable(releases: &[Release]) -> Option<&Release> {
     releases
         .iter()
         .filter(|r| !r.is_prerelease)
-        .max_by(|a, b| compare_version_components(a.version(), b.version()))
+        .max_by(|a, b| compare_version_components(&a.version(), &b.version()))
 }
 
 /// Best release for one package (its strategy / regex / prerelease
@@ -681,13 +681,14 @@ async fn poll_one_source(
     // After the prerelease checks, so a flagged release is not recorded as
     // the source's latest.
     let newest = newest_stable(&releases);
+    let newest_version = newest.map(Release::version);
     match db
         .record_source_poll(
             kind,
             key,
             instance,
             &SourcePoll::Success {
-                latest_version: newest.map(Release::version),
+                latest_version: newest_version.as_deref(),
                 latest_tag: newest.map(|r| r.tag_name.as_str()),
                 release_count: releases.len(),
                 moved_to: moved_to.as_deref(),
@@ -1581,8 +1582,8 @@ mod tests {
         let mut entry = obs("", "foo", "1.4.0", "", Decision::Dispatch).entry;
 
         assert_eq!(
-            newest_stable(&releases).map(Release::version),
-            Some("2.0.0")
+            newest_stable(&releases).map(|r| r.version().into_owned()),
+            Some("2.0.0".to_owned())
         );
         assert_eq!(best_for_package(&releases, &entry, "1.4.0"), "2.0.0");
         entry.semver_strategy = Some("minor".into());

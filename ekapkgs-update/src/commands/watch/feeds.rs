@@ -16,7 +16,6 @@ use crate::database::{SourceHealth, UpstreamIndexEntry};
 use crate::github::parse_github_url;
 use crate::vcs_sources::{
     HttpStatusError, Release, UpstreamSource, compare_version_components, is_version_acceptable,
-    version_looks_prerelease,
 };
 
 /// Decide whether an indexed package should be updated, given the releases
@@ -56,7 +55,7 @@ pub fn releases_usable(entries: &[UpstreamIndexEntry], releases: &[Release]) -> 
             let Ok(version) = release.resolved_version(policy.version_regex.as_deref()) else {
                 return false;
             };
-            if !policy.include_prereleases && version_looks_prerelease(&version) {
+            if !policy.include_prereleases && release.looks_prerelease(&version) {
                 return false;
             }
             compare_version_components(&version, current) == Ordering::Equal
