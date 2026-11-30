@@ -333,6 +333,7 @@ impl WatchConfig {
             claude_fix: self.claude_fix,
             claude_fix_max_turns: self.claude_fix_max_turns,
             claude_fix_timeout: self.claude_fix_timeout,
+            pending_undo: crate::commands::run::PendingUndo::default(),
             #[cfg(test)]
             executor: None,
         };

@@ -8,6 +8,7 @@ pub mod preservation;
 mod types;
 pub(crate) mod updater;
 
+pub use branch_git::PendingUndo;
 pub(crate) use claude_fix::warn_if_claude_unavailable;
 #[cfg(test)]
 pub(crate) use config::JobExecutor;

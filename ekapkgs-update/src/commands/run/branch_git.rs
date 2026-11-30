@@ -27,6 +27,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::Context;
 use tokio::process::Command;
@@ -43,6 +44,91 @@ pub(super) struct DirtyEntry {
     /// is in neither the index nor the worktree, so `git add` must not be given
     /// it (an unmatched pathspec aborts the whole `git add`).
     pub staged_deletion: bool,
+}
+
+/// The branch-mode update in flight, so that it can be undone when its task
+/// is aborted (shutdown signal) before it committed or reverted its edits.
+///
+/// The updater arms it once the update's snapshot or checkpoint is taken
+/// and clears it when the update returns, whatever the outcome; an aborted
+/// task never returns, so the entry stays and [`PendingUndo::undo_aborted`]
+/// (called by `run` / `watch` after aborting the updater) reverts it.
+/// Branch mode runs one update at a time, so one slot suffices.
+#[derive(Debug, Clone, Default)]
+pub struct PendingUndo(Arc<std::sync::Mutex<Option<Pending>>>);
+
+#[derive(Debug)]
+enum Pending {
+    Single {
+        snapshot: DirtySnapshot,
+        attr_path: String,
+        pkg_dir: String,
+    },
+    Group {
+        checkpoint: Arc<GroupCheckpoint>,
+        root: String,
+    },
+}
+
+impl PendingUndo {
+    fn set(&self, pending: Option<Pending>) -> Option<Pending> {
+        std::mem::replace(
+            &mut *self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            pending,
+        )
+    }
+
+    /// A single update is editing the tree from `snapshot` on.
+    pub(super) fn arm_single(&self, snapshot: &DirtySnapshot, attr_path: &str, pkg_dir: &str) {
+        self.set(Some(Pending::Single {
+            snapshot: snapshot.clone(),
+            attr_path: attr_path.to_owned(),
+            pkg_dir: pkg_dir.to_owned(),
+        }));
+    }
+
+    /// The group `root` is editing and committing from `checkpoint` on.
+    pub(super) fn arm_group(&self, checkpoint: &Arc<GroupCheckpoint>, root: &str) {
+        self.set(Some(Pending::Group {
+            checkpoint: Arc::clone(checkpoint),
+            root: root.to_owned(),
+        }));
+    }
+
+    /// The update returned: it committed or reverted its own edits.
+    pub(super) fn clear(&self) {
+        self.set(None);
+    }
+
+    /// Revert the edits (and drop the commits, for a group) of an update
+    /// whose task was aborted. A no-op when none was in flight.
+    pub async fn undo_aborted(&self) {
+        match self.set(None) {
+            None => {},
+            Some(Pending::Single {
+                snapshot,
+                attr_path,
+                pkg_dir,
+            }) => {
+                warn!("{attr_path}: interrupted, reverting its changes to the working tree");
+                snapshot.revert(&attr_path, &pkg_dir).await;
+            },
+            Some(Pending::Group { checkpoint, root }) => {
+                warn!("group {root}: interrupted, undoing its commits and changes");
+                if let Err(e) = checkpoint.undo(&root).await {
+                    tracing::error!(
+                        "group {root}: could not undo the group's commits ({}) and changes: \
+                         {e:#}. The branch and working tree are left as they are and need \
+                         manual cleanup.",
+                        checkpoint.created().join(", ")
+                    );
+                }
+            },
+        }
+    }
 }
 
 /// Snapshot of the working tree taken before an update.
@@ -165,15 +251,28 @@ impl DirtySnapshot {
     /// Deletions that are already staged are left out of `git add`: the path
     /// no longer matches anything, and git would reject the whole command.
     ///
+    /// Returns the pathspecs of the update (relative to [`Self::root`], or
+    /// absolute), staged deletions included: the commit is limited to them
+    /// ([`commit_paths`]), so whatever else was staged before the update
+    /// (the user's work) stays out of it.
+    ///
     /// # Errors
     /// If `git add` fails. The index may then hold only part of the update
     /// (whatever the update staged itself), so the caller must not commit it.
-    pub(super) async fn stage(&self, attr_path: &str, pkg_dir: &str) -> anyhow::Result<()> {
+    pub(super) async fn stage(
+        &self,
+        attr_path: &str,
+        pkg_dir: &str,
+    ) -> anyhow::Result<Vec<String>> {
         self.stage_paths(attr_path, Some(pkg_dir)).await
     }
 
     /// [`Self::stage`], with the package directory optional.
-    async fn stage_paths(&self, attr_path: &str, pkg_dir: Option<&str>) -> anyhow::Result<()> {
+    async fn stage_paths(
+        &self,
+        attr_path: &str,
+        pkg_dir: Option<&str>,
+    ) -> anyhow::Result<Vec<String>> {
         let introduced = match self.introduced().await {
             Ok(entries) => entries,
             Err(e) => {
@@ -203,8 +302,15 @@ impl DirtySnapshot {
             args.push(pkg_dir);
         }
         args.extend(extra);
+        let mut pathspecs: Vec<String> = args[3..].iter().map(|p| (*p).to_owned()).collect();
+        pathspecs.extend(
+            introduced
+                .iter()
+                .filter(|e| e.staged_deletion)
+                .map(|e| e.path.clone()),
+        );
         if args.len() == 3 {
-            return Ok(());
+            return Ok(pathspecs);
         }
         let output = git(&self.root, &args).await?;
         if !output.status.success() {
@@ -213,7 +319,7 @@ impl DirtySnapshot {
                 String::from_utf8_lossy(&output.stderr).trim()
             );
         }
-        Ok(())
+        Ok(pathspecs)
     }
 
     /// Restore every path dirtied since the snapshot (in `pkg_dir` or
@@ -429,6 +535,33 @@ pub(super) fn plan_undo(
 }
 
 /// Run git in `root` and return its trimmed stdout, failing on a non-zero exit.
+/// `git commit` the staged changes of `paths` only (`git commit -- <paths>`),
+/// in the repository at `root`; other staged changes stay staged. Returns
+/// `false` (without committing) when none of `paths` has a staged change.
+pub(super) async fn commit_paths(
+    root: &Path,
+    paths: &[String],
+    message: &str,
+) -> anyhow::Result<bool> {
+    if paths.is_empty() {
+        return Ok(false);
+    }
+    let pathspecs = paths.iter().map(String::as_str);
+    let diff: Vec<&str> = ["diff", "--cached", "--quiet", "--"]
+        .into_iter()
+        .chain(pathspecs.clone())
+        .collect();
+    if git(root, &diff).await?.status.success() {
+        return Ok(false);
+    }
+    let commit: Vec<&str> = ["commit", "-q", "-m", message, "--"]
+        .into_iter()
+        .chain(pathspecs)
+        .collect();
+    git_stdout(root, &commit).await?;
+    Ok(true)
+}
+
 async fn git_stdout(root: &Path, args: &[&str]) -> anyhow::Result<String> {
     let output = git(root, args).await?;
     if !output.status.success() {
@@ -572,12 +705,10 @@ impl GroupCheckpoint {
         message: &str,
     ) -> anyhow::Result<bool> {
         let root = &self.snapshot.root;
-        self.snapshot.stage_paths(label, pkg_dir).await?;
-        let staged = git(root, &["diff", "--cached", "--quiet"]).await?;
-        if staged.status.success() {
+        let paths = self.snapshot.stage_paths(label, pkg_dir).await?;
+        if !commit_paths(root, &paths, message).await? {
             return Ok(false);
         }
-        git_stdout(root, &["commit", "-q", "-m", message]).await?;
         let head = git_stdout(root, &["rev-parse", "HEAD"]).await?;
         self.created
             .lock()
@@ -798,6 +929,80 @@ mod tests {
         assert!(!pkg_dir.join("created.nix").exists());
     }
 
+    /// An aborted update (armed, never cleared) is reverted; a returned one
+    /// (cleared) is left alone.
+    #[tokio::test]
+    async fn test_pending_undo_reverts_only_aborted_updates() {
+        let dir = init_repo().await;
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let pkg_dir = root.join("pkgs/foo");
+        let pkg = pkg_dir.to_string_lossy().into_owned();
+        let pending = PendingUndo::default();
+
+        let snapshot = DirtySnapshot::take(&pkg_dir).await.unwrap();
+        pending.arm_single(&snapshot, "foo", &pkg);
+        simulate_update(&root);
+        pending.clear();
+        pending.undo_aborted().await;
+        assert_eq!(
+            std::fs::read_to_string(pkg_dir.join("default.nix")).unwrap(),
+            "v2"
+        );
+
+        sh(&root, &["checkout", "-q", "--", "."]).await;
+        std::fs::remove_dir_all(root.join("pkgs/newdep")).unwrap();
+        let snapshot = DirtySnapshot::take(&pkg_dir).await.unwrap();
+        pending.arm_single(&snapshot, "foo", &pkg);
+        simulate_update(&root);
+        pending.undo_aborted().await;
+        assert_eq!(
+            std::fs::read_to_string(pkg_dir.join("default.nix")).unwrap(),
+            "v1"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("shared.nix")).unwrap(),
+            "orig"
+        );
+        assert!(!root.join("pkgs/newdep").exists());
+    }
+
+    /// Changes the user staged before the update stay staged and out of the
+    /// update's commit.
+    #[tokio::test]
+    async fn test_commit_leaves_user_staged_changes_out() {
+        let dir = init_repo().await;
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let pkg_dir = root.join("pkgs/foo");
+        std::fs::write(root.join("user.lock"), "user staged").unwrap();
+        sh(&root, &["add", "user.lock"]).await;
+        let snapshot = DirtySnapshot::take(&pkg_dir).await.unwrap();
+        simulate_update(&root);
+
+        let paths = snapshot
+            .stage("foo", &pkg_dir.to_string_lossy())
+            .await
+            .unwrap();
+        assert!(commit_paths(&root, &paths, "foo: 1 -> 2").await.unwrap());
+
+        let out = git(&root, &["show", "--name-only", "--format=", "HEAD"])
+            .await
+            .unwrap();
+        let mut committed: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        committed.sort();
+        assert_eq!(
+            committed,
+            [
+                "pkgs/foo/default.nix",
+                "pkgs/newdep/default.nix",
+                "shared.nix"
+            ]
+        );
+        assert_eq!(status_of(&root, "user.lock").await, "M  user.lock");
+    }
+
     #[tokio::test]
     async fn test_stage_includes_introduced_paths_only() {
         let dir = init_repo().await;
@@ -837,15 +1042,17 @@ mod tests {
         let root = std::fs::canonicalize(dir.path()).unwrap();
         let pkg_dir = root.join("pkgs/foo");
         std::fs::write(pkg_dir.join("Cargo.lock"), "lock").unwrap();
-        sh(&root, &["add", "pkgs/foo/Cargo.lock"]).await;
+        std::fs::write(root.join("gone.txt"), "gone").unwrap();
+        sh(&root, &["add", "pkgs/foo/Cargo.lock", "gone.txt"]).await;
         sh(&root, &["commit", "-q", "-m", "lock"]).await;
 
         let snapshot = DirtySnapshot::take(&pkg_dir).await.unwrap();
         std::fs::write(pkg_dir.join("default.nix"), "v2").unwrap();
         std::fs::write(root.join("shared.nix"), "fixed").unwrap();
         sh(&root, &["rm", "-q", "pkgs/foo/Cargo.lock"]).await;
+        sh(&root, &["rm", "-q", "gone.txt"]).await;
 
-        snapshot
+        let paths = snapshot
             .stage("foo", &pkg_dir.to_string_lossy())
             .await
             .unwrap();
@@ -855,8 +1062,16 @@ mod tests {
             .unwrap();
         assert_eq!(
             String::from_utf8_lossy(&out.stdout),
-            "D\tpkgs/foo/Cargo.lock\nM\tpkgs/foo/default.nix\nM\tshared.nix\n"
+            "D\tgone.txt\nD\tpkgs/foo/Cargo.lock\nM\tpkgs/foo/default.nix\nM\tshared.nix\n"
         );
+
+        // The commit, limited to the update's paths, takes the staged
+        // deletions too.
+        assert!(commit_paths(&root, &paths, "foo").await.unwrap());
+        let out = git(&root, &["diff", "--cached", "--name-only"])
+            .await
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "");
     }
 
     #[tokio::test]

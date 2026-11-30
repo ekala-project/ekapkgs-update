@@ -372,13 +372,15 @@ impl RunConfig {
             claude_fix,
             claude_fix_max_turns,
             claude_fix_timeout,
+            pending_undo: super::branch_git::PendingUndo::default(),
             #[cfg(test)]
             executor: None,
         };
+        let pending_undo = updater_config.pending_undo.clone();
         let updater_handle =
             tokio::spawn(async move { updater_config.run_service(rx, db_updater).await });
         // Wait for all services, or stop on SIGINT / SIGTERM.
-        let (checker_counts, stats) = supervise_services(
+        let result = supervise_services(
             &db,
             &session_id,
             checker_handle,
@@ -386,7 +388,13 @@ impl RunConfig {
             updater_handle,
             shutdown_signal(),
         )
-        .await?;
+        .await;
+        if result.is_err() {
+            // An aborted branch-mode update leaves its edits (fake hashes, a
+            // half-committed group) in the checkout.
+            pending_undo.undo_aborted().await;
+        }
+        let (checker_counts, stats) = result?;
         let (checked_count, skipped_count, error_count) = checker_counts;
         let failed_count = stats.failed;
         let updated_count = stats.updated;
@@ -646,6 +654,10 @@ pub struct UpdaterServiceConfig {
     /// Timeout in seconds for each Claude fix attempt
     pub claude_fix_timeout: u64,
 
+    /// The branch-mode update in flight, undone by the caller after aborting
+    /// the service on a shutdown signal (shared by clones of this config).
+    pub pending_undo: super::branch_git::PendingUndo,
+
     /// Runs every job in place of the update workflow (tests only).
     #[cfg(test)]
     pub(crate) executor: Option<JobExecutor>,
@@ -801,6 +813,7 @@ impl UpdaterServiceConfig {
             claude_fix,
             claude_fix_max_turns,
             claude_fix_timeout,
+            pending_undo,
             #[cfg(test)]
             executor,
         } = self;
@@ -876,6 +889,7 @@ impl UpdaterServiceConfig {
                     // Spawn the update task
                     let is_branch_mode = commit_strategy == CommitStrategy::Branch;
                     let git_mutex_clone = Arc::clone(&git_mutex);
+                    let pending_undo = pending_undo.clone();
                     let attempts = job.attempts();
                     #[cfg(test)]
                     let executor = executor.clone();
@@ -906,12 +920,16 @@ impl UpdaterServiceConfig {
                                 // Branch mode commits the group on the
                                 // current branch (no PR).
                                 return if is_branch_mode {
-                                    super::group_update::perform_branch_group_update(
-                                        &opts,
-                                        &group,
-                                        &git_mutex_clone,
-                                    )
-                                    .await
+                                    let outputs =
+                                        super::group_update::perform_branch_group_update(
+                                            &opts,
+                                            &group,
+                                            &git_mutex_clone,
+                                            &pending_undo,
+                                        )
+                                        .await;
+                                    pending_undo.clear();
+                                    outputs
                                 } else {
                                     super::group_update::perform_group_update(&opts, &group).await
                                 };
@@ -919,7 +937,7 @@ impl UpdaterServiceConfig {
                             UpdateJob::Single(req) => req,
                         };
                         let result = if is_branch_mode {
-                            super::updater::perform_direct_update(
+                            let result = super::updater::perform_direct_update(
                                 &db_clone,
                                 &session_id_clone,
                                 &effective_entry_point,
@@ -928,8 +946,12 @@ impl UpdaterServiceConfig {
                                 Arc::clone(&git_mutex_clone),
                                 claude_fix_clone.as_deref(),
                                 preserve_failures,
+                                &pending_undo,
                             )
-                            .await
+                            .await;
+                            // Returned: its edits are committed or reverted.
+                            pending_undo.clear();
+                            result
                         } else {
                             super::updater::perform_update(
                                 &db_clone,

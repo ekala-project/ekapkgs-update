@@ -468,8 +468,9 @@ pub(super) async fn perform_branch_group_update(
     opts: &GroupUpdateOptions<'_>,
     group: &GroupRequest,
     git_mutex: &Mutex<()>,
+    pending_undo: &super::branch_git::PendingUndo,
 ) -> Vec<MemberOutput> {
-    branch_group_update(&NixSteps, opts, group, git_mutex).await
+    branch_group_update(&NixSteps, opts, group, git_mutex, pending_undo).await
 }
 
 /// [`perform_branch_group_update`] with its nix steps passed in.
@@ -478,6 +479,7 @@ async fn branch_group_update(
     opts: &GroupUpdateOptions<'_>,
     group: &GroupRequest,
     git_mutex: &Mutex<()>,
+    pending_undo: &super::branch_git::PendingUndo,
 ) -> Vec<MemberOutput> {
     if opts.dry_run {
         return dry_run_outputs(group);
@@ -508,12 +510,14 @@ async fn branch_group_update(
         GroupCheckpoint::take(&repo_dir).await
     };
     let checkpoint = match checkpoint {
-        Ok(checkpoint) => checkpoint,
+        Ok(checkpoint) => std::sync::Arc::new(checkpoint),
         Err(e) => {
             let failure = SetupFailure::Transient(format!("Working tree snapshot failed: {e:#}"));
             return setup_failed(&attempts, &failure).await;
         },
     };
+    // Undone by the caller if this task is aborted before it returns.
+    pending_undo.arm_group(&checkpoint, &group.root);
 
     let workspace = GroupWorkspace {
         path: &repo_dir,
@@ -1385,6 +1389,7 @@ async fn create_group_pr(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::run::branch_git::PendingUndo;
 
     fn req(attr: &str, old: &str, new: &str) -> UpdateRequest {
         UpdateRequest {
@@ -1803,7 +1808,14 @@ rec {
             members: vec![req("a", "1", "2"), req("b", "1", "2")],
             verify: vec!["a".to_owned(), "b".to_owned()],
         };
-        let outputs = branch_group_update(&steps, &opts, &group, &Mutex::new(())).await;
+        let outputs = branch_group_update(
+            &steps,
+            &opts,
+            &group,
+            &Mutex::new(()),
+            &PendingUndo::default(),
+        )
+        .await;
 
         let log = git_out(
             &root,
