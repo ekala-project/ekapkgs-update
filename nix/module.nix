@@ -116,6 +116,29 @@ let
 
   servicePath = [ cfg.package ] ++ cfg.extraPackages;
 
+  # Paths the run/watch services write to. ProtectSystem=strict makes the
+  # whole file system read-only except the state directory, so a checkout
+  # elsewhere could not be cloned, take `git worktree add` or be committed
+  # to. A watched repo's parent is made writable so a missing checkout can be
+  # cloned into it; `-` makes systemd skip paths that don't exist (yet).
+  nixDaemonPaths = [
+    "/nix/var/nix/daemon-socket"
+    "/nix/var/nix/profiles/per-user"
+    "/nix/var/nix/gcroots/per-user"
+  ];
+  optionalPaths = map (p: "-${p}");
+  runWritablePaths =
+    nixDaemonPaths
+    ++ optionalPaths (lib.optional (cfg.packagesFile != null) (dirOf cfg.packagesFile))
+    ++ optionalPaths cfg.writablePaths;
+  watchWritablePaths =
+    nixDaemonPaths
+    ++ optionalPaths (lib.optional (cfg.packagesFile != null) (dirOf cfg.packagesFile))
+    ++ optionalPaths (
+      lib.concatMap (r: lib.optionals (lib.hasPrefix "/" r.path) [ (dirOf r.path) ]) cfg.watch.repos
+    )
+    ++ optionalPaths cfg.writablePaths;
+
   watchConfigFile = settingsFormat.generate "ekapkgs-update-watch.toml" watchEffectiveSettings;
 
   watchStartScript = pkgs.writeShellScript "ekapkgs-update-watch-start" ''
@@ -334,11 +357,16 @@ in
     };
 
     packagesFile = lib.mkOption {
-      type = lib.types.nullOr lib.types.path;
+      # A string, not `types.path`: a path literal (`./default.nix`) would be
+      # copied into the store on its own, without the rest of its repository
+      # and outside any git checkout, so nothing could be built or committed.
+      type = lib.types.nullOr (lib.types.strMatching "/.*");
       default = null;
-      example = lib.literalExpression "./default.nix";
+      example = "/var/lib/ekapkgs-update/repos/packages/default.nix";
       description = ''
-        Path to the Nix file evaluated to discover packages to update. Used
+        Absolute path to the Nix file evaluated to discover packages to
+        update, inside a git checkout the service can write to (update
+        worktrees and branches are created in that repository). Used
         by the `ekapkgs-update run` service (required when
         {option}`services.ekapkgs-update.run.enable` is set) and as the
         default `--file` for other commands. Not needed for multi-repo watch
@@ -379,6 +407,20 @@ in
         `environment.systemPackages` does not make it visible to the
         services) plus credentials, e.g. `ANTHROPIC_API_KEY` or
         `CLAUDE_CODE_OAUTH_TOKEN` in {option}`services.ekapkgs-update.environmentFile`.
+      '';
+    };
+
+    writablePaths = lib.mkOption {
+      type = lib.types.listOf (lib.types.strMatching "/.*");
+      default = [ ];
+      example = [ "/srv/packages" ];
+      description = ''
+        Extra paths the run and watch services may write to. The services
+        run with `ProtectSystem=strict`; the state directory, the directory
+        of {option}`services.ekapkgs-update.packagesFile` and the parent of
+        each watched repo's `path` are writable already. Add the repository
+        root here when `packagesFile` lives in a subdirectory of it. Paths
+        under `/home` stay inaccessible (`ProtectHome`).
       '';
     };
 
@@ -602,24 +644,29 @@ in
 
       pollIntervalMinutes = lib.mkOption {
         type = lib.types.ints.positive;
-        default = 60;
+        default = cfg.settings.watch.poll_interval_minutes or 60;
+        defaultText = lib.literalExpression "config.services.ekapkgs-update.settings.watch.poll_interval_minutes or 60";
         example = 30;
         description = ''
           How often (in minutes) to poll upstream RSS/Atom feeds and APIs for
           new releases. Each poll requests one feed per upstream source
           (thousands for a large package set), so keep this in the tens of
           minutes or more. Sources whose polls keep failing back off on their
-          own (up to a day).
+          own (up to a day). Passed as `--poll-interval`, so it wins over the
+          config file; it defaults to `settings.watch.poll_interval_minutes`.
         '';
       };
 
       indexRefreshHours = lib.mkOption {
         type = lib.types.ints.positive;
-        default = 24;
+        default = cfg.settings.watch.index_refresh_hours or 24;
+        defaultText = lib.literalExpression "config.services.ekapkgs-update.settings.watch.index_refresh_hours or 24";
         example = 12;
         description = ''
           How often (in hours) to rebuild the full upstream index via
           `iets eval-jobs`. The index maps upstream sources to Nix attr_paths.
+          Passed as `--index-refresh-hours`; it defaults to
+          `settings.watch.index_refresh_hours`.
         '';
       };
 
@@ -917,12 +964,9 @@ in
         RestrictSUIDSGID = true;
         LockPersonality = true;
 
-        # Allow read/write to the Nix daemon socket and the local store.
-        ReadWritePaths = [
-          "/nix/var/nix/daemon-socket"
-          "/nix/var/nix/profiles/per-user"
-          "/nix/var/nix/gcroots/per-user"
-        ];
+        # The Nix daemon socket, the local store's per-user dirs and the
+        # repositories updated (runWritablePaths).
+        ReadWritePaths = runWritablePaths;
       };
     };
 
@@ -1020,11 +1064,7 @@ in
         RestrictSUIDSGID = true;
         LockPersonality = true;
 
-        ReadWritePaths = [
-          "/nix/var/nix/daemon-socket"
-          "/nix/var/nix/profiles/per-user"
-          "/nix/var/nix/gcroots/per-user"
-        ];
+        ReadWritePaths = watchWritablePaths;
       };
     };
 

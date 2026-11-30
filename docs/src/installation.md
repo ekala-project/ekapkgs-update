@@ -39,7 +39,7 @@ Add ekapkgs-update to your NixOS configuration:
         {
           services.ekapkgs-update = {
             enable = true;
-            packagesFile = /path/to/packages.nix;
+            packagesFile = "/path/to/packages.nix";
             # Additional configuration...
           };
         }
@@ -73,7 +73,7 @@ in {
 
   services.ekapkgs-update = {
     enable = true;
-    packagesFile = /path/to/packages.nix;
+    packagesFile = "/path/to/packages.nix";
   };
 }
 ```
