@@ -106,17 +106,33 @@ pub async fn update_components(
     attr_path: &str,
     file: &Path,
 ) -> anyhow::Result<Vec<ComponentUpdate>> {
+    #[derive(Deserialize)]
+    struct Components {
+        specs: BTreeMap<String, ComponentSpec>,
+        version: Option<String>,
+    }
+
     let entry = normalize_entry_point(eval_entry_point);
-    let specs: BTreeMap<String, ComponentSpec> = eval_json(&format!(
-        "let pkgs = import {entry} {{ }}; in pkgs.{attr_path}.passthru.ekapkgs-update.components \
-         or {{ }}"
+    let Components { specs, version } = eval_json(&format!(
+        "let pkgs = import {entry} {{ }}; p = pkgs.{attr_path}; in {{ \
+         specs = p.passthru.ekapkgs-update.components or {{ }}; version = p.version or null; }}"
     ))
     .await
     .context("evaluate passthru.ekapkgs-update.components")?;
 
+    let package_version = version.as_deref();
     let mut updates = Vec::new();
     for (name, spec) in specs {
-        match update_component(eval_entry_point, attr_path, file, &name, &spec).await {
+        match update_component(
+            eval_entry_point,
+            attr_path,
+            file,
+            &name,
+            &spec,
+            package_version,
+        )
+        .await
+        {
             Ok(Some(update)) => {
                 info!("{attr_path}: component {update}");
                 updates.push(update);
@@ -134,6 +150,7 @@ async fn update_component(
     file: &Path,
     name: &str,
     spec: &ComponentSpec,
+    package_version: Option<&str>,
 ) -> anyhow::Result<Option<ComponentUpdate>> {
     let entry = normalize_entry_point(eval_entry_point);
     let src: ComponentSrc = eval_json(&format!(
@@ -150,7 +167,7 @@ async fn update_component(
 
     if let Some(pinned_by) = &spec.pinned_by {
         let pin = read_pin(eval_entry_point, attr_path, pinned_by).await?;
-        return update_pinned(file, name, spec, &src, &pin).await;
+        return update_pinned(file, name, spec, &src, &pin, package_version).await;
     }
 
     let current_ref = src
@@ -259,11 +276,13 @@ async fn update_pinned(
     spec: &ComponentSpec,
     src: &ComponentSrc,
     pin: &str,
+    package_version: Option<&str>,
 ) -> anyhow::Result<Option<ComponentUpdate>> {
     let content = tokio::fs::read_to_string(file)
         .await
         .with_context(|| format!("read {}", file.display()))?;
-    let Some((updated, update)) = plan_pinned(&content, name, spec, src, pin)? else {
+    let Some((updated, update)) = plan_pinned(&content, name, spec, src, pin, package_version)?
+    else {
         debug!("component {name} already follows its pin {pin}");
         return Ok(None);
     };
@@ -274,13 +293,16 @@ async fn update_pinned(
 }
 
 /// The rewritten file for [`update_pinned`], or `None` when the component
-/// already follows `pin`.
+/// already follows `pin`. `package_version` is the package's own (already
+/// bumped) version: a URL-only component at that same version is refused,
+/// since its occurrences can't be told apart from the package's.
 fn plan_pinned(
     content: &str,
     name: &str,
     spec: &ComponentSpec,
     src: &ComponentSrc,
     pin: &str,
+    package_version: Option<&str>,
 ) -> anyhow::Result<Option<(String, ComponentUpdate)>> {
     let current_ref = src.current_ref();
     let not_found = |old: &str| {
@@ -344,6 +366,12 @@ fn plan_pinned(
             if current_version == new_version {
                 return Ok(None);
             }
+            anyhow::ensure!(
+                package_version != Some(current_version),
+                "{} is at {current_version}, the package's own version; its occurrences can't \
+                 be told apart from the package's",
+                spec.src
+            );
             let updated = replace_version(content, current_version, &new_version)
                 .with_context(|| not_found(current_version))?;
             Ok(Some((updated, update(current_version, &new_version))))
@@ -593,7 +621,7 @@ mod tests {
             (&radare2, fetched(None, Some(QJS_NEW), None), QJS_NEW, None),
         ];
         for (content, src, pin, expected) in cases {
-            let planned = plan_pinned(content, "c", &pinned_spec("c"), &src, pin)
+            let planned = plan_pinned(content, "c", &pinned_spec("c"), &src, pin, None)
                 .unwrap_or_else(|e| panic!("{pin}: {e:#}"));
             match (planned, expected) {
                 (None, None) => {},
@@ -612,6 +640,7 @@ mod tests {
             &pinned_spec("c"),
             &fetched(None, None, Some("150.4.0")),
             "152.2.0",
+            Some("0.1.0"),
         )
         .unwrap()
         .unwrap();
@@ -639,10 +668,21 @@ mod tests {
         let content = "a = \"1.4.346\"; b = \"1.4.346\"; tag = \"2.5.0\";";
         for (src, pin) in cases {
             assert!(
-                plan_pinned(content, "c", &pinned_spec("c"), &src, pin).is_err(),
+                plan_pinned(content, "c", &pinned_spec("c"), &src, pin, None).is_err(),
                 "{src:?} {pin}"
             );
         }
+    }
+
+    #[test]
+    fn plan_pinned_refuses_a_url_only_component_at_the_package_version() {
+        // The package was just bumped to 1.4.0, the component is still at it:
+        // replacing every "1.4.0" would rewrite the package's version too.
+        let content = "version = \"1.4.0\";\nlibUrl = \"https://x/lib-1.4.0.tar.gz\";\n";
+        let src = fetched(None, None, Some("1.4.0"));
+        let spec = pinned_spec("c");
+        assert!(plan_pinned(content, "c", &spec, &src, "1.5.0", Some("1.4.0")).is_err());
+        assert!(plan_pinned(content, "c", &spec, &src, "1.5.0", Some("2.0.0")).is_ok());
     }
 
     #[test]

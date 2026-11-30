@@ -81,26 +81,36 @@ pub fn remove_patches_attribute(content: &str) -> Result<String> {
     Ok(result.into_owned())
 }
 
-/// Remove a patch from the patches array in a Nix file
+/// A patch removed by [`remove_patch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemovedPatch {
+    /// The file content without the patch.
+    pub content: String,
+    /// The path literal of a local patch as written (`./patches/fix.patch`),
+    /// relative to the file; `None` for a fetched patch.
+    pub local_path: Option<String>,
+}
+
+/// Remove the patch whose store name is `patch_name` from a patch list.
 ///
-/// # Arguments
-/// * `content` - The Nix file content as a string
-/// * `patch_name` - The patch filename to remove (e.g., "fix-build.patch")
-///
-/// # Returns
-/// The updated content with the patch removed.
+/// `patch_name` is the store path's name as printed by `applying patch
+/// /nix/store/<hash>-<name>`. The patch is looked for among the elements of
+/// every list bound to a `patches` attribute, including lists inside
+/// `lib.optionals …`, `++` and `if … then … else`. An element matches when it
+/// is a path literal whose file name is `patch_name` (`./fix.patch`,
+/// `./patches/fix.patch`), or an expression naming the file in a string,
+/// such as `(fetchpatch2 { url = ".../fix.patch"; … })` or `name =
+/// "fix.patch";`.
 ///
 /// # Errors
 /// Returns a [`RewriteError`] if:
 /// - [`RewriteError::Parse`] - the file has invalid Nix syntax
-/// - [`RewriteError::NotFound`] - the patch is not found in the array
+/// - [`RewriteError::NotFound`] - no patch list element matches
+/// - [`RewriteError::Structural`] - several elements match
 /// - [`RewriteError::InvalidResult`] - removal would create invalid syntax
-/// - [`RewriteError::Regex`] - the internal regex failed to compile
-///
-/// This function uses regex-based removal since rnix doesn't provide easy
-/// whitespace-preserving AST manipulation for array elements.
-pub fn remove_patch_from_array(content: &str, patch_name: &str) -> Result<String> {
-    // First, validate that the file parses correctly
+pub fn remove_patch(content: &str, patch_name: &str) -> Result<RemovedPatch> {
+    use rnix::SyntaxKind;
+
     let parse = rnix::Root::parse(content);
     if !parse.errors().is_empty() {
         let errors: Vec<String> = parse
@@ -111,56 +121,101 @@ pub fn remove_patch_from_array(content: &str, patch_name: &str) -> Result<String
         return Err(RewriteError::Parse(errors.join(", ")));
     }
 
-    // Build regex pattern to match the patch entry in the array
-    // Handles various formats:
-    // - ./patch-name.patch
-    // - (fetchpatch { name = "patch-name.patch"; ... })
-    // We need to match the entire line including potential trailing comma and whitespace
-
-    // Pattern 1: Simple path reference like ./patch-name.patch
-    // Match the whole line with leading whitespace and optional trailing comma
-    let simple_pattern = format!(r#"(?m)^\s*\.\/{}(?:,)?\s*$\n?"#, regex::escape(patch_name));
-
-    let simple_regex = Regex::new(&simple_pattern)?;
-
-    if simple_regex.is_match(content) {
-        let result = simple_regex.replace(content, "");
-
-        // Validate the result parses correctly
-        let result_parse = rnix::Root::parse(&result);
-        if !result_parse.errors().is_empty() {
-            return Err(RewriteError::InvalidResult {
-                operation: "Removal",
-            });
-        }
-
-        return Ok(result.into_owned());
-    }
-
-    // Pattern 2: fetchpatch or other complex expression
-    // Look for lines containing the patch name within a fetchpatch call or similar
-    // This is more complex - we need to find the entire expression
-    let fetch_pattern = format!(
-        r#"(?ms)^\s*\(fetchpatch\s+\{{[^}}]*{}[^}}]*\}}\)[\s,]*\n"#,
+    let named = Regex::new(&format!(
+        r#"(?:^|["/])({})(?:["?#]|$)"#,
         regex::escape(patch_name)
-    );
+    ))?;
 
-    let fetch_regex = Regex::new(&fetch_pattern)?;
-
-    if fetch_regex.is_match(content) {
-        let result = fetch_regex.replace(content, "");
-
-        // Validate the result parses correctly
-        let result_parse = rnix::Root::parse(&result);
-        if !result_parse.errors().is_empty() {
-            return Err(RewriteError::InvalidResult {
-                operation: "Removal",
-            });
+    let mut matches = Vec::new();
+    for list in parse
+        .syntax()
+        .descendants()
+        .filter(|node| node.kind() == SyntaxKind::NODE_LIST && is_patch_list(node))
+    {
+        for item in list.children() {
+            let text = item.text().to_string();
+            let local_path = (item.kind() == SyntaxKind::NODE_PATH).then(|| text.clone());
+            let is_match = match &local_path {
+                Some(path) => path.rsplit('/').next() == Some(patch_name),
+                None => named.is_match(&text),
+            };
+            if is_match {
+                matches.push((item.text_range(), local_path));
+            }
         }
-
-        return Ok(result.into_owned());
     }
 
-    // If we didn't find the patch, return an error
-    Err(RewriteError::patch_not_found(patch_name))
+    let (range, local_path) = match matches.len() {
+        0 => return Err(RewriteError::patch_not_found(patch_name)),
+        1 => matches.remove(0),
+        n => {
+            return Err(RewriteError::Structural(format!(
+                "patch '{patch_name}' matches {n} patch list elements"
+            )));
+        },
+    };
+
+    let (start, end) = removal_span(
+        content,
+        usize::from(range.start()),
+        usize::from(range.end()),
+    );
+    let result = format!("{}{}", &content[..start], &content[end..]);
+
+    if !rnix::Root::parse(&result).errors().is_empty() {
+        return Err(RewriteError::InvalidResult {
+            operation: "Removal",
+        });
+    }
+
+    Ok(RemovedPatch {
+        content: result,
+        local_path,
+    })
+}
+
+/// Whether a list is (part of) the value of a `patches` binding: walking up
+/// through applications (`lib.optionals c [ … ]`), operators (`++`),
+/// parentheses and conditionals reaches `patches = …;`.
+fn is_patch_list(list: &rnix::SyntaxNode) -> bool {
+    use rnix::SyntaxKind;
+
+    let mut node = list.clone();
+    while let Some(parent) = node.parent() {
+        match parent.kind() {
+            SyntaxKind::NODE_APPLY
+            | SyntaxKind::NODE_BIN_OP
+            | SyntaxKind::NODE_PAREN
+            | SyntaxKind::NODE_IF_ELSE
+            | SyntaxKind::NODE_WITH
+            | SyntaxKind::NODE_ASSERT => node = parent,
+            SyntaxKind::NODE_ATTRPATH_VALUE => {
+                return parent
+                    .children()
+                    .find(|child| child.kind() == SyntaxKind::NODE_ATTRPATH)
+                    .and_then(|path| path.children().last())
+                    .is_some_and(|key| key.text() == "patches");
+            },
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// The byte span to delete for an element at `start..end`: its whole line
+/// when nothing else is on it, else the element and the spaces after it (or
+/// before it, at the end of a line).
+fn removal_span(content: &str, start: usize, end: usize) -> (usize, usize) {
+    let line_start = content[..start].rfind('\n').map_or(0, |i| i + 1);
+    let line_end = content[end..].find('\n').map_or(content.len(), |i| end + i);
+    let blank = |s: &str| s.chars().all(|c| c == ' ' || c == '\t' || c == '\r');
+    if blank(&content[line_start..start]) && blank(&content[end..line_end]) {
+        return (line_start, (line_end + 1).min(content.len()));
+    }
+    let after = content[end..line_end].len() - content[end..line_end].trim_start().len();
+    if after > 0 {
+        return (start, end + after);
+    }
+    let before = content[line_start..start].len() - content[line_start..start].trim_end().len();
+    (start - before, end)
 }

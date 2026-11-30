@@ -24,7 +24,7 @@ use anyhow::Context;
 use regex::Regex;
 use tracing::{info, warn};
 
-use super::fod_refresh::{closure_drvs, same_hash, show_fods};
+use super::fod_refresh::{closure_drvs, hash_notations, same_hash, show_fods};
 
 /// The system Nix builds for on this machine (`x86_64-linux`).
 pub fn native_system() -> String {
@@ -107,6 +107,47 @@ fn rewrite_lines(content: &str, updates: &[(SystemHash, String)]) -> String {
         joined.push('\n');
     }
     joined
+}
+
+/// Replace `system`'s stale hash `stale` (SRI; the file may spell it SRI,
+/// nix32 or base16) with `new`. The one `<system> = "<hash>";` line
+/// holding it wins; otherwise the hash must appear exactly once as a
+/// string literal. `None` when it cannot be placed unambiguously (absent,
+/// or on several lines none of which is keyed by `system`).
+pub(super) fn replace_system_hash(
+    content: &str,
+    system: &str,
+    stale: &str,
+    new: &str,
+) -> Option<String> {
+    let keyed: Vec<SystemHash> = content
+        .lines()
+        .enumerate()
+        .filter_map(|(line, text)| {
+            let caps = system_line().captures(text)?;
+            (&caps[1] == system && same_hash(stale, &caps[2])).then(|| SystemHash {
+                line,
+                system: caps[1].to_owned(),
+                hash: caps[2].to_owned(),
+            })
+        })
+        .collect();
+    if let [entry] = keyed.as_slice() {
+        return Some(rewrite_lines(content, &[(entry.clone(), new.to_owned())]));
+    }
+    let mut sites = hash_notations(stale).into_iter().flat_map(|form| {
+        let quoted = format!("\"{form}\"");
+        let prefixed = format!("\"sha256:{form}\"");
+        [quoted, prefixed]
+            .into_iter()
+            .filter_map(|lit| content.find(&lit).map(|at| (at, lit)))
+            .collect::<Vec<_>>()
+    });
+    let (_, literal) = sites.next()?;
+    if sites.next().is_some() || content.matches(&literal).count() != 1 {
+        return None;
+    }
+    Some(content.replacen(&literal, &format!("\"{new}\""), 1))
 }
 
 /// After the build machine's hash in `file` became `host_hash`, update the
@@ -223,6 +264,41 @@ async fn instantiate_for_system(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn replace_system_hash_prefers_the_keyed_line() {
+        // A universal binary: both darwin lines share the stale hash, and
+        // the linux line holds the same literal elsewhere.
+        let content = "hashes = {\n  x86_64-darwin = \"sha256-old\";\n  aarch64-darwin = \"sha256-old\";\n};\n";
+        let updated =
+            replace_system_hash(content, "aarch64-darwin", "sha256-old", "sha256-new").unwrap();
+        assert_eq!(
+            updated,
+            "hashes = {\n  x86_64-darwin = \"sha256-old\";\n  aarch64-darwin = \"sha256-new\";\n};\n"
+        );
+        // Without a keyed line, two occurrences are ambiguous.
+        assert_eq!(
+            replace_system_hash(content, "x86_64-linux", "sha256-old", "sha256-new"),
+            None
+        );
+    }
+
+    #[test]
+    fn replace_system_hash_finds_unkeyed_literals_in_any_notation() {
+        let sri = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+        let base16 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let content =
+            format!("src = if linux then a else fetchurl {{ sha256 = \"{base16}\"; }};\n");
+        let updated = replace_system_hash(&content, "aarch64-linux", sri, "sha256-new").unwrap();
+        assert_eq!(
+            updated,
+            "src = if linux then a else fetchurl { sha256 = \"sha256-new\"; };\n"
+        );
+        assert_eq!(
+            replace_system_hash("{ }", "aarch64-linux", sri, "sha256-new"),
+            None
+        );
+    }
+
     use super::*;
 
     const MISTRAL: &str = r#"let

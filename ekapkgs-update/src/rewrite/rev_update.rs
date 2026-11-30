@@ -1,4 +1,4 @@
-use super::attributes::find_and_update_attr;
+use super::attributes::find_and_update_attr_all;
 use super::error::{Result, RewriteError};
 
 /// Attempt to update the `rev` attribute if it contains a version-like pattern.
@@ -8,6 +8,7 @@ use super::error::{Result, RewriteError};
 /// - It skips commit SHAs (40 hex characters)
 /// - It skips string interpolations (contain `${...}`)
 /// - It skips unquoted references (e.g., `rev = version;`)
+/// - It skips files with several different git refs (`rev`/`tag`)
 ///
 /// Supported patterns:
 /// 1. **Prefix pattern**: `rev = "v1.2.3"` → `rev = "v2.0.0"`
@@ -44,6 +45,20 @@ pub fn try_update_rev_attr(content: &str, old_version: &str, new_version: &str) 
     // Extract the current rev value to inspect it
     let current_rev = extract_rev_value(content)?;
 
+    // With several different git refs (pinned third-party sources next to
+    // the main one), the first `rev` need not be the package's own, and one
+    // naming a similar version would be bumped along. Refs that are all the
+    // same rev (the same tag fetched twice) are updated together.
+    let same_rev = regex::Regex::new(&format!(
+        r#"(?m)^[ \t]*rev\s*=\s*"{}"\s*;"#,
+        regex::escape(&current_rev)
+    ))?;
+    if super::rev_fixup::git_ref_count(content) != same_rev.find_iter(content).count() {
+        return Err(RewriteError::attr_not_found(
+            "rev (several different git refs in the file, skipped)",
+        ));
+    }
+
     // Skip commit SHAs (40 hex characters)
     if is_likely_commit_sha(&current_rev) {
         return Err(RewriteError::attr_not_found("rev (commit SHA, skipped)"));
@@ -62,7 +77,7 @@ pub fn try_update_rev_attr(content: &str, old_version: &str, new_version: &str) 
     let old_rev_v = format!("v{}", old_version);
     let new_rev_v = format!("v{}", new_version);
     if current_rev == old_rev_v {
-        return find_and_update_attr(content, "rev", &new_rev_v, Some(&old_rev_v));
+        return find_and_update_attr_all(content, "rev", &new_rev_v, &old_rev_v);
     }
 
     // Pattern 2: Smart substring detection
@@ -70,7 +85,7 @@ pub fn try_update_rev_attr(content: &str, old_version: &str, new_version: &str) 
     // This handles cases like "jq-1.6", "release-2.0.0", etc.
     if current_rev.contains(old_version) {
         let new_rev = current_rev.replace(old_version, new_version);
-        return find_and_update_attr(content, "rev", &new_rev, Some(&current_rev));
+        return find_and_update_attr_all(content, "rev", &new_rev, &current_rev);
     }
 
     // No recognized pattern found

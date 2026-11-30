@@ -354,3 +354,22 @@ stdenv.mkDerivation rec {
     // Ensure version attribute wasn't touched
     assert!(updated.contains(r#"version = "2.5.0";"#));
 }
+
+#[test]
+fn test_update_rev_skips_files_with_several_refs() {
+    // The data repository's rev happens to contain the old version.
+    let content = r#"{
+  version = "1.2";
+  data = fetchFromGitHub {
+    repo = "data";
+    rev = "v1.2.7";
+  };
+  src = fetchFromGitHub {
+    repo = "app";
+    rev = "v1.2";
+  };
+}"#;
+
+    let err = try_update_rev_attr(content, "1.2", "1.3").unwrap_err();
+    assert!(err.is_not_found(), "{err}");
+}

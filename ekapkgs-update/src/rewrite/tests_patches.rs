@@ -2,6 +2,11 @@
 
 use super::*;
 
+/// The new content of [`remove_patch`].
+fn remove_patch_from_array(content: &str, patch_name: &str) -> super::error::Result<String> {
+    remove_patch(content, patch_name).map(|removed| removed.content)
+}
+
 #[test]
 fn test_remove_patch_from_array_simple() {
     let content = r#"{
@@ -383,4 +388,91 @@ fn test_remove_patches_attribute_preserves_following_indentation() {
 
     // Verify the buildInputs line maintains its indentation
     assert!(updated.contains("  buildInputs = "));
+}
+
+#[test]
+fn remove_patch_cases() {
+    struct Case {
+        name: &'static str,
+        content: &'static str,
+        patch: &'static str,
+        expected: &'static str,
+        local_path: Option<&'static str>,
+    }
+    let cases = [
+        Case {
+            name: "patch in a subdirectory",
+            content: "{\n  patches = [\n    ./patches/fix.patch\n    ./keep.patch\n  ];\n}\n",
+            patch: "fix.patch",
+            expected: "{\n  patches = [\n    ./keep.patch\n  ];\n}\n",
+            local_path: Some("./patches/fix.patch"),
+        },
+        Case {
+            name: "fetchpatch2 by url",
+            content: "{\n  patches = [\n    (fetchpatch2 {\n      url = \"https://example.com/abc/fix.patch\";\n      hash = \"sha256-x\";\n    })\n    ./keep.patch\n  ];\n}\n",
+            patch: "fix.patch",
+            expected: "{\n  patches = [\n    ./keep.patch\n  ];\n}\n",
+            local_path: None,
+        },
+        Case {
+            name: "fetchpatch with an interpolated url and a name",
+            content: "{\n  patches = [\n    (fetchpatch { name = \"cve-1.patch\"; url = \"https://x/${version}/c.diff\"; hash = \"\"; })\n  ];\n}\n",
+            patch: "cve-1.patch",
+            expected: "{\n  patches = [\n  ];\n}\n",
+            local_path: None,
+        },
+        Case {
+            name: "conditional list",
+            content: "{\n  patches = [ ./a.patch ] ++ lib.optionals stdenv.isDarwin [\n    ./darwin.patch\n  ];\n}\n",
+            patch: "darwin.patch",
+            expected: "{\n  patches = [ ./a.patch ] ++ lib.optionals stdenv.isDarwin [\n  ];\n}\n",
+            local_path: Some("./darwin.patch"),
+        },
+        Case {
+            name: "inline list",
+            content: "{ patches = [ ./a.patch ./b.patch ]; }\n",
+            patch: "a.patch",
+            expected: "{ patches = [ ./b.patch ]; }\n",
+            local_path: Some("./a.patch"),
+        },
+        Case {
+            name: "name is not a suffix of another patch",
+            content: "{\n  patches = [\n    ./other-fix.patch\n    ./fix.patch\n  ];\n}\n",
+            patch: "fix.patch",
+            expected: "{\n  patches = [\n    ./other-fix.patch\n  ];\n}\n",
+            local_path: Some("./fix.patch"),
+        },
+    ];
+    for case in cases {
+        let removed =
+            remove_patch(case.content, case.patch).unwrap_or_else(|e| panic!("{}: {e}", case.name));
+        assert_eq!(removed.content, case.expected, "{}", case.name);
+        assert_eq!(
+            removed.local_path.as_deref(),
+            case.local_path,
+            "{}",
+            case.name
+        );
+    }
+}
+
+#[test]
+fn remove_patch_ignores_lists_outside_patches() {
+    // A same-named file in another list (e.g. `excludes`, `srcs`) is not a patch.
+    let content = "{\n  srcs = [ ./fix.patch ];\n  patches = [ ./keep.patch ];\n}\n";
+    assert!(
+        remove_patch(content, "fix.patch")
+            .unwrap_err()
+            .is_not_found()
+    );
+}
+
+#[test]
+fn remove_patch_refuses_ambiguous_matches() {
+    let content =
+        "{\n  patches = lib.optionals a [ ./fix.patch ] ++ lib.optionals b [ ./x/fix.patch ];\n}\n";
+    assert!(matches!(
+        remove_patch(content, "fix.patch"),
+        Err(super::error::RewriteError::Structural(_))
+    ));
 }

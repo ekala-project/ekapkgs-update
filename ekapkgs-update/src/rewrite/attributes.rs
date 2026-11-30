@@ -18,6 +18,7 @@ use super::error::{Result, RewriteError};
 /// - [`RewriteError::Parse`] - the file has invalid Nix syntax
 /// - [`RewriteError::NotFound`] - the attribute is not found (or the old value doesn't match the
 ///   matched site)
+/// - [`RewriteError::Structural`] - the attribute is bound (to the old value) more than once
 /// - [`RewriteError::InvalidResult`] - the replacement would produce invalid Nix syntax
 /// - [`RewriteError::Regex`] - the internal regex failed to compile
 pub fn find_and_update_attr(
@@ -25,6 +26,28 @@ pub fn find_and_update_attr(
     attr_name: &str,
     new_value: &str,
     old_value: Option<&str>,
+) -> Result<String> {
+    update_attr(content, attr_name, new_value, old_value, false)
+}
+
+/// As [`find_and_update_attr`], but every binding matching `old_value` is
+/// replaced. For refs, which [`super::rev_update::try_update_rev_attr`]
+/// only rewrites when every ref of the file is that same rev.
+pub(super) fn find_and_update_attr_all(
+    content: &str,
+    attr_name: &str,
+    new_value: &str,
+    old_value: &str,
+) -> Result<String> {
+    update_attr(content, attr_name, new_value, Some(old_value), true)
+}
+
+fn update_attr(
+    content: &str,
+    attr_name: &str,
+    new_value: &str,
+    old_value: Option<&str>,
+    all: bool,
 ) -> Result<String> {
     // First, validate that the file parses correctly
     let parse = rnix::Root::parse(content);
@@ -58,15 +81,30 @@ pub fn find_and_update_attr(
 
     let re = Regex::new(&pattern)?;
 
-    // Check if the attribute exists
-    if !re.is_match(content) {
-        return Err(RewriteError::attr_not_found(attr_name));
+    // The attribute must be bound exactly once: a second `version = "1.2";`
+    // (a vendored helper pinned to the same string) is not ours to change,
+    // and which one is the package's can't be told from the text.
+    match re.find_iter(content).count() {
+        0 => return Err(RewriteError::attr_not_found(attr_name)),
+        1 => {},
+        _ if all => {},
+        n => {
+            return Err(RewriteError::Structural(format!(
+                "attribute '{attr_name}' is bound {n} times{}",
+                old_value
+                    .map(|old| format!(" to \"{old}\""))
+                    .unwrap_or_default()
+            )));
+        },
     }
 
-    // Replace the attribute value
-    let result = re.replace_all(content, |caps: &regex::Captures<'_>| {
-        format!("{}{}{}", &caps[1], new_value, &caps[caps.len() - 1])
-    });
+    let replacement =
+        |caps: &regex::Captures<'_>| format!("{}{}{}", &caps[1], new_value, &caps[caps.len() - 1]);
+    let result = if all {
+        re.replace_all(content, replacement)
+    } else {
+        re.replace(content, replacement)
+    };
 
     // Validate the result parses correctly
     let result_parse = rnix::Root::parse(&result);

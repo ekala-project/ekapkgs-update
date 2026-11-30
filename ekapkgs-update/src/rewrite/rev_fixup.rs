@@ -15,7 +15,7 @@ pub fn split_tag<'a>(tag_name: &'a str, version: &str) -> Option<(&'a str, &'a s
 }
 
 /// Number of git ref bindings (`rev = …;` or `tag = …;`) in the file.
-fn git_ref_count(content: &str) -> usize {
+pub(crate) fn git_ref_count(content: &str) -> usize {
     static REF: OnceLock<Regex> = OnceLock::new();
     REF.get_or_init(|| Regex::new(r"(?m)^[ \t]*(?:rev|tag)\s*=").expect("valid regex"))
         .find_iter(content)

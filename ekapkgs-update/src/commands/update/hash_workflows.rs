@@ -128,13 +128,19 @@ async fn discover_source_hash(
     let (success, _stdout, stderr) =
         build_nix_expr(eval_entry_point, attr_path, Some("src")).await?;
 
+    // Without an `outputHash` nothing could be replaced by the fake hash.
+    let no_fod = if old_hash.is_none() {
+        " (its src has no outputHash: is it a fixed-output derivation?)"
+    } else {
+        ""
+    };
     if success {
         warn!("Build succeeded with invalid hash - this shouldn't happen");
-        anyhow::bail!("Expected hash mismatch error but build succeeded");
+        anyhow::bail!("Expected hash mismatch error but build succeeded{no_fod}");
     }
 
     let correct_hash = hash_discovery::extract_hash_for(&stderr, FAKE_HASH).ok_or_else(|| {
-        anyhow::anyhow!("Could not extract correct hash from build error:\n{stderr}")
+        anyhow::anyhow!("Could not extract correct hash from build error{no_fod}:\n{stderr}")
     })?;
 
     info!("Extracted correct hash: {}", correct_hash);
@@ -427,9 +433,7 @@ pub async fn build_with_patch_recovery(
     file_location: &Path,
 ) -> anyhow::Result<Vec<String>> {
     use super::{build_nix_expr, detect_reversed_patch};
-    use crate::rewrite::{
-        is_patches_array_empty, remove_patch_from_array, remove_patches_attribute,
-    };
+    use crate::rewrite::{is_patches_array_empty, remove_patch, remove_patches_attribute};
 
     let mut removed_patches = Vec::new();
 
@@ -470,10 +474,10 @@ pub async fn build_with_patch_recovery(
                 .with_context(|| format!("read nix file {}", file_location.display()))?;
 
             // Remove the patch
-            match remove_patch_from_array(&content, &patch_name) {
-                Ok(updated_content) => {
+            match remove_patch(&content, &patch_name) {
+                Ok(removed) => {
                     // Write the updated content back
-                    tokio::fs::write(file_location, updated_content)
+                    tokio::fs::write(file_location, removed.content)
                         .await
                         .with_context(|| format!("write nix file {}", file_location.display()))?;
                     info!("Removed obsolete patch: {}", patch_name);
@@ -481,7 +485,10 @@ pub async fn build_with_patch_recovery(
 
                     // Delete the patch file from the tree if it's a local file
                     // with no other references
-                    delete_unreferenced_patch_file(file_location, &patch_name).await;
+                    if let Some(local_path) = &removed.local_path {
+                        delete_unreferenced_patch_file(file_location, local_path, &patch_name)
+                            .await;
+                    }
 
                     // Continue loop to retry the build
                 },
@@ -513,32 +520,49 @@ pub async fn build_with_patch_recovery(
 /// other references in the repository.
 ///
 /// This is best-effort: failures are logged but do not block the update.
-async fn delete_unreferenced_patch_file(nix_file: &Path, patch_name: &str) {
+/// `local_path` is the path literal as written in `nix_file`
+/// (`./patches/fix.patch`); `patch_name` its file name.
+async fn delete_unreferenced_patch_file(nix_file: &Path, local_path: &str, patch_name: &str) {
     let Some(pkg_dir) = nix_file.parent() else {
         return;
     };
-    let patch_path = pkg_dir.join(patch_name);
+    // Absolute path literals and `~/…` are not part of the package.
+    if !local_path.starts_with("./") && !local_path.starts_with("../") {
+        return;
+    }
+    let patch_path = pkg_dir.join(local_path);
 
     // Only act on local patch files that actually exist on disk
     if !patch_path.is_file() {
         return;
     }
 
-    // Check whether any .nix file in the repo still references this patch name.
-    // We restrict to *.nix so the patch file's own contents are never a false
-    // positive. `git grep` searches the working tree, which already has the
-    // updated .nix file (patch reference removed).
-    let has_other_refs = match tokio::process::Command::new("git")
-        .args(["grep", "-l", "--fixed-strings", patch_name, "--", "*.nix"])
+    // Check whether any .nix file in the repository still references this
+    // patch name. We restrict to *.nix so the patch file's own contents are
+    // never a false positive. `git grep` searches the working tree, which
+    // already has the updated .nix file (patch reference removed). It runs in
+    // the package directory (the process cwd is not the update's tree) with
+    // a top-relative pathspec, so the whole repository is searched.
+    let output = match tokio::process::Command::new("git")
+        .args(["grep", "-l", "--fixed-strings", patch_name, "--", ":/*.nix"])
+        .current_dir(pkg_dir)
         .output()
         .await
     {
-        Ok(output) => output.status.success() && !output.stdout.is_empty(),
+        Ok(output) => output,
         Err(e) => {
             debug!("git grep failed for patch {}: {}", patch_name, e);
             // If we can't determine references, err on the safe side
             return;
         },
+    };
+    let Some(has_other_refs) = grep_found_references(output.status.code()) else {
+        debug!(
+            "git grep failed for patch {}, keeping it: {}",
+            patch_name,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        return;
     };
 
     if has_other_refs {
@@ -556,6 +580,17 @@ async fn delete_unreferenced_patch_file(nix_file: &Path, patch_name: &str) {
             patch_path.display(),
             e
         ),
+    }
+}
+
+/// Whether a `git grep` exit code means "found" (0) or "not found" (1);
+/// `None` for an error (not a repository, bad pathspec, killed), when
+/// nothing is known.
+fn grep_found_references(code: Option<i32>) -> Option<bool> {
+    match code {
+        Some(0) => Some(true),
+        Some(1) => Some(false),
+        _ => None,
     }
 }
 
@@ -779,6 +814,36 @@ pub async fn update_platform_hashes(
             },
         };
 
+        // `nix store prefetch-file` hashes the downloaded file as is: only
+        // right for a flat hash of a plain download (not fetchzip, nor a
+        // postFetch that changes the file).
+        let plain_expr = format!(
+            "let pkgs = import {normalized_entry} {{ }}; src = pkgs.{attr_path}.src; in \
+             if (src.outputHashMode or \"flat\") == \"flat\" && (src.postFetch or \"\") == \"\" \
+             && !(src.downloadToTemp or false) then \"plain\" else \"other\""
+        );
+        match eval_nix_expr_for_system(&plain_expr, platform)
+            .await
+            .as_deref()
+        {
+            Ok("plain") => {},
+            Ok(_) => {
+                warn!(
+                    "{}: src for {} is not a plain download (unpacked or post-processed), \
+                     its hash is left alone",
+                    attr_path, platform
+                );
+                continue;
+            },
+            Err(e) => {
+                warn!(
+                    "{}: Could not inspect src for {}: {}",
+                    attr_path, platform, e
+                );
+                continue;
+            },
+        }
+
         // Step 2: Evaluate the source URL for this platform
         let url_expr = format!(
             "let pkgs = import {} {{ }}; in pkgs.{}.src.url or (builtins.head pkgs.{}.src.urls)",
@@ -809,16 +874,21 @@ pub async fn update_platform_hashes(
 
         // Step 4: Replace the stale hash in the file
         let content = tokio::fs::read_to_string(file_location).await?;
-        if !content.contains(&stale_hash) {
+        let Some(updated) = super::fod_platforms::replace_system_hash(
+            &content,
+            platform,
+            &stale_hash,
+            &correct_hash,
+        ) else {
             warn!(
-                "{}: Stale hash for {} not found in {}, skipping",
+                "{}: Stale hash for {} not found once in {} (nor on a line keyed by the \
+                 system), skipping",
                 attr_path,
                 platform,
                 file_location.display()
             );
             continue;
-        }
-        let updated = content.replacen(&stale_hash, &correct_hash, 1);
+        };
         tokio::fs::write(file_location, &updated).await?;
 
         info!(
@@ -854,4 +924,55 @@ pub(super) async fn prefetch_url_hash(url: &str) -> anyhow::Result<String> {
         .as_str()
         .map(String::from)
         .ok_or_else(|| anyhow::anyhow!("No hash field in prefetch-file output"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grep_exit_codes() {
+        assert_eq!(grep_found_references(Some(0)), Some(true));
+        assert_eq!(grep_found_references(Some(1)), Some(false));
+        assert_eq!(grep_found_references(Some(128)), None);
+        assert_eq!(grep_found_references(None), None);
+    }
+
+    /// The reference check covers the whole repository (not the process
+    /// cwd, nor only the package directory), and an unreferenced patch is
+    /// deleted.
+    #[tokio::test]
+    async fn patch_files_are_deleted_only_when_unreferenced_repo_wide() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            assert!(ok, "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        let write = |path: &str, content: &str| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        };
+        write("pkgs/foo/default.nix", "{ }\n");
+        write("pkgs/foo/shared.patch", "patch\n");
+        write("pkgs/foo/own.patch", "patch\n");
+        write(
+            "pkgs/bar/default.nix",
+            "{ patches = [ ../foo/shared.patch ]; }\n",
+        );
+        git(&["add", "."]);
+
+        let nix_file = root.join("pkgs/foo/default.nix");
+        delete_unreferenced_patch_file(&nix_file, "./shared.patch", "shared.patch").await;
+        delete_unreferenced_patch_file(&nix_file, "./own.patch", "own.patch").await;
+        assert!(root.join("pkgs/foo/shared.patch").is_file());
+        assert!(!root.join("pkgs/foo/own.patch").exists());
+    }
 }
