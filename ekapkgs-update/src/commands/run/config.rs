@@ -310,8 +310,11 @@ impl RunConfig {
             while let Some(req) = checker_rx.recv().await {
                 if grouper_groups.should_hold(&req.attr_path) {
                     held.push(req);
-                } else if job_tx.send(UpdateJob::Single(req)).is_err() {
-                    break;
+                } else {
+                    grouper_groups.note_dispatched_alone(&req.attr_path);
+                    if job_tx.send(UpdateJob::Single(req)).is_err() {
+                        break;
+                    }
                 }
             }
             for job in grouper_groups.finish(&db_grouper, "", held).await {
@@ -916,6 +919,7 @@ impl UpdaterServiceConfig {
                                     pr_enhancements: &pr_enhancements_clone,
                                     preserve_failures,
                                     claude_fix: claude_fix_clone.as_deref(),
+                                    interactive,
                                 };
                                 // Branch mode commits the group on the
                                 // current branch (no PR).

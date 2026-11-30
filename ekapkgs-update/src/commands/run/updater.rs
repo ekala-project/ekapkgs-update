@@ -583,6 +583,7 @@ pub(super) async fn perform_update(
                         failure.phase(),
                         &repo_dir,
                         &worktree_path,
+                        "HEAD",
                         &worktree_entry_point,
                         &failure,
                         Some(error_message.clone()), // Build/update error message
@@ -1738,8 +1739,6 @@ async fn prompt_for_pr_confirmation(
     rebuild_analysis: Option<&crate::nix::rebuild_count::RebuildAnalysis>,
     _pr_enhancements: &PrEnhancementsConfig,
 ) -> anyhow::Result<bool> {
-    use std::io::{self, Write};
-
     use tokio::process::Command;
 
     let branch_name = crate::git::update_branch_name(attr_path, new_version);
@@ -1797,8 +1796,14 @@ async fn prompt_for_pr_confirmation(
     println!("{}", commits.trim());
     println!("{}", "=".repeat(80));
 
-    // Prompt for confirmation
-    print!("\nCreate this PR? [y/N]: ");
+    confirm("Create this PR?")
+}
+
+/// Ask `question` on the terminal; only `y` / `yes` confirms.
+pub(super) fn confirm(question: &str) -> anyhow::Result<bool> {
+    use std::io::{self, Write};
+
+    print!("\n{question} [y/N]: ");
     io::stdout().flush()?;
 
     let mut response = String::new();

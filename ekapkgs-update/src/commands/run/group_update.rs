@@ -60,6 +60,8 @@ pub(super) struct GroupUpdateOptions<'a> {
     pub pr_enhancements: &'a PrEnhancementsConfig,
     pub preserve_failures: bool,
     pub claude_fix: Option<&'a ClaudeFixConfig>,
+    /// Ask on the terminal before opening the group's PR (`--interactive`).
+    pub interactive: bool,
 }
 
 /// A member updated (and committed) in the group worktree.
@@ -130,11 +132,14 @@ pub(super) async fn perform_group_update(
     };
     let worktree_entry = worktree_path.join(&relative_entry_point);
     let worktree_entry_str = worktree_entry.to_string_lossy().to_string();
+    // What the members' commits go on top of: preserved failures diff
+    // against it.
+    let start = crate::git::head_commit(&worktree_path).await.ok();
 
     let workspace = GroupWorkspace {
         path: &worktree_path,
         entry: &worktree_entry_str,
-        committer: Committer::Worktree,
+        committer: Committer::Worktree { remote: opts.fork },
     };
     let GroupRun { updated, outcome } =
         run_group(&NixSteps, opts, group, &attempts, &mut results, &workspace).await;
@@ -153,6 +158,7 @@ pub(super) async fn perform_group_update(
                 &failure,
                 &repo_dir,
                 &worktree_path,
+                start.as_deref().unwrap_or("HEAD"),
                 &worktree_entry,
             )
             .await;
@@ -214,7 +220,40 @@ pub(super) async fn perform_group_update(
     let updated_members: Vec<&UpdateRequest> =
         updated.iter().map(|u| &group.members[u.index]).collect();
 
-    if let Some(config) = opts.pr_config {
+    let declined = match opts.pr_config {
+        Some(config) if opts.interactive => {
+            match confirm_group_pr(
+                group,
+                &updated_members,
+                &worktree_path,
+                start.as_deref(),
+                config,
+                opts.fork,
+            )
+            .await
+            {
+                Ok(confirmed) => !confirmed,
+                Err(e) => {
+                    warn!("group {}: failed to prepare PR preview: {e:#}", group.root);
+                    true
+                },
+            }
+        },
+        _ => false,
+    };
+
+    if declined {
+        // As for a single (see `perform_update`): nothing is proposed, and
+        // the members stay `outdated`.
+        info!("group {}: skipping PR creation (user declined)", group.root);
+        for u in &updated {
+            let req = attempts[u.index].req;
+            results[u.index] = Some(UpdateResult::Skipped(format!(
+                "built {}, PR declined",
+                req.new_version
+            )));
+        }
+    } else if let Some(config) = opts.pr_config {
         let pr_tracker = PhaseTracker::new(
             opts.db.clone(),
             opts.session_id,
@@ -292,8 +331,9 @@ pub(super) struct GroupWorkspace<'a> {
 
 /// How a group's commits are made.
 pub(super) enum Committer<'a> {
-    /// Worktree mode: commit everything in the group worktree.
-    Worktree,
+    /// Worktree mode: commit everything in the group worktree (as the GitHub
+    /// App's bot for `remote`, the push target, when an app is configured).
+    Worktree { remote: &'a str },
     /// Branch mode: commit only what the group dirtied (see
     /// [`GroupCheckpoint`]), under the git mutex.
     Branch {
@@ -313,7 +353,9 @@ impl GroupWorkspace<'_> {
         title: &str,
     ) -> anyhow::Result<bool> {
         match &self.committer {
-            Committer::Worktree => crate::git::commit_all(self.path, title).await,
+            Committer::Worktree { remote } => {
+                crate::git::commit_all(self.path, title, remote).await
+            },
             Committer::Branch {
                 checkpoint,
                 git_mutex,
@@ -654,6 +696,7 @@ async fn preserve(
     failure: &GroupFailure,
     repo_dir: &Path,
     worktree_path: &Path,
+    diff_base: &str,
     worktree_entry: &Path,
 ) -> bool {
     if !opts.preserve_failures {
@@ -671,6 +714,7 @@ async fn preserve(
         failure.error.phase(),
         repo_dir,
         worktree_path,
+        diff_base,
         worktree_entry,
         &failure.error,
         Some(failure.error_log.clone()),
@@ -1196,6 +1240,58 @@ fn group_title(root: &str, updated: &[&UpdateRequest]) -> String {
     }
 }
 
+/// Show the group's PR (title, target, members, commits) and ask whether to
+/// open it (`--interactive`).
+async fn confirm_group_pr(
+    group: &GroupRequest,
+    updated: &[&UpdateRequest],
+    worktree_path: &Path,
+    start: Option<&str>,
+    config: &PrConfig,
+    fork: &str,
+) -> anyhow::Result<bool> {
+    // The members' commits sit on top of the commit the group worktree was
+    // created at (`start`); without it, show the last commit per member.
+    let range = start.map_or_else(
+        || format!("-{}", updated.len().max(1)),
+        |start| format!("{start}..HEAD"),
+    );
+    let commits = tokio::process::Command::new("git")
+        .args(["log", "--oneline", &range])
+        .current_dir(worktree_path)
+        .output()
+        .await?;
+    let commits = if commits.status.success() {
+        String::from_utf8_lossy(&commits.stdout).into_owned()
+    } else {
+        "(Unable to retrieve commits)".to_owned()
+    };
+    println!("\n{}", "=".repeat(80));
+    println!("PR PREVIEW for group {}", group.root);
+    println!("{}", "=".repeat(80));
+    println!("\nTitle: {}", group_title(&group.root, updated));
+    println!(
+        "\nTarget: {}/{} (branch: {})",
+        config.owner, config.repo, config.base_branch
+    );
+    println!(
+        "Push to: {} (as branch: {}, force-pushed)",
+        fork,
+        crate::git::group_branch_name(&group.root)
+    );
+    println!("\n--- Packages ---");
+    for req in updated {
+        println!(
+            "{}: {} -> {}",
+            req.attr_path, req.current_version, req.new_version
+        );
+    }
+    println!("\n--- Commits ---");
+    println!("{}", commits.trim());
+    println!("{}", "=".repeat(80));
+    super::updater::confirm("Create this PR?")
+}
+
 /// Push the group branch and open (or refresh) its PR.
 async fn create_group_pr(
     opts: &GroupUpdateOptions<'_>,
@@ -1208,8 +1304,7 @@ async fn create_group_pr(
     test_result: &TestResult,
     fixed_by_claude: bool,
 ) -> anyhow::Result<(String, i64)> {
-    let token = std::env::var("GITHUB_TOKEN")
-        .map_err(|_| anyhow::anyhow!("GITHUB_TOKEN environment variable not set"))?;
+    let token = crate::github::auth::token_for(&config.owner, &config.repo).await?;
 
     let branch = crate::git::group_branch_name(&group.root);
     crate::git::force_push_branch(worktree_path, &branch, opts.fork).await?;
@@ -1802,6 +1897,7 @@ rec {
             pr_enhancements: &pr_enhancements,
             preserve_failures: preserve,
             claude_fix: None,
+            interactive: false,
         };
         let group = GroupRequest {
             root: "b".to_owned(),
@@ -2126,8 +2222,12 @@ rec {
                 std::fs::read_to_string(preserved.join("default.nix")).unwrap(),
                 "{ }"
             );
+            // The member commits are part of the diff too.
             let diff = std::fs::read_to_string(&artifacts.diff_path).unwrap();
-            assert_eq!(diff.contains("pkgs/a/default.nix"), !uncommitted.is_empty());
+            for path in ["pkgs/a/default.nix", "pkgs/b/default.nix"] {
+                assert!(diff.contains(path), "{filed}: {path}: {diff}");
+            }
+            assert!(!diff.contains("user.txt"), "{filed}: {diff}");
             let log = std::fs::read_to_string(artifacts.build_log_path.as_ref().unwrap()).unwrap();
             assert!(log.contains("does not build"), "{filed}: {log}");
         }
