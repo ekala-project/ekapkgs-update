@@ -1243,7 +1243,7 @@ impl<'a> Dispatcher<'a> {
             let joined = tokio::select! {
                 biased;
                 () = stopped(stop) => {
-                    stop_service(self.db, &session_id, handle).await;
+                    stop_service(self.db, &session_id, handle, &self.updater_config.pending_undo).await;
                     anyhow::bail!("interrupted by a shutdown signal (session {session_id} cancelled)");
                 },
                 joined = &mut handle => joined,
@@ -1282,23 +1282,32 @@ impl<'a> Dispatcher<'a> {
         {
             stats.session_id = Some(session_id.clone());
             drop(tx);
-            stop_service(self.db, &session_id, handle).await;
+            stop_service(
+                self.db,
+                &session_id,
+                handle,
+                &self.updater_config.pending_undo,
+            )
+            .await;
         }
     }
 }
 
 /// Abort an updater service, wait (briefly) for its updates to stop and close
 /// its session as `cancelled`. Aborting drops the service's `JoinSet`, which
-/// aborts every update task.
+/// aborts every update task; a branch-mode update in flight is then undone.
 async fn stop_service(
     db: &Database,
     session_id: &str,
     handle: tokio::task::JoinHandle<UpdaterStats>,
+    pending_undo: &crate::commands::run::PendingUndo,
 ) {
     handle.abort();
     if tokio::time::timeout(SHUTDOWN_GRACE, handle).await.is_err() {
         warn!("Some update tasks did not stop within {:?}", SHUTDOWN_GRACE);
     }
+    // An aborted branch-mode update leaves its edits in the checkout.
+    pending_undo.undo_aborted().await;
     if let Err(e) = db.close_session(session_id, SessionStatus::Cancelled).await {
         warn!(
             "Failed to close interrupted session {}: {:#}",
@@ -1660,6 +1669,7 @@ mod tests {
             claude_fix: false,
             claude_fix_max_turns: 0,
             claude_fix_timeout: 0,
+            pending_undo: crate::commands::run::PendingUndo::default(),
             executor: None,
         }
     }

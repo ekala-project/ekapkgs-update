@@ -898,43 +898,11 @@ pub(super) fn handle_result(result: anyhow::Result<UpdateResult>, attr_path: &st
     }
 }
 
-/// `git commit` the staged changes of a branch-mode update, in the
-/// repository containing `pkg_dir` (matching `branch_git`'s staging).
-///
-/// An empty index is an error, not a no-op. The update workflow reported
-/// that it rewrote the package to the new version, so staging nothing means
-/// the change was lost (e.g. `git add` failed, or the rewrite landed in an
-/// ignored file). Recording that as `proposed` would claim an update that
-/// does not exist on the branch, so it is reported as a failed commit.
 /// Log the components bumped along with `attr_path`.
 fn log_components(attr_path: &str, components: &[crate::commands::update::ComponentUpdate]) {
     for component in components {
         info!("{}: Updated bundled {}", attr_path, component);
     }
-}
-
-async fn git_commit(pkg_dir: &str, commit_msg: &str) -> anyhow::Result<()> {
-    let staged = tokio::process::Command::new("git")
-        .args(["-C", pkg_dir, "diff", "--cached", "--quiet"])
-        .status()
-        .await
-        .context("Failed to run git diff --cached")?;
-    if staged.success() {
-        anyhow::bail!("git commit failed: nothing staged to commit");
-    }
-
-    let output = tokio::process::Command::new("git")
-        .args(["-C", pkg_dir, "commit", "-m", commit_msg])
-        .output()
-        .await
-        .context("Failed to run git commit")?;
-    if !output.status.success() {
-        anyhow::bail!(
-            "git commit failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-    Ok(())
 }
 
 /// Snapshot the working tree before a branch-mode update.
@@ -963,7 +931,14 @@ async fn take_snapshot(
 }
 
 /// Stage and commit a branch-mode update. Must be called with the git mutex
-/// held.
+/// held. Only the update's own paths are committed, so changes the user had
+/// staged before stay staged and out of the commit.
+///
+/// Nothing to commit is an error, not a no-op. The update workflow reported
+/// that it rewrote the package to the new version, so staging nothing means
+/// the change was lost (e.g. `git add` failed, or the rewrite landed in an
+/// ignored file). Recording that as `proposed` would claim an update that
+/// does not exist on the branch, so it is reported as a failed commit.
 ///
 /// If staging or the commit fails (`git add` error, pre-commit hook, missing
 /// identity, nothing staged), every path the update dirtied is reverted, index
@@ -978,7 +953,15 @@ async fn commit_or_revert(
     // commit would claim an update it doesn't contain, and the rest would be
     // left dirty for the next update to ignore.
     let committed = match snapshot.stage(attr_path, pkg_dir).await {
-        Ok(()) => git_commit(pkg_dir, commit_msg).await,
+        Ok(paths) => {
+            match super::branch_git::commit_paths(snapshot.root(), &paths, commit_msg).await {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(anyhow::anyhow!(
+                    "git commit failed: nothing staged to commit"
+                )),
+                Err(e) => Err(e.context("git commit failed")),
+            }
+        },
         Err(e) => Err(e),
     };
     if let Err(e) = committed {
@@ -1046,6 +1029,7 @@ pub(super) async fn perform_direct_update(
     git_mutex: Arc<Mutex<()>>,
     claude_fix: Option<&ClaudeFixConfig>,
     preserve_failures: bool,
+    pending_undo: &super::branch_git::PendingUndo,
 ) -> anyhow::Result<UpdateResult> {
     let attr_path = &req.attr_path;
     let new_version = &req.new_version;
@@ -1083,6 +1067,15 @@ pub(super) async fn perform_direct_update(
 
     debug!("{}: File location: {}", attr_path, file_location);
 
+    // A package defined outside the repository (`meta.position` in the Nix
+    // store, another checkout) is never edited, and that lasts: record it
+    // like worktree mode does rather than skip it on every run.
+    if let Some(repo_dir) = &repo_dir {
+        if let Err(failure) = package_file_in_repo(&file_location, repo_dir) {
+            return Ok(attempt.setup_failed(&failure).await);
+        }
+    }
+
     // Determine the package directory for git operations
     let pkg_dir = std::path::Path::new(&file_location)
         .parent()
@@ -1098,6 +1091,8 @@ pub(super) async fn perform_direct_update(
             Err(skipped) => return Ok(skipped),
         }
     };
+    // Reverted by the caller if this task is aborted before it returns.
+    pending_undo.arm_single(&snapshot, attr_path, &pkg_dir);
 
     // Perform the update directly in the working tree (commit handled separately under mutex).
     // Use the checker's validated new_version as the explicit target so that
