@@ -74,6 +74,13 @@ fn prerelease_rank(word: &str, digit_follows: bool) -> Option<u8> {
     }
 }
 
+/// Whether a lowercase word of two or more letters is a prerelease marker
+/// (`beta`, `rc`, `nightly`, `snapshot`, …). Single letters are only markers
+/// before a number, which [`is_prerelease`] decides on the whole version.
+pub(super) fn is_prerelease_word(word: &str) -> bool {
+    prerelease_rank(word, false).is_some()
+}
+
 /// Whether `version` is a prerelease: it contains a prerelease marker in the
 /// sense of [`compare_version_components`] (`2.0.0a1`, `1.0-rc.1`,
 /// `3.0b2`, `1.0c1`, `1.0.0-canary.3`, `2.0-SNAPSHOT`, `1.0.dev4`), so

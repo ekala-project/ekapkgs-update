@@ -112,28 +112,23 @@ pub async fn update_single_variant(
         );
     }
 
-    // Use include-prereleases from passthru, or default to false
-    let include_prereleases = metadata.include_prereleases.unwrap_or(false);
-
-    // Use version-regex from passthru if available
-    let version_regex = metadata.version_regex.as_deref();
+    // include-prereleases, version-regex and allowed-suffixes from passthru
+    let policy = metadata.version_policy(strategy);
 
     // Fetch new version based on strategy
     let release = upstream_source
         .get_compatible_release(
             &metadata.version,
-            strategy,
+            &policy,
             version_prefix.as_deref(),
             None, // No explicit version for variants
-            version_regex,
-            include_prereleases,
         )
         .await?;
 
     // Normalize version from release tag (removes "v" prefix, etc., or
     // applies `version-regex`)
     let new_version = release
-        .resolved_version(version_regex)
+        .resolved_version(policy.version_regex.as_deref())
         .unwrap_or_else(|_| extract_version_from_tag(&release.tag_name).to_owned());
     let new_version = new_version.as_str();
 
@@ -406,7 +401,9 @@ pub async fn discover_new_variants(
 
     let upstream_source = metadata.resolve_upstream_source()?;
 
-    let include_prereleases = metadata.include_prereleases.unwrap_or(false);
+    // Only prereleases and allowed suffixes are used; series pick the strategy.
+    let policy = metadata.version_policy(SemverStrategy::Latest);
+    let include_prereleases = policy.include_prereleases;
 
     // Step 3: Fetch all upstream releases
     let all_releases = upstream_source.fetch_all_releases().await?;
@@ -427,6 +424,14 @@ pub async fn discover_new_variants(
 
         // Skip prerelease-looking versions
         if !include_prereleases && crate::vcs_sources::version_looks_prerelease(version) {
+            continue;
+        }
+
+        // Skip `1.10-branchpoint`-style tags
+        if policy
+            .disallowed_suffix(version, &metadata.version)
+            .is_some()
+        {
             continue;
         }
 
@@ -850,7 +855,9 @@ pub async fn fill_keep_variants(
 
     let upstream_source = ref_metadata.resolve_upstream_source()?;
 
-    let include_prereleases = ref_metadata.include_prereleases.unwrap_or(false);
+    // Only prereleases and allowed suffixes are used; `keep` picks the series.
+    let policy = ref_metadata.version_policy(SemverStrategy::Latest);
+    let include_prereleases = policy.include_prereleases;
 
     // Fetch all upstream releases
     let all_releases = upstream_source.fetch_all_releases().await?;
@@ -869,6 +876,12 @@ pub async fn fill_keep_variants(
         }
         let version = extract_version_from_tag(&release.tag_name);
         if !include_prereleases && crate::vcs_sources::version_looks_prerelease(version) {
+            continue;
+        }
+        if policy
+            .disallowed_suffix(version, &ref_metadata.version)
+            .is_some()
+        {
             continue;
         }
         if !version.contains('.') {

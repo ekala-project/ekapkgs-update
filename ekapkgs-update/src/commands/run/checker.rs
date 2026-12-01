@@ -259,28 +259,24 @@ async fn check_for_update(
         warn!("{}: Failed to record package info: {}", attr_path, e);
     }
 
-    // Use include-prereleases from passthru, or default to false
-    let include_prereleases = metadata.include_prereleases.unwrap_or(false);
-    if include_prereleases {
+    // include-prereleases, version-regex and allowed-suffixes from passthru
+    let policy = metadata.version_policy(semver_strategy);
+    if policy.include_prereleases {
         debug!("{}: Including prerelease versions", attr_path);
     }
-
-    // Use version-regex from passthru if available
-    let version_regex = metadata.version_regex.as_deref();
-    if let Some(regex) = version_regex {
+    if let Some(regex) = &policy.version_regex {
         debug!("{}: Using version regex: {}", attr_path, regex);
+    }
+    if !policy.allowed_suffixes.is_empty() {
+        debug!(
+            "{}: Allowing version suffixes: {:?}",
+            attr_path, policy.allowed_suffixes
+        );
     }
 
     // Fetch latest compatible release
     let best_release = match upstream_source
-        .get_compatible_release(
-            current_version,
-            semver_strategy,
-            None,
-            None,
-            version_regex,
-            include_prereleases,
-        )
+        .get_compatible_release(current_version, &policy, None, None)
         .await
     {
         Ok(release) => release,
@@ -340,7 +336,7 @@ async fn check_for_update(
 
     // The version `version-regex` captures, as the update workflow writes it.
     let latest_version = best_release
-        .resolved_version(version_regex)
+        .resolved_version(policy.version_regex.as_deref())
         .unwrap_or_else(|_| best_release.version().into_owned());
     debug!("{}: Latest version: {}", attr_path, latest_version);
 

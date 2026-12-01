@@ -68,12 +68,15 @@ impl Release {
             .is_some_and(|i| version_looks_prerelease(&self.tag_name[i + version.len()..]))
     }
 
-    /// Check whether this release passes the version-prefix and semver filters.
+    /// Check whether this release passes `policy` and the version-prefix filter.
     ///
     /// A release matches when all of the following hold:
-    /// 1. it is not a prerelease (unless `include_prereleases` is true),
-    /// 2. its resolved version starts with `version_prefix` (when supplied),
-    /// 3. its resolved version is acceptable per `strategy` relative to `current_version`.
+    /// 1. it is not a prerelease (unless the policy includes prereleases),
+    /// 2. its resolved version has no suffix the policy disallows
+    ///    ([`VersionPolicy::disallowed_suffix`]),
+    /// 3. its resolved version starts with `version_prefix` (when supplied),
+    /// 4. its resolved version is acceptable per the policy's strategy
+    ///    relative to `current_version`.
     ///
     /// A regex-extraction failure is treated as "does not match" (logged at
     /// debug, not propagated): the release is simply skipped, mirroring the
@@ -81,16 +84,15 @@ impl Release {
     pub fn matches(
         &self,
         current_version: &str,
-        strategy: SemverStrategy,
+        policy: &VersionPolicy,
         version_prefix: Option<&str>,
-        version_regex: Option<&str>,
-        include_prereleases: bool,
     ) -> bool {
+        let include_prereleases = policy.include_prereleases;
         if self.is_prerelease && !include_prereleases {
             return false;
         }
 
-        let version = match self.resolved_version(version_regex) {
+        let version = match self.resolved_version(policy.version_regex.as_deref()) {
             Ok(v) => v,
             Err(e) => {
                 debug!(
@@ -110,6 +112,14 @@ impl Release {
             return false;
         }
 
+        if let Some(suffix) = policy.disallowed_suffix(&version, current_version) {
+            debug!(
+                "Skipping release {} - version {} has suffix '{}' (not in allowed-suffixes)",
+                self.tag_name, version, suffix
+            );
+            return false;
+        }
+
         if let Some(prefix) = version_prefix {
             if !matches_version_prefix(&version, prefix) {
                 debug!(
@@ -120,7 +130,7 @@ impl Release {
             }
         }
 
-        is_version_acceptable(current_version, &version, strategy)
+        is_version_acceptable(current_version, &version, policy.strategy)
     }
 }
 
@@ -134,9 +144,10 @@ fn matches_version_prefix(version: &str, prefix: &str) -> bool {
 }
 
 /// Semver update strategy
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SemverStrategy {
     /// Accept any newer non-prerelease version (current behavior)
+    #[default]
     Latest,
     /// Allow major version updates (same as Latest)
     Major,
@@ -176,11 +187,26 @@ impl fmt::Display for SemverStrategy {
 
 /// Per-package constraints on which upstream release an automated update may
 /// target.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct VersionPolicy {
     pub strategy: SemverStrategy,
     pub include_prereleases: bool,
     pub version_regex: Option<String>,
+    /// Words a release version may carry besides the ones every version may
+    /// (`passthru.ekapkgs-update.allowed-suffixes`); see
+    /// [`VersionPolicy::disallowed_suffix`].
+    pub allowed_suffixes: Vec<String>,
+}
+
+/// Words of ordinary releases: PEP 440 post-releases (`1.2.post1`).
+const RELEASE_WORDS: [&str; 1] = ["post"];
+
+/// The words (runs of ASCII letters) of a version string, lowercased.
+fn version_words(version: &str) -> impl Iterator<Item = String> + '_ {
+    version
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .filter(|word| !word.is_empty())
+        .map(str::to_ascii_lowercase)
 }
 
 impl VersionPolicy {
@@ -193,19 +219,44 @@ impl VersionPolicy {
         releases: Vec<Release>,
         current_version: &str,
     ) -> Option<(Release, String)> {
-        let regex = self.version_regex.as_deref();
-        let release = find_best_release(
-            releases,
-            current_version,
-            self.strategy,
-            None,
-            None,
-            regex,
-            self.include_prereleases,
-        )
-        .ok()?;
-        let version = release.resolved_version(regex).ok()?;
+        let release = find_best_release(releases, current_version, self, None, None).ok()?;
+        let version = release
+            .resolved_version(self.version_regex.as_deref())
+            .ok()?;
         Some((release, version))
+    }
+
+    /// The first word of `version` that marks it as something other than a
+    /// release this policy accepts, e.g. `branchpoint` in `1.10-branchpoint`
+    /// (a tag anchoring `git describe`), `osx` in `2.0.1-osx` or `labs` in
+    /// `1.29.0-labs`. `None` when every word is acceptable.
+    ///
+    /// A word is a run of ASCII letters, compared case-insensitively. These
+    /// are acceptable:
+    /// - single letters (tzdata's `2024a`, tmux's `3.3a`, bash's `5.3p3`),
+    /// - `post` (PEP 440 post-releases),
+    /// - prerelease markers (`beta`, `rc`, `nightly`, … in the sense of
+    ///   [`compare_version_components`]), when the policy includes
+    ///   prereleases,
+    /// - any other word of `current_version`, so a package that already
+    ///   follows suffixed releases keeps following them (godot's
+    ///   `4.7.2-stable`, cmark-gfm's `0.29.0.gfm.13`),
+    /// - any word of an `allowed_suffixes` entry (`"lts-lgpl"` allows `lts`
+    ///   and `lgpl`).
+    pub fn disallowed_suffix(&self, version: &str, current_version: &str) -> Option<String> {
+        version_words(version).find(|word| {
+            if word.len() == 1 || RELEASE_WORDS.contains(&word.as_str()) {
+                return false;
+            }
+            if version_order::is_prerelease_word(word) {
+                return !self.include_prereleases;
+            }
+            !(version_words(current_version).any(|w| w == *word)
+                || self
+                    .allowed_suffixes
+                    .iter()
+                    .any(|allowed| version_words(allowed).any(|w| w == *word)))
+        })
     }
 }
 
@@ -551,16 +602,18 @@ impl UpstreamSource {
         }
     }
 
-    /// Get the best compatible release based on semver strategy
+    /// Get the best compatible release based on a version policy
     ///
-    /// Fetches all releases/tags from the VCS platform and filters them based on
-    /// the semver strategy to find the best match for the current version.
+    /// Fetches all releases/tags from the VCS platform and filters them with
+    /// `policy` (semver strategy, prereleases, version regex, allowed
+    /// suffixes) to find the best match for the current version.
     ///
     /// # Arguments
     /// * `current_version` - The current version to compare against
-    /// * `strategy` - The semver update strategy to apply
+    /// * `policy` - The version policy to apply
     /// * `version_prefix` - Optional version prefix to filter releases (e.g., "1.2" for v1_2
     ///   variants)
+    /// * `explicit_version` - Return exactly this version (no other filtering)
     ///
     /// # Returns
     /// The best compatible release information
@@ -570,21 +623,17 @@ impl UpstreamSource {
     pub async fn get_compatible_release(
         &self,
         current_version: &str,
-        strategy: SemverStrategy,
+        policy: &VersionPolicy,
         version_prefix: Option<&str>,
         explicit_version: Option<&str>,
-        version_regex: Option<&str>,
-        include_prereleases: bool,
     ) -> anyhow::Result<Release> {
         let releases = self.fetch_all_releases().await?;
         let result = find_best_release(
             releases,
             current_version,
-            strategy,
+            policy,
             version_prefix,
             explicit_version,
-            version_regex,
-            include_prereleases,
         );
         let Some(target) = explicit_version else {
             return result;
@@ -605,7 +654,7 @@ impl UpstreamSource {
                 return Err(err);
             },
         };
-        match find_explicit_release(tags, target, version_regex) {
+        match find_explicit_release(tags, target, policy.version_regex.as_deref()) {
             Some(release) => {
                 info!(
                     "Version {target} has no release yet; using tag {}",
@@ -796,20 +845,21 @@ pub fn find_explicit_release(
     })
 }
 
-/// Find the best compatible release from a list based on semver strategy
+/// Find the best compatible release from a list based on a version policy
 ///
-/// Filters releases by:
-/// 1. Excluding prereleases
-/// 2. Filtering by version prefix if provided (e.g., only "1.2.*" releases)
-/// 3. Checking version compatibility with strategy
-/// 4. Returns the newest compatible version
+/// Filters releases by (see [`Release::matches`]):
+/// 1. Excluding prereleases (unless the policy includes them)
+/// 2. Excluding versions with a suffix the policy does not allow
+/// 3. Filtering by version prefix if provided (e.g., only "1.2.*" releases)
+/// 4. Checking version compatibility with the policy's strategy
+/// 5. Returns the newest compatible version
 ///
 /// # Arguments
 /// * `releases` - List of releases to filter
 /// * `current_version` - Current version to compare against
-/// * `strategy` - Semver strategy to apply
+/// * `policy` - Version policy to apply
 /// * `version_prefix` - Optional version prefix to filter releases (e.g., "1.2" for v1_2 variants)
-/// * `include_prereleases` - Whether to include prerelease versions
+/// * `explicit_version` - Return exactly this version; the policy's filters are not applied
 ///
 /// # Returns
 /// The best matching release
@@ -819,18 +869,19 @@ pub fn find_explicit_release(
 pub fn find_best_release(
     releases: Vec<Release>,
     current_version: &str,
-    strategy: SemverStrategy,
+    policy: &VersionPolicy,
     version_prefix: Option<&str>,
     explicit_version: Option<&str>,
-    version_regex: Option<&str>,
-    include_prereleases: bool,
 ) -> anyhow::Result<Release> {
     // If explicit version is specified, find and return that exact version.
     // We consume the vector so the matched release is moved out instead of cloned.
     if let Some(target_version) = explicit_version {
-        return find_explicit_release(releases, target_version, version_regex).ok_or_else(|| {
-            anyhow::anyhow!("Explicit version '{target_version}' not found in available releases")
-        });
+        return find_explicit_release(releases, target_version, policy.version_regex.as_deref())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Explicit version '{target_version}' not found in available releases"
+                )
+            });
     }
 
     // Sort all releases by version descending (newest first) so we can
@@ -839,7 +890,7 @@ pub fn find_best_release(
     // the captured version (tags it doesn't match sort by their prefix-stripped
     // version; they are rejected by the filter anyway).
     let sort_key = |r: &Release| {
-        r.resolved_version(version_regex)
+        r.resolved_version(policy.version_regex.as_deref())
             .unwrap_or_else(|_| r.version().into_owned())
     };
     let mut releases: Vec<(String, Release)> =
@@ -850,19 +901,11 @@ pub fn find_best_release(
     releases
         .into_iter()
         .map(|(_, r)| r)
-        .find(|r| {
-            r.matches(
-                current_version,
-                strategy,
-                version_prefix,
-                version_regex,
-                include_prereleases,
-            )
-        })
+        .find(|r| r.matches(current_version, policy, version_prefix))
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "No compatible releases found for version {current_version} with strategy \
-                 {strategy}"
+                "No compatible releases found for version {current_version} with strategy {}",
+                policy.strategy
             )
         })
 }

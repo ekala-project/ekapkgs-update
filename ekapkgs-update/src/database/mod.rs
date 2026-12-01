@@ -466,8 +466,8 @@ impl Database {
                 INSERT INTO upstream_index
                     (repo_name, attr_path, upstream_type, upstream_key, instance,
                      current_version, src_url, indexed_at, pname, drv_path, semver_strategy,
-                     include_prereleases, version_regex)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     include_prereleases, version_regex, allowed_suffixes)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(repo_name, attr_path, upstream_type, upstream_key)
                 DO UPDATE SET
                     instance = excluded.instance,
@@ -478,7 +478,8 @@ impl Database {
                     drv_path = excluded.drv_path,
                     semver_strategy = excluded.semver_strategy,
                     include_prereleases = excluded.include_prereleases,
-                    version_regex = excluded.version_regex
+                    version_regex = excluded.version_regex,
+                    allowed_suffixes = excluded.allowed_suffixes
                 "#,
             )
             .bind(repo_name)
@@ -494,6 +495,7 @@ impl Database {
             .bind(entry.policy.strategy.to_string())
             .bind(entry.policy.include_prereleases)
             .bind(&entry.policy.version_regex)
+            .bind(allowed_suffixes_column(&entry.policy.allowed_suffixes))
             .execute(&mut *tx)
             .await
             .with_context(|| format!("insert upstream_index entry {}", entry.attr_path))?;
@@ -581,8 +583,9 @@ impl Database {
             r#"
             INSERT INTO upstream_index
                 (repo_name, attr_path, upstream_type, upstream_key, instance, current_version,
-                 src_url, indexed_at, pname, semver_strategy, version_regex, include_prereleases)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 src_url, indexed_at, pname, semver_strategy, version_regex, include_prereleases,
+                 allowed_suffixes)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(repo_name, attr_path, upstream_type, upstream_key)
             DO UPDATE SET
                 instance = excluded.instance,
@@ -592,7 +595,8 @@ impl Database {
                 pname = excluded.pname,
                 semver_strategy = excluded.semver_strategy,
                 version_regex = excluded.version_regex,
-                include_prereleases = excluded.include_prereleases
+                include_prereleases = excluded.include_prereleases,
+                allowed_suffixes = excluded.allowed_suffixes
             "#,
         )
         .bind(pkg.repo_name)
@@ -607,6 +611,7 @@ impl Database {
         .bind(pkg.semver_strategy)
         .bind(pkg.version_regex)
         .bind(pkg.include_prereleases)
+        .bind(allowed_suffixes_column(pkg.allowed_suffixes))
         .execute(&self.pool)
         .await
         .context("upsert upstream_index")?;
@@ -624,7 +629,8 @@ impl Database {
         let rows = sqlx::query(
             r#"
             SELECT repo_name, attr_path, upstream_type, upstream_key, instance, current_version,
-                   src_url, pname, drv_path, semver_strategy, version_regex, include_prereleases
+                   src_url, pname, drv_path, semver_strategy, version_regex, include_prereleases,
+                   allowed_suffixes
             FROM upstream_index
             WHERE upstream_type = ? AND upstream_key = ?
               AND (instance IS ? OR (instance IS NOT NULL AND instance = ?))
@@ -724,6 +730,7 @@ pub struct IndexedPackage<'a> {
     pub semver_strategy: Option<&'a str>,
     pub version_regex: Option<&'a str>,
     pub include_prereleases: bool,
+    pub allowed_suffixes: &'a [String],
 }
 
 /// A row from the `upstream_index` table.
@@ -746,6 +753,18 @@ pub struct UpstreamIndexEntry {
     pub semver_strategy: Option<String>,
     pub version_regex: Option<String>,
     pub include_prereleases: bool,
+    /// `passthru.ekapkgs-update.allowed-suffixes` recorded at index time.
+    pub allowed_suffixes: Vec<String>,
+}
+
+/// `upstream_index.allowed_suffixes` for a list: a JSON array, or NULL when
+/// it is empty.
+fn allowed_suffixes_column(suffixes: &[String]) -> Option<String> {
+    if suffixes.is_empty() {
+        None
+    } else {
+        serde_json::to_string(suffixes).ok()
+    }
 }
 
 impl UpstreamIndexEntry {
@@ -768,6 +787,12 @@ impl UpstreamIndexEntry {
                 .flatten()
                 .unwrap_or(0)
                 != 0,
+            allowed_suffixes: row
+                .try_get::<Option<String>, _>("allowed_suffixes")
+                .ok()
+                .flatten()
+                .and_then(|json| serde_json::from_str(&json).ok())
+                .unwrap_or_default(),
         }
     }
 
@@ -785,6 +810,7 @@ impl UpstreamIndexEntry {
             strategy: self.strategy(),
             include_prereleases: self.include_prereleases,
             version_regex: self.version_regex.clone(),
+            allowed_suffixes: self.allowed_suffixes.clone(),
         }
     }
 }

@@ -38,6 +38,7 @@ Configure update behavior in the package definition itself.
 - `semver-strategy` - Version constraint strategy
 - `include-prereleases` - Allow prerelease versions
 - `version-regex` - Custom tag extraction regex
+- `allowed-suffixes` - Words a release version may carry (`1.2.3-stable`)
 
 **Example:**
 

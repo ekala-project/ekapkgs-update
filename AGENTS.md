@@ -195,10 +195,10 @@ The grouper (in `RunConfig::execute`) passes requests through as `UpdateJob::Sin
 
 1. Consumes `iets eval-jobs` output stream
 2. For each package: checks database backoff, extracts `PackageMetadata`
-3. Reads passthru attributes (`skip`, `semver-strategy`, `include-prereleases`, `version-regex`; `components` is read later by the update workflow)
+3. Reads passthru attributes (`skip`, `semver-strategy`, `include-prereleases`, `version-regex`, `allowed-suffixes`; `components` is read later by the update workflow)
 4. Determines `UpstreamSource` from `src.url` or pname
 5. Resolves the strategy via `variant_strategy::effective_strategy` (explicit → attr-path suffix, pinned = skip → mkManyVariants = Minor → Latest) and registers the package (`upsert_package_info`)
-6. Fetches upstream releases, filters by `SemverStrategy`; records the outcome (`record_no_update` / `record_update_available`)
+6. Fetches upstream releases, filters them with the package's `VersionPolicy` (`PackageMetadata::version_policy`: strategy, prereleases, regex, allowed suffixes); records the outcome (`record_no_update` / `record_update_available`)
 7. Deduplicates by (pname, version, upstream) (`DedupKey`; unrelated packages sharing a pname and version stay apart) to avoid updating aliased packages twice: within a run via a shared set, across runs via `Database::proposed_alias` (an alias already proposing the same target, now in its success backoff and not checked, still occupies the slot; so does a package skipped as already proposed); records `passthru.ekapkgs-update.parent` (`RunGroups::note_declaration`)
 8. Sends `UpdateRequest` on channel
 
@@ -344,7 +344,7 @@ The main `src` hash is also found by value when it isn't bound by `hash`/`sha256
 Sources pinned independently of the package (docker's runc/containerd, radare2's sdb, codex's librusty_v8) are declared as components (`passthru.ekapkgs-update.components`). `src` is the attr path of the component's FOD relative to the package; let-bound fetchers must be exposed (`passthru = { inherit sdb; }`). Components are only considered while the package itself is updated, and their bumps are listed in commit messages and PR bodies (`ComponentUpdate`, `UpdateOutcome.components`). A component picks its new version one of two ways:
 
 - **`pinned-by`** (`pins.rs`): follow the pin in a file of the package's new source (`pinned-by.source`, default `src`; it is realised first, after the other sources were refreshed). Built-in formats, chosen by `format` or the file name: `meson-wrap` (`*.wrap`: `[wrap-git]` `revision`, `[wrap-file]` `wrapdb_version`/`source_url`), `cargo-lock` and `go-mod` (both need `name`, the crate/module). `regex` (first capture group) is the fallback when there is no format or its lookup fails. The pin may be a commit (replaces a fetched commit), a tag or a version (replaces the version in the component's tag, keeping its scheme, or, for URL-only fetchers like `fetchurl`, every standalone occurrence of the version from the FOD's name: codex's `version` and `baseUrl`; refused when that version is the package's own, whose occurrences it can't tell apart). The component follows the pin exactly, downgrades included.
-- Otherwise **release selection**: the upstream comes from the FOD's URL (or `github-repo`), and the version from `get_compatible_release` with the component's own `semver-strategy`/`version-regex`/`include-prereleases`. Commit-pinned components are skipped with a warning.
+- Otherwise **release selection**: the upstream comes from the FOD's URL (or `github-repo`), and the version from `get_compatible_release` with the component's own `semver-strategy`/`version-regex`/`include-prereleases`/`allowed-suffixes`. Commit-pinned components are skipped with a warning.
 
 The tag literal (or, failing that, the version literal) must appear exactly once in the package file. The refresh pass then rehashes the component's FOD (and everything built from it, like a vendored `cargoHash`).
 
@@ -438,6 +438,18 @@ GitHub never redelivers on its own; the periodic head check covers missed delive
 `compare_version_components` is the single version order, used for release sorting (`find_best_release`), `is_version_acceptable`, watch dispatch (`is_newer`, `update_version_for_entry`), `UpdateStatus::observed` and `version_at_least`. Versions are tokenized at `.`/`-`/`_`/`+`/`~` and digit/letter boundaries; numbers compare numerically, trailing zeros of a number run don't count (`1.0 == 1.0.0`). Prerelease words rank below the release, separated or not (`snapshot/nightly/canary/next/dev < alpha/a<n> < beta/b<n> < M<n>/pre/preview < rc/c<n> < end`, so `3.0.0rc1 < 3.0.0` and `1.3.0-rc1 < 1.3.0`); other words rank above the end but below a number (`1.1.1 < 1.1.1w`, `1.2.3 < 1.2.3-unstable-…`, `0-unstable-2024-02-01 < 0.1`). It is a total order. `version_looks_prerelease` is `version_order::is_prerelease` (the version contains such a marker), so detection and ordering agree; PyPI releases are filtered by it too (the JSON API only flags yanked releases).
 
 `is_version_acceptable` accepts dot-less versions (`137`, `20240115`, `2024-01-15`) under Latest/Major only, and never across schemes (dotted ↔ dot-less, dot-less date ↔ dot-less counter). Minor/Patch compare the first one/two dot-separated numbers, so 4-component and leading-zero date versions (`2024.01.15`) work. The version written for a release is `Release::resolved_version(version_regex)` (checker target, update workflow, variants), so `version-regex` `v(.*)-release` writes `1.2.3`. Prerelease detection (`Release::looks_prerelease`) also checks the tag after the resolved version, so a capture that leaves out `-rc1` doesn't hide it. `extract_version_from_tag` takes the version from the first token that starts with a digit (at the start, after `-`/`_`/`/`/space, or after a `v`/`r` prefix there; `version_start`), so digits inside a name never start it (`e2fsprogs-v1.47.0` → `1.47.0`, `python3.12-3.12.1` → `3.12.1`, `x264-r3108` → `3108`); a bare number directly followed by a dotted version yields the latter (`v8-12.0.1` → `12.0.1`). `Release::version` (and `resolved_version` without a regex) writes an underscore-only version with dots (`underscores_as_dots`: `R_2_6_0` → `2.6.0`, `OpenSSL_1_1_1w` → `1.1.1w`), so such tags compare against and are written like the package's dotted version.
+
+### Release Suffixes (`vcs_sources/mod.rs`, `VersionPolicy::disallowed_suffix`)
+
+Projects push tags that are not releases: libunwind's `v1.10-branchpoint` anchors `git describe` on master (corepkgs PR 374), others publish `-osx`, `-labs`, `+dfsg1-1`, `-nightly.<date>` or `-src` variants. `Release::matches` therefore rejects a release whose resolved version (after `version-regex`) contains a word (a run of ASCII letters, case-insensitive) that is none of:
+
+- a single letter (tzdata `2024a`, tmux `3.3a`, bash `5.3p3`, OpenSSL `1_1_1w`);
+- `post` (PEP 440 post-releases);
+- a prerelease marker (`version_order::is_prerelease_word`: `alpha`, `beta`, `rc`, `pre`, `preview`, `dev`, `nightly`, `snapshot`, …) when the policy includes prereleases. Prerelease markers are governed by `include-prereleases` alone (`looks_prerelease` rejects them otherwise);
+- a word of the current version (godot `4.7.2-stable`, cmark-gfm `0.29.0.gfm.13` keep updating);
+- a word of an entry of `passthru.ekapkgs-update.allowed-suffixes` (default `[ ]`; `"lts-lgpl"` allows `lts` and `lgpl`).
+
+The list is part of `VersionPolicy` (`allowed_suffixes`), which `get_compatible_release`, `find_best_release` and `Release::matches` take as a whole. It is read by `PackageMetadata::from_attr_path`, `INDEX_APPLY_EXPR` (a malformed value counts as none) and component specs, stored in `upstream_index.allowed_suffixes` (JSON array, NULL = none), and also applied by the mkManyVariants release scans. An explicit target version (`find_explicit_release`) is never filtered.
 
 ### Explicit Upstream Source
 
@@ -632,10 +644,10 @@ Branch mode (`preservation::preserve_branch_failure`, singles and groups) has no
 | `WatchConfig` | `commands/watch/mod.rs` | Watch (passive/RSS-driven) mode configuration |
 | `ResolvedRepo` | `commands/watch/mod.rs` | Runtime-resolved repo with paths, PrConfig, fork remote |
 | `RepoConfig` | `config.rs` | TOML config for a watched repo (name, upstream, entrypoint, path) |
-| `UpstreamIndexEntry` | `database/mod.rs` | Row from upstream_index table (repo_name + source → attr_path, drv_path, strategy/regex/prereleases → `version_policy()`) |
+| `UpstreamIndexEntry` | `database/mod.rs` | Row from upstream_index table (repo_name + source → attr_path, drv_path, strategy/regex/prereleases/allowed suffixes → `version_policy()`) |
 | `NewUpstreamIndexEntry` | `database/mod.rs` | Entry passed to `Database::replace_upstream_index` |
 | `IndexTarget` | `commands/watch/index.rs` | What to index: repo name, enumeration file, select, repo dir |
-| `VersionPolicy` | `vcs_sources/mod.rs` | Semver strategy + prerelease + regex; `best_release` picks the target |
+| `VersionPolicy` | `vcs_sources/mod.rs` | Semver strategy + prerelease + regex + allowed suffixes; `best_release` picks the target, `disallowed_suffix` rejects `1.10-branchpoint`-style versions |
 | `UpdateStrategyInference` | `variant_strategy.rs` | Shared strategy decision (explicit / variant / attr suffix / pinned) for `run` and `watch` |
 | `EvalJobsOptions` | `nix/run_eval.rs` | `iets eval-jobs` `--workers`/`--select`/`--apply` |
 | `ReviewConfig` | `commands/review.rs` | PR review configuration (repo, PR#, tests, best-practices flags) |

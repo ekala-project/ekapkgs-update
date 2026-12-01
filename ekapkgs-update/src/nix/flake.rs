@@ -205,6 +205,7 @@ pub async fn get_flake_package_metadata(
         semver_strategy: None,
         include_prereleases: None,
         version_regex: None,
+        allowed_suffixes: Vec::new(),
         platform_hashes: None,
         github_repo: None,
         keep: None,

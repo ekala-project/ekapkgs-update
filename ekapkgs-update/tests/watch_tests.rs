@@ -608,8 +608,7 @@ fn new_entry(
 fn policy(strategy: SemverStrategy) -> VersionPolicy {
     VersionPolicy {
         strategy,
-        include_prereleases: false,
-        version_regex: None,
+        ..VersionPolicy::default()
     }
 }
 
@@ -838,6 +837,7 @@ async fn dispatch_uses_version_regex_and_prerelease_policy() {
                 strategy: SemverStrategy::Latest,
                 include_prereleases: true,
                 version_regex: Some("jq-(.*)".to_owned()),
+                allowed_suffixes: Vec::new(),
             },
         )],
         true,
@@ -854,6 +854,58 @@ async fn dispatch_uses_version_regex_and_prerelease_policy() {
     assert_eq!(
         update_version_for_entry(&entries[0], &available).as_deref(),
         Some("1.8.0rc1")
+    );
+}
+
+#[tokio::test]
+async fn dispatch_skips_suffixed_releases_unless_allowed() {
+    let db = setup_db().await;
+    let allowed = VersionPolicy {
+        allowed_suffixes: vec!["branchpoint".to_owned()],
+        ..policy(SemverStrategy::Latest)
+    };
+    db.replace_upstream_index(
+        "corepkgs",
+        &[
+            new_entry(
+                "libunwind",
+                "libunwind/libunwind",
+                "1.8.3",
+                policy(SemverStrategy::Latest),
+            ),
+            new_entry(
+                "libunwind-git",
+                "libunwind/libunwind",
+                "1.8.3",
+                allowed.clone(),
+            ),
+        ],
+        true,
+        &[],
+    )
+    .await
+    .unwrap();
+    let entries = db
+        .get_attr_paths_for_source("github", "libunwind/libunwind", None)
+        .await
+        .unwrap();
+    assert_eq!(entries[0].version_policy(), policy(SemverStrategy::Latest));
+    // The list survives the round trip through `upstream_index`.
+    assert_eq!(entries[1].version_policy(), allowed);
+
+    // libunwind's releases.atom (which lists bare tags): `-branchpoint` tags
+    // anchor `git describe` on master (corepkgs PR 374).
+    let available = releases(&[
+        "v1.10.0-rc1",
+        "v1.10-branchpoint",
+        "v1.8.3",
+        "v1.8.2",
+        "v1.8-branchpoint",
+    ]);
+    assert_eq!(update_version_for_entry(&entries[0], &available), None);
+    assert_eq!(
+        update_version_for_entry(&entries[1], &available).as_deref(),
+        Some("1.10-branchpoint")
     );
 }
 

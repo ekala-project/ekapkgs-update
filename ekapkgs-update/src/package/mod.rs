@@ -1,8 +1,8 @@
 use anyhow::{Context, Result};
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::nix::eval_nix_expr;
-use crate::vcs_sources::{SemverStrategy, UpstreamSource};
+use crate::vcs_sources::{SemverStrategy, UpstreamSource, VersionPolicy};
 
 // Data structure for package metadata
 #[derive(Debug)]
@@ -27,6 +27,10 @@ pub struct PackageMetadata {
     pub include_prereleases: Option<bool>,
     /// Custom regex for extracting version from tags (from passthru.ekapkgs-update.version-regex)
     pub version_regex: Option<String>,
+    /// Words a release version may carry, e.g. `["branchpoint"]` (from
+    /// passthru.ekapkgs-update.allowed-suffixes; see
+    /// [`VersionPolicy::disallowed_suffix`])
+    pub allowed_suffixes: Vec<String>,
     /// Platforms with distinct source hashes (from passthru.ekapkgs-update.platform-hashes)
     pub platform_hashes: Option<Vec<String>>,
     /// Explicit GitHub repo override (from passthru.ekapkgs-update.github-repo, e.g. "owner/repo")
@@ -178,6 +182,26 @@ impl PackageMetadata {
                 }
             });
 
+        // Query passthru.ekapkgs-update.allowed-suffixes attribute (list of strings)
+        let allowed_suffixes = {
+            let expr = format!(
+                "let pkgs = import {} {{ }}; in builtins.toJSON (pkgs.{}.passthru.ekapkgs-update.allowed-suffixes or [ ])",
+                package.eval_entry_point, package.attr_path
+            );
+            eval_nix_expr(&expr).await.ok()
+        }
+        .and_then(|json| match serde_json::from_str::<Vec<String>>(&json) {
+            Ok(suffixes) => Some(suffixes),
+            Err(e) => {
+                warn!(
+                    "{attr_path}: ignoring passthru.ekapkgs-update.allowed-suffixes, which is \
+                     not a list of strings: {e}"
+                );
+                None
+            },
+        })
+        .unwrap_or_default();
+
         // Query passthru.ekapkgs-update.platform-hashes attribute (list of system strings)
         // Uses a full expression since builtins.concatStringsSep can't be appended via get_attr
         let platform_hashes = {
@@ -257,11 +281,23 @@ impl PackageMetadata {
             semver_strategy,
             include_prereleases,
             version_regex,
+            allowed_suffixes,
             platform_hashes,
             github_repo,
             keep,
             update_script,
         })
+    }
+
+    /// The package's release-selection policy (`passthru.ekapkgs-update`
+    /// settings) with the given semver strategy.
+    pub fn version_policy(&self, strategy: SemverStrategy) -> VersionPolicy {
+        VersionPolicy {
+            strategy,
+            include_prereleases: self.include_prereleases.unwrap_or(false),
+            version_regex: self.version_regex.clone(),
+            allowed_suffixes: self.allowed_suffixes.clone(),
+        }
     }
 
     /// Resolve the upstream source for this package.
@@ -362,6 +398,7 @@ mod tests {
             semver_strategy: None,
             include_prereleases: None,
             version_regex: None,
+            allowed_suffixes: Vec::new(),
             platform_hashes: None,
             github_repo: None,
             keep: None,
@@ -387,6 +424,7 @@ mod tests {
             semver_strategy: None,
             include_prereleases: None,
             version_regex: None,
+            allowed_suffixes: Vec::new(),
             platform_hashes: None,
             github_repo: None,
             keep: None,
@@ -412,6 +450,7 @@ mod tests {
             semver_strategy: None,
             include_prereleases: None,
             version_regex: None,
+            allowed_suffixes: Vec::new(),
             platform_hashes: None,
             github_repo: None,
             keep: None,
@@ -442,6 +481,7 @@ mod tests {
             semver_strategy: Some(SemverStrategy::Minor),
             include_prereleases: Some(true),
             version_regex: Some("v(.*)".to_owned()),
+            allowed_suffixes: Vec::new(),
             platform_hashes: None,
             github_repo: None,
             keep: None,
@@ -473,6 +513,7 @@ mod tests {
             semver_strategy: None,
             include_prereleases: None,
             version_regex: None,
+            allowed_suffixes: Vec::new(),
             platform_hashes: None,
             github_repo: Some("owner/repo".to_owned()),
             keep: None,
@@ -503,6 +544,7 @@ mod tests {
             semver_strategy: None,
             include_prereleases: None,
             version_regex: None,
+            allowed_suffixes: Vec::new(),
             platform_hashes: None,
             github_repo: Some("golang/go".to_owned()),
             keep: None,
@@ -533,6 +575,7 @@ mod tests {
             semver_strategy: None,
             include_prereleases: None,
             version_regex: None,
+            allowed_suffixes: Vec::new(),
             platform_hashes: None,
             github_repo: None,
             keep: None,
@@ -563,6 +606,7 @@ mod tests {
             semver_strategy: None,
             include_prereleases: None,
             version_regex: None,
+            allowed_suffixes: Vec::new(),
             platform_hashes: None,
             github_repo: None,
             keep: None,
@@ -601,6 +645,7 @@ mod tests {
             semver_strategy: None,
             include_prereleases: None,
             version_regex: None,
+            allowed_suffixes: Vec::new(),
             platform_hashes: None,
             github_repo: None,
             keep: None,
@@ -631,6 +676,7 @@ mod tests {
             semver_strategy: None,
             include_prereleases: None,
             version_regex: None,
+            allowed_suffixes: Vec::new(),
             platform_hashes: None,
             github_repo: None,
             keep: None,
