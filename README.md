@@ -121,6 +121,7 @@ passthru.ekapkgs-update = {
   semver-strategy = "minor";       # Version constraints (latest, major, minor, patch)
   include-prereleases = false;     # Prerelease handling
   version-regex = "v(.*)";         # Custom version extraction
+  allowed-suffixes = [ ];          # Words a release may carry (1.10-branchpoint is skipped)
 };
 ```
 

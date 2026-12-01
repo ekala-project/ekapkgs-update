@@ -1578,6 +1578,7 @@ mod tests {
                 semver_strategy: None,
                 version_regex: None,
                 include_prereleases: false,
+                allowed_suffixes: Vec::new(),
             },
             current: current.into(),
             latest: latest.into(),

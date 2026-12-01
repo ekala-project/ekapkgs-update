@@ -158,6 +158,12 @@ passthru.ekapkgs-update = {
   # Custom regex for extracting version from tags
   version-regex = "^go(.+)$";  # e.g., extract "1.27.3" from "go1.27.3"
 
+  # Words a release version may carry. Releases like 1.10-branchpoint,
+  # 2.0.1-osx or 0.16+dfsg1-1 are skipped otherwise. Always allowed: single
+  # letters (2024a), post (1.2.post1), words of the current version, and
+  # alpha/beta/rc/pre/preview/dev when include-prereleases is true.
+  allowed-suffixes = [ ];
+
   # Explicit GitHub repo (when source URL isn't auto-detected)
   github-repo = "owner/repo";
 

@@ -12,6 +12,7 @@ use crate::nix::flake::{
     get_flake_package_position,
 };
 use crate::rewrite::find_and_update_attr;
+use crate::vcs_sources::VersionPolicy;
 
 /// Update a flake package
 ///
@@ -81,14 +82,18 @@ pub async fn update_flake_package(
         "Fetching compatible release with strategy: {}",
         version_config.strategy
     );
+    // Flake packages don't support passthru.ekapkgs-update yet
+    let policy = VersionPolicy {
+        strategy: version_config.strategy,
+        version_regex: version_config.version_regex.clone(),
+        ..VersionPolicy::default()
+    };
     let best_release = upstream_source
         .get_compatible_release(
             &metadata.version,
-            version_config.strategy,
+            &policy,
             None,
             version_config.explicit_version.as_deref(),
-            version_config.version_regex.as_deref(),
-            false, // Flake packages don't support passthru.ekapkgs-update yet
         )
         .await
         .context("Failed to find compatible release")?;

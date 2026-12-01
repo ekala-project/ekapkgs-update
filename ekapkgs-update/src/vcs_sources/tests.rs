@@ -972,7 +972,12 @@ fn test_find_best_release_order() {
         ),
     ];
     for (names, current, strategy, regex, expected) in cases {
-        let best = find_best_release(tags(names), current, strategy, None, None, regex, false)
+        let policy = VersionPolicy {
+            strategy,
+            version_regex: regex.map(str::to_owned),
+            ..VersionPolicy::default()
+        };
+        let best = find_best_release(tags(names), current, &policy, None, None)
             .unwrap_or_else(|e| panic!("{names:?}: {e}"));
         assert_eq!(best.tag_name, expected, "{names:?}");
     }
@@ -1053,6 +1058,11 @@ fn test_regex_capture_does_not_hide_prerelease_suffix() {
         is_prerelease: false,
     };
     let regex = Some("release-([0-9.]+)");
+    let policy = |regex: Option<&str>, include_prereleases| VersionPolicy {
+        version_regex: regex.map(str::to_owned),
+        include_prereleases,
+        ..VersionPolicy::default()
+    };
     for (tag, expected) in [
         ("release-2.0.0-rc1", false),
         ("release-2.0.0", true),
@@ -1065,18 +1075,12 @@ fn test_regex_capture_does_not_hide_prerelease_suffix() {
             Some("dev-tools-([0-9.]+)")
         };
         assert_eq!(
-            release(tag).matches("1.9.0", SemverStrategy::Latest, None, regex, false),
+            release(tag).matches("1.9.0", &policy(regex, false), None),
             expected,
             "{tag}"
         );
     }
-    assert!(release("release-2.0.0-rc1").matches(
-        "1.9.0",
-        SemverStrategy::Latest,
-        None,
-        regex,
-        true
-    ));
+    assert!(release("release-2.0.0-rc1").matches("1.9.0", &policy(regex, true), None));
 }
 
 #[test]
@@ -1220,4 +1224,116 @@ fn revision_number_versions_are_compared() {
         "release",
         SemverStrategy::Latest
     ));
+}
+
+#[test]
+fn test_disallowed_suffix() {
+    /// (version, current version, include prereleases, allowed suffixes, expected word)
+    type Case<'a> = (&'a str, &'a str, bool, &'a [&'a str], Option<&'a str>);
+    let cases: [Case<'_>; 24] = [
+        ("1.2.3", "1.2.2", false, &[], None),
+        // tags anchoring `git describe`, platform builds, distro packaging
+        ("1.10-branchpoint", "1.8.3", false, &[], Some("branchpoint")),
+        ("2.0.1-osx", "2.0.1", false, &[], Some("osx")),
+        ("27.04.0ubuntu", "25.10.3", false, &[], Some("ubuntu")),
+        ("0.16+dfsg1-1", "0.16", false, &[], Some("dfsg")),
+        ("4.2.6-267-g41319eef9", "4.2.6", false, &[], Some("eef")),
+        // allowed, case-insensitively, by word, with or without separators
+        ("1.10-branchpoint", "1.8.3", false, &["branchpoint"], None),
+        ("1.10-BranchPoint", "1.8.3", false, &["branchpoint"], None),
+        ("6.4.3-RELEASE", "6.4.2", false, &["-release"], None),
+        ("5.15.17-lts-lgpl", "5.15.16", false, &["lts-lgpl"], None),
+        ("5.15.17-lts-lgpl", "5.15.16", false, &["lts"], Some("lgpl")),
+        // single letters: tzdata, tmux, bash patch levels, OpenSSL letters
+        ("2024b", "2024a", false, &[], None),
+        ("3.3a", "3.3", false, &[], None),
+        ("5.3p3", "5.3p2", false, &[], None),
+        ("1_1_1w", "1_1_1v", false, &[], None),
+        // PEP 440 post-releases
+        ("1.2.3.post1", "1.2.3", false, &[], None),
+        // words the current version already carries
+        ("4.7.3-stable", "4.7.2-stable", false, &[], None),
+        ("0.29.0.gfm.14", "0.29.0.gfm.13", false, &[], None),
+        (
+            "4.7.3-stable-linux",
+            "4.7.2-stable",
+            false,
+            &[],
+            Some("linux"),
+        ),
+        // prerelease markers follow include-prereleases, even unseparated
+        ("2.0.0-beta.2", "1.0.0", true, &[], None),
+        ("1.0_rc1", "0.9", false, &[], Some("rc")),
+        ("1.0_rc1", "0.9", true, &[], None),
+        // ... and neither the current version nor allowed-suffixes allows them
+        ("1.0_rc2", "1.0_rc1", false, &[], Some("rc")),
+        ("1.0_rc2", "0.9", false, &["rc"], Some("rc")),
+    ];
+    for (version, current, include_prereleases, allowed, expected) in cases {
+        let policy = VersionPolicy {
+            include_prereleases,
+            allowed_suffixes: allowed.iter().map(|s| (*s).to_owned()).collect(),
+            ..VersionPolicy::default()
+        };
+        assert_eq!(
+            policy.disallowed_suffix(version, current).as_deref(),
+            expected,
+            "{version} (current {current}, prereleases {include_prereleases}, allowed {allowed:?})"
+        );
+    }
+}
+
+#[test]
+fn test_best_release_skips_disallowed_suffixes() {
+    let releases = |names: &[&str]| -> Vec<Release> {
+        names
+            .iter()
+            .map(|name| Release {
+                tag_name: (*name).to_owned(),
+                is_prerelease: false,
+            })
+            .collect()
+    };
+    let best = |policy: &VersionPolicy, names: &[&str], current: &str| {
+        policy
+            .best_release(releases(names), current)
+            .map(|(_, version)| version)
+    };
+
+    // libunwind: `v1.10-branchpoint` only anchors `git describe` on master.
+    let tags = ["v1.10-branchpoint", "v1.8.3", "v1.8.2"];
+    let mut policy = VersionPolicy::default();
+    assert_eq!(best(&policy, &tags, "1.8.2").as_deref(), Some("1.8.3"));
+    assert_eq!(best(&policy, &tags, "1.8.3"), None);
+
+    policy.allowed_suffixes = vec!["branchpoint".to_owned()];
+    assert_eq!(
+        best(&policy, &tags, "1.8.3").as_deref(),
+        Some("1.10-branchpoint")
+    );
+
+    // A suffix the version regex strips is not a suffix.
+    let policy = VersionPolicy {
+        version_regex: Some(r"release-(.*)-stable".to_owned()),
+        ..VersionPolicy::default()
+    };
+    assert_eq!(
+        best(
+            &policy,
+            &["release-2.1.13-stable", "release-2.1.12-stable"],
+            "2.1.12"
+        )
+        .as_deref(),
+        Some("2.1.13")
+    );
+
+    // An explicit version is taken as given.
+    let found = find_best_release(
+        releases(&tags),
+        "1.8.3",
+        &VersionPolicy::default(),
+        None,
+        Some("1.10-branchpoint"),
+    );
+    assert_eq!(found.unwrap().tag_name, "v1.10-branchpoint");
 }

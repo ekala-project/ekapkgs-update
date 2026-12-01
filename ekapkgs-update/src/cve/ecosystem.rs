@@ -132,6 +132,7 @@ mod tests {
             semver_strategy: None,
             include_prereleases: None,
             version_regex: None,
+            allowed_suffixes: Vec::new(),
             platform_hashes: None,
             github_repo: None,
             keep: None,

@@ -125,14 +125,14 @@ pub async fn update_from_file_path(
 
     info!("{}", upstream_source.description());
 
-    // Use include-prereleases from passthru, or default to false
-    let include_prereleases = metadata.include_prereleases.unwrap_or(false);
-
-    // Prefer version-regex from passthru over CLI argument
-    let version_regex = metadata
-        .version_regex
-        .as_deref()
-        .or(version_config.version_regex.as_deref());
+    // include-prereleases, version-regex and allowed-suffixes from passthru;
+    // prefer version-regex from passthru over the CLI argument
+    let mut policy = metadata.version_policy(version_config.strategy);
+    if policy.version_regex.is_none() {
+        policy
+            .version_regex
+            .clone_from(&version_config.version_regex);
+    }
 
     // Step 3: Fetch best compatible release
     let best_release = tracker
@@ -140,11 +140,9 @@ pub async fn update_from_file_path(
             UpdatePhase::VersionSelection,
             upstream_source.get_compatible_release(
                 &metadata.version,
-                version_config.strategy,
+                &policy,
                 None,
                 version_config.explicit_version.as_deref(),
-                version_regex,
-                include_prereleases,
             ),
         )
         .await?;
@@ -153,7 +151,7 @@ pub async fn update_from_file_path(
     // captures (`v(.*)-release`), so that is the version written, not the tag
     // with its prefix stripped. A tag matched by name alone falls back.
     let new_version = best_release
-        .resolved_version(version_regex)
+        .resolved_version(policy.version_regex.as_deref())
         .unwrap_or_else(|_| best_release.version().into_owned());
     let new_version = new_version.as_str();
     info!(

@@ -485,6 +485,7 @@ mod tests {
             semver_strategy: strategy.map(str::to_owned),
             version_regex: regex.map(str::to_owned),
             include_prereleases: false,
+            allowed_suffixes: Vec::new(),
         }
     }
 

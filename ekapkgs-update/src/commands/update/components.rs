@@ -37,7 +37,9 @@ use super::build_nix_expr;
 use super::pins::PinnedBy;
 use crate::nix::normalize_entry_point;
 use crate::rewrite::rev_update::is_likely_commit_sha;
-use crate::vcs_sources::{SemverStrategy, UpstreamSource, extract_version_with_regex};
+use crate::vcs_sources::{
+    SemverStrategy, UpstreamSource, VersionPolicy, extract_version_with_regex,
+};
 
 /// One entry of `passthru.ekapkgs-update.components`.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -48,6 +50,10 @@ struct ComponentSpec {
     semver_strategy: Option<String>,
     version_regex: Option<String>,
     include_prereleases: Option<bool>,
+    /// Words the component's release versions may carry (see
+    /// [`VersionPolicy::disallowed_suffix`])
+    #[serde(default)]
+    allowed_suffixes: Vec<String>,
     /// Explicit `owner/repo` when the URL is not recognized
     github_repo: Option<String>,
     /// Follow the pin in a file of the package's source instead of picking a
@@ -191,15 +197,15 @@ async fn update_component(
         .transpose()?
         .unwrap_or(SemverStrategy::Latest);
 
+    let policy = VersionPolicy {
+        strategy,
+        include_prereleases: spec.include_prereleases.unwrap_or(false),
+        version_regex: spec.version_regex.clone(),
+        allowed_suffixes: spec.allowed_suffixes.clone(),
+    };
+
     let release = match upstream
-        .get_compatible_release(
-            &current_version,
-            strategy,
-            None,
-            None,
-            spec.version_regex.as_deref(),
-            spec.include_prereleases.unwrap_or(false),
-        )
+        .get_compatible_release(&current_version, &policy, None, None)
         .await
     {
         Ok(release) => release,
@@ -473,7 +479,8 @@ mod tests {
         let json = r#"{
             "runc": {"src": "docker-runc.src", "semver-strategy": "minor"},
             "tini": {"src": "docker-tini.src", "github-repo": "krallin/tini",
-                     "include-prereleases": false, "version-regex": "v(.*)"}
+                     "include-prereleases": false, "version-regex": "v(.*)",
+                     "allowed-suffixes": ["stable"]}
         }"#;
         let specs: BTreeMap<String, ComponentSpec> = serde_json::from_str(json).unwrap();
         assert_eq!(
@@ -483,12 +490,14 @@ mod tests {
                 semver_strategy: Some("minor".to_owned()),
                 version_regex: None,
                 include_prereleases: None,
+                allowed_suffixes: Vec::new(),
                 github_repo: None,
                 pinned_by: None,
             }
         );
         assert_eq!(specs["tini"].github_repo.as_deref(), Some("krallin/tini"));
         assert_eq!(specs["tini"].version_regex.as_deref(), Some("v(.*)"));
+        assert_eq!(specs["tini"].allowed_suffixes, ["stable"]);
     }
 
     #[test]
@@ -530,6 +539,7 @@ mod tests {
             semver_strategy: None,
             version_regex: None,
             include_prereleases: None,
+            allowed_suffixes: Vec::new(),
             github_repo: None,
             pinned_by: None,
         };
@@ -556,6 +566,7 @@ mod tests {
             semver_strategy: None,
             version_regex: None,
             include_prereleases: None,
+            allowed_suffixes: Vec::new(),
             github_repo: None,
             pinned_by: Some(serde_json::from_str(r#"{"file": "x.wrap"}"#).unwrap()),
         }

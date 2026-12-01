@@ -41,6 +41,8 @@ let
   try = e: let r = builtins.tryEval e; in if r.success then r.value else null;
   str = v: if builtins.isString v then v else null;
   bool = v: if builtins.isBool v then v else null;
+  # Forces the elements, so an erroring one is caught by the `try` around it.
+  strs = v: if builtins.isList v && builtins.all builtins.isString v then v else null;
   cfg = let v = try (drv.passthru.ekapkgs-update or null); in if builtins.isAttrs v then v else { };
   opt = name: try (cfg.${name} or null);
   src = try (drv.src or null);
@@ -71,6 +73,7 @@ in
   semverStrategy = str (opt "semver-strategy");
   includePrereleases = bool (opt "include-prereleases");
   versionRegex = str (opt "version-regex");
+  allowedSuffixes = try (strs (opt "allowed-suffixes"));
   githubRepo = str (opt "github-repo");
   parent = str (opt "parent");
   updateScript = try (
@@ -95,6 +98,7 @@ struct IndexedAttrs {
     semver_strategy: Option<String>,
     include_prereleases: Option<bool>,
     version_regex: Option<String>,
+    allowed_suffixes: Option<Vec<String>>,
     github_repo: Option<String>,
     update_script: Option<String>,
     // `parent` (update groups) is read by `declared_parent`, for every
@@ -418,6 +422,7 @@ fn index_entry_for(
         semver_strategy: None,
         include_prereleases: attrs.include_prereleases,
         version_regex: attrs.version_regex.clone(),
+        allowed_suffixes: attrs.allowed_suffixes.clone().unwrap_or_default(),
         platform_hashes: None,
         github_repo: attrs.github_repo.clone(),
         keep: None,
@@ -458,6 +463,7 @@ fn version_policy(attr_path: &str, attrs: &IndexedAttrs) -> Option<VersionPolicy
         strategy,
         include_prereleases: attrs.include_prereleases.unwrap_or(false),
         version_regex: attrs.version_regex.clone(),
+        allowed_suffixes: attrs.allowed_suffixes.clone().unwrap_or_default(),
     })
 }
 
@@ -618,6 +624,7 @@ mod tests {
                 "semverStrategy": "patch",
                 "includePrereleases": true,
                 "versionRegex": "jq-(.*)",
+                "allowedSuffixes": ["stable"],
             }),
         );
         let entry = index_entry_for(&d, Some(Path::new("/repos/corepkgs")))
@@ -630,6 +637,7 @@ mod tests {
                 strategy: SemverStrategy::Patch,
                 include_prereleases: true,
                 version_regex: Some("jq-(.*)".to_owned()),
+                allowed_suffixes: vec!["stable".to_owned()],
             }
         );
 
