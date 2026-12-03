@@ -9,6 +9,12 @@
 //! (e.g. branch-mode commits that upstream hasn't merged while upstream
 //! moved on), a warning is logged, the stale tree is kept and the repo is
 //! recorded as `diverged` for the dashboard.
+//!
+//! A managed checkout belongs to the tool, so before fetching the sync
+//! repairs what an interrupted git command leaves behind: stale lock files
+//! ([`remove_stale_locks`]), uncommitted changes (stashed,
+//! [`stash_leftovers`]) and another branch checked out ([`return_to_base`]).
+//! Otherwise one killed `merge --ff-only` blocks every later sync.
 
 use std::path::Path;
 
@@ -162,6 +168,14 @@ async fn fast_forward(repo: &ResolvedRepo) -> anyhow::Result<Synced> {
     let dir = repo.repo_dir.as_path();
     let base = base_branch(repo);
 
+    // Undo what an interrupted git command left behind before anything else,
+    // so a checkout heals even while the network is down.
+    remove_stale_locks(repo).await;
+    stash_leftovers(repo).await?;
+    if let Some(refused) = return_to_base(repo, base).await {
+        return Ok(refused);
+    }
+
     let remote = upstream_remote(repo).await;
     fetch_with_retry(repo, &remote).await?;
 
@@ -173,15 +187,6 @@ async fn fast_forward(repo: &ResolvedRepo) -> anyhow::Result<Synced> {
     .await
     .map_err(|e| anyhow::anyhow!("upstream branch {target} not found: {e:#}"))?;
     let head_sha = run_git_in(dir, &["rev-parse", "HEAD"]).await?;
-
-    // Never fast-forward some other branch someone checked out by hand.
-    if let Ok(branch) = run_git_in(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"]).await {
-        if branch != base {
-            return Ok(Synced::Refused(format!(
-                "checkout is on branch '{branch}', expected '{base}'"
-            )));
-        }
-    }
 
     if head_sha == target_sha {
         return Ok(Synced::UpToDate);
@@ -199,6 +204,142 @@ async fn fast_forward(repo: &ResolvedRepo) -> anyhow::Result<Synced> {
     Ok(Synced::Refused(format!(
         "local {base} has diverged from {target}"
     )))
+}
+
+/// Lock files older than this are left over from a git process that was
+/// killed: no git command on a managed checkout runs this long while the
+/// checkout lock is held (index builds don't run git).
+const STALE_LOCK_AGE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// Remove `index.lock` / `HEAD.lock` / ref locks of the base branch that a
+/// killed git process left behind. While one exists, every later `git
+/// merge`, `stash` or `worktree add` fails with "Unable to create
+/// '…/index.lock': File exists", so the checkout would never heal. Only
+/// locks older than [`STALE_LOCK_AGE`] are removed, in case a git command
+/// outside this process is running in the checkout right now.
+async fn remove_stale_locks(repo: &ResolvedRepo) {
+    let dir = repo.repo_dir.as_path();
+    let base_ref = format!("refs/heads/{}.lock", base_branch(repo));
+    for lock in ["index.lock", "HEAD.lock", base_ref.as_str()] {
+        let Ok(path) = run_git_in(
+            dir,
+            &["rev-parse", "--path-format=absolute", "--git-path", lock],
+        )
+        .await
+        else {
+            continue;
+        };
+        let path = Path::new(&path);
+        let Some(age) = std::fs::metadata(path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+        else {
+            continue;
+        };
+        if age < STALE_LOCK_AGE {
+            debug!(
+                "[{}] {} is recent ({}s); leaving it",
+                repo.label(),
+                path.display(),
+                age.as_secs()
+            );
+            continue;
+        }
+        match tokio::fs::remove_file(path).await {
+            Ok(()) => warn!(
+                "[{}] Removed stale git lock {} ({} min old)",
+                repo.label(),
+                path.display(),
+                age.as_secs() / 60
+            ),
+            Err(e) => warn!(
+                "[{}] Failed to remove stale git lock {}: {e}",
+                repo.label(),
+                path.display()
+            ),
+        }
+    }
+}
+
+/// Stash uncommitted changes in a managed checkout.
+///
+/// Nothing edits a managed checkout on purpose: updates run in worktrees,
+/// and a branch-mode update commits or reverts what it touched while holding
+/// the checkout lock, which the sync holds too. Changes found here are
+/// leftovers: most often a fast-forward that was killed after git rewrote
+/// some files but before it moved the index and `HEAD` (the files then show
+/// as modified, containing upstream's new content). Every later `merge
+/// --ff-only` refuses to overwrite them, so the checkout, its index and every
+/// worktree created from it would stay stale forever. They are stashed
+/// (`git stash list` in the checkout recovers them), not discarded.
+async fn stash_leftovers(repo: &ResolvedRepo) -> anyhow::Result<()> {
+    let dir = repo.repo_dir.as_path();
+    let status = run_git_in(dir, &["status", "--porcelain", "--untracked-files=all"]).await?;
+    if status.is_empty() {
+        return Ok(());
+    }
+    let paths: Vec<&str> = status.lines().map(str::trim).collect();
+    let message = format!(
+        "ekapkgs-update: leftover changes in managed checkout {}",
+        repo.label()
+    );
+    run_git_in(
+        dir,
+        &[
+            "-c",
+            "user.name=ekapkgs-update",
+            "-c",
+            "user.email=noreply@ekapkgs.org",
+            "stash",
+            "push",
+            "--include-untracked",
+            "--quiet",
+            "-m",
+            &message,
+        ],
+    )
+    .await
+    .map_err(|e| {
+        anyhow::anyhow!(
+            "managed checkout has uncommitted changes ({}) that could not be stashed: {e:#}",
+            paths.join(", ")
+        )
+    })?;
+    warn!(
+        "[{}] Managed checkout had uncommitted changes, stashed them (`git stash list` in {}): {}",
+        repo.label(),
+        dir.display(),
+        paths.join(", ")
+    );
+    Ok(())
+}
+
+/// Check the base branch out again when a managed checkout is on another
+/// branch (an interrupted command, someone working in it by hand). That
+/// branch and its commits are kept; only `HEAD` moves. A detached `HEAD` is
+/// left alone (it is fast-forwarded like the branch). Returns the refusal
+/// when the base branch cannot be checked out.
+async fn return_to_base(repo: &ResolvedRepo, base: &str) -> Option<Synced> {
+    let dir = repo.repo_dir.as_path();
+    let branch = run_git_in(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .await
+        .ok()?;
+    if branch == base {
+        return None;
+    }
+    match run_git_in(dir, &["checkout", "--quiet", base]).await {
+        Ok(_) => {
+            warn!(
+                "[{}] Managed checkout was on branch '{branch}'; checked out '{base}' again",
+                repo.label()
+            );
+            None
+        },
+        Err(e) => Some(Synced::Refused(format!(
+            "checkout is on branch '{branch}', expected '{base}', and '{base}' cannot be checked out: {e:#}"
+        ))),
+    }
 }
 
 /// Delays between `git fetch` attempts. At boot the service can start before
@@ -391,6 +532,116 @@ mod tests {
         let (sha, subject) = head_commit(&clone).await.unwrap();
         assert_eq!(sha, local_head);
         assert_eq!(subject, "local");
+    }
+
+    fn has_git() -> bool {
+        std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_ok()
+    }
+
+    /// The corepkgs incident: a fast-forward killed after git rewrote a file
+    /// but before it moved the index and `HEAD` left the file "modified"
+    /// (with upstream's content), and every later `merge --ff-only` refused
+    /// to overwrite it. The sync stashes the leftovers and fast-forwards.
+    #[tokio::test]
+    async fn interrupted_fast_forward_heals() {
+        if !has_git() {
+            return;
+        }
+        let (_tmp, upstream, clone) = setup().await;
+        let repo = resolved(clone.clone());
+
+        commit(&upstream, "a", "two").await;
+        commit(&upstream, "b", "new file").await;
+        // What the killed merge wrote: `a` updated, `b` created, HEAD and
+        // index untouched.
+        tokio::fs::write(clone.join("a"), "two").await.unwrap();
+        tokio::fs::write(clone.join("b"), "new file").await.unwrap();
+        // Reproduce the refusal the plain fast-forward used to hit forever.
+        git(&clone, &["fetch", "--quiet"]).await;
+        let refused = run_git_in(&clone, &["merge", "--ff-only", "origin/master"])
+            .await
+            .expect_err("a dirty tree blocks the fast-forward");
+        assert!(format!("{refused:#}").contains("would be overwritten"));
+
+        assert!(matches!(
+            fast_forward(&repo).await.unwrap(),
+            Synced::FastForwarded { .. }
+        ));
+        assert_eq!(
+            git(&clone, &["rev-parse", "HEAD"]).await,
+            git(&upstream, &["rev-parse", "HEAD"]).await
+        );
+        assert_eq!(git(&clone, &["status", "--porcelain"]).await, "");
+        // Kept, not discarded.
+        let stashes = git(&clone, &["stash", "list"]).await;
+        assert_eq!(stashes.lines().count(), 1, "{stashes}");
+        assert!(stashes.contains("leftover changes"), "{stashes}");
+
+        // A clean checkout stashes nothing.
+        commit(&upstream, "c", "three").await;
+        fast_forward(&repo).await.unwrap();
+        assert_eq!(git(&clone, &["stash", "list"]).await.lines().count(), 1);
+    }
+
+    /// A lock file left by a killed git process is removed once it is old;
+    /// a recent one (a git command running right now) is kept.
+    #[tokio::test]
+    async fn stale_locks_are_removed() {
+        if !has_git() {
+            return;
+        }
+        let (_tmp, upstream, clone) = setup().await;
+        let repo = resolved(clone.clone());
+        let lock = clone.join(".git/index.lock");
+
+        std::fs::write(&lock, "").unwrap();
+        remove_stale_locks(&repo).await;
+        assert!(lock.exists(), "a fresh lock is kept");
+
+        let old = std::time::SystemTime::now() - STALE_LOCK_AGE * 2;
+        std::fs::File::options()
+            .write(true)
+            .open(&lock)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        commit(&upstream, "b", "two").await;
+        assert!(matches!(
+            fast_forward(&repo).await.unwrap(),
+            Synced::FastForwarded { .. }
+        ));
+        assert!(!lock.exists());
+    }
+
+    /// A managed checkout left on another branch goes back to the base
+    /// branch (the other branch is kept) and is fast-forwarded.
+    #[tokio::test]
+    async fn other_branch_returns_to_base() {
+        if !has_git() {
+            return;
+        }
+        let (_tmp, upstream, clone) = setup().await;
+        let repo = resolved(clone.clone());
+        git(&clone, &["checkout", "--quiet", "-b", "update/foo/1.0"]).await;
+        commit(&clone, "x", "stray").await;
+        commit(&upstream, "b", "two").await;
+
+        assert!(matches!(
+            fast_forward(&repo).await.unwrap(),
+            Synced::FastForwarded { .. }
+        ));
+        assert_eq!(
+            git(&clone, &["symbolic-ref", "--short", "HEAD"]).await,
+            "master"
+        );
+        assert_eq!(
+            git(&clone, &["rev-parse", "HEAD"]).await,
+            git(&upstream, &["rev-parse", "HEAD"]).await
+        );
+        git(&clone, &["rev-parse", "--verify", "update/foo/1.0"]).await;
     }
 
     #[test]

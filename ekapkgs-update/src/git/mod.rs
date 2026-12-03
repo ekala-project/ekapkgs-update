@@ -209,21 +209,7 @@ pub async fn create_worktree(repo_dir: &Path, attr_path: &str) -> anyhow::Result
         "{}: Creating worktree at {:?} from repository {:?}",
         attr_path, worktree_path, repo_dir
     );
-    let output = run_git(
-        Some(repo_dir),
-        [
-            OsStr::new("worktree"),
-            OsStr::new("add"),
-            worktree_path.as_os_str(),
-            OsStr::new("HEAD"),
-        ],
-    )
-    .await?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("Failed to create worktree: {stderr}");
-    }
+    add_worktree(repo_dir, &worktree_path).await?;
 
     // Claim it, next to (not inside) the worktree, where nothing commits it.
     let owner = format!(
@@ -237,6 +223,51 @@ pub async fn create_worktree(repo_dir: &Path, attr_path: &str) -> anyhow::Result
 
     debug!("{}: Worktree created successfully", attr_path);
     Ok(worktree_path)
+}
+
+/// `git worktree add --detach <worktree_path> HEAD`, robust against what a
+/// killed process leaves behind.
+///
+/// A worktree directory removed without `git worktree remove` (a crash, the
+/// `remove_dir_all` fallback of [`cleanup_worktree`], a cleaned cache) stays
+/// registered in `.git/worktrees/`, and `git worktree add` then refuses the
+/// path ("is a missing but already registered worktree") on every later
+/// attempt at that attribute. Stale registrations are pruned first, and
+/// `--force` covers one whose directory vanished after the prune.
+async fn add_worktree(repo_dir: &Path, worktree_path: &Path) -> anyhow::Result<()> {
+    prune_worktrees(repo_dir).await;
+    let output = run_git(
+        Some(repo_dir),
+        [
+            OsStr::new("worktree"),
+            OsStr::new("add"),
+            OsStr::new("--force"),
+            OsStr::new("--detach"),
+            worktree_path.as_os_str(),
+            OsStr::new("HEAD"),
+        ],
+    )
+    .await?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!("Failed to create worktree: {}", stderr.trim());
+    }
+    Ok(())
+}
+
+/// `git worktree prune`: forget worktrees whose directory is gone. Best
+/// effort; a failure only means stale entries stay registered.
+async fn prune_worktrees(repo_dir: &Path) {
+    match run_git(Some(repo_dir), ["worktree", "prune"]).await {
+        Ok(o) if o.status.success() => {},
+        Ok(o) => debug!(
+            "git worktree prune failed in {}: {}",
+            repo_dir.display(),
+            String::from_utf8_lossy(&o.stderr).trim()
+        ),
+        Err(e) => debug!("git worktree prune failed: {e:#}"),
+    }
 }
 
 /// `name` as one path component or ref segment: bytes outside
@@ -349,7 +380,8 @@ pub async fn cleanup_worktree(repo_dir: &Path, worktree_path: &Path) -> anyhow::
         let stderr = String::from_utf8_lossy(&output.stderr);
         warn!("Failed to remove worktree with git: {}", stderr);
 
-        // Fall back to manual removal if git command fails
+        // Fall back to manual removal if git command fails, then drop the
+        // registration it leaves behind (see `add_worktree`).
         if worktree_path.exists() {
             tokio::fs::remove_dir_all(worktree_path)
                 .await
@@ -357,6 +389,7 @@ pub async fn cleanup_worktree(repo_dir: &Path, worktree_path: &Path) -> anyhow::
                     format!("remove worktree directory {}", worktree_path.display())
                 })?;
         }
+        prune_worktrees(repo_dir).await;
     }
 
     if let Some(branch) = branch {
@@ -813,6 +846,54 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// A worktree directory deleted behind git's back stays registered; a
+    /// new worktree at the same path must still be created, detached at the
+    /// checkout's `HEAD`.
+    #[tokio::test]
+    async fn worktree_recreated_after_its_directory_vanished() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "master"]);
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        );
+        let worktree = tmp.path().join("update-foo");
+
+        add_worktree(&repo, &worktree).await.unwrap();
+        std::fs::remove_dir_all(&worktree).unwrap();
+        // git itself refuses the path now.
+        let refused = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["worktree", "add", "--detach"])
+            .arg(&worktree)
+            .arg("HEAD")
+            .output()
+            .unwrap();
+        assert!(!refused.status.success());
+
+        add_worktree(&repo, &worktree).await.unwrap();
+        assert_eq!(
+            git(&worktree, &["rev-parse", "HEAD"]),
+            git(&repo, &["rev-parse", "HEAD"])
+        );
+        cleanup_worktree(&repo, &worktree).await.unwrap();
+        assert!(!worktree.exists());
+        assert!(!git(&repo, &["worktree", "list"]).contains("update-foo"));
     }
 
     #[tokio::test]
