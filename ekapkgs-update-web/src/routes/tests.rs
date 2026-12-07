@@ -340,6 +340,7 @@ async fn page_routes_serve_the_app_shell() {
         "/sessions",
         run_done.as_str(),
         "/failures",
+        "/cves?severity=all",
         "/watch",
         "/analytics?range=7d",
     ] {
@@ -490,18 +491,24 @@ async fn api_packages_filters_and_sorts() {
 }
 
 #[tokio::test]
-async fn api_packages_high_severity_cves() {
+async fn api_cves_lists_vulnerable_packages() {
     let app = seeded_app().await;
 
-    let all = api(&app, "/api/packages").await;
-    let high = &all["high_severity"];
-    assert_eq!(high["total"], 2);
+    let all = api(&app, "/api/cves").await;
+    assert_eq!(all["severity"], "high");
+    assert_eq!(
+        all["severities"],
+        serde_json::json!(["critical", "high", "medium", "low", "all"])
+    );
+    assert_eq!(all["total"], 2);
     // Most severe first; stale rows (fd scanned at an older version) and
     // packages with only low/medium vulnerabilities are left out.
-    assert_eq!(attrs(high, "packages"), ["ripgrep", "curl"]);
-    let rg = &high["packages"][0];
+    assert_eq!(attrs(&all, "packages"), ["ripgrep", "curl"]);
+    let rg = &all["packages"][0];
     assert_eq!(rg["critical"], 1);
     assert_eq!(rg["high"], 1);
+    assert_eq!(rg["medium"], 1);
+    assert_eq!(rg["matching"], 2);
     assert_eq!(rg["fixed_by_update"], 1);
     assert_eq!(rg["max_score"], 9.8);
     assert_eq!(rg["latest_upstream_version"], "14.1.0");
@@ -511,19 +518,56 @@ async fn api_packages_high_severity_cves() {
         serde_json::json!(["CVE-2024-0001", "GHSA-aaaa-bbbb-cccc"])
     );
     assert!(rg.get("top_ids_json").is_none());
-    let curl = &high["packages"][1];
+    let curl = &all["packages"][1];
     assert_eq!(curl["repo_name"], "extra");
     assert!(curl["max_score"].is_null());
 
-    // The table follows the page's filters.
-    let extra = api(&app, "/api/packages?repo=extra").await;
-    assert_eq!(attrs(&extra["high_severity"], "packages"), ["curl"]);
-    assert_eq!(extra["high_severity"]["total"], 1);
-    let proposed = api(&app, "/api/packages?status=proposed").await;
-    assert_eq!(attrs(&proposed["high_severity"], "packages"), ["ripgrep"]);
-    let none = api(&app, "/api/packages?q=requests").await;
-    assert_eq!(none["high_severity"]["total"], 0);
-    assert_eq!(len(&none["high_severity"]["packages"]), 0);
+    // Severity counts and scan coverage ignore the severity filter.
+    let counts = all["severity_counts"].as_array().unwrap();
+    let severities: Vec<&str> = counts
+        .iter()
+        .map(|c| c["severity"].as_str().unwrap())
+        .collect();
+    assert_eq!(severities, ["critical", "high", "medium", "low"]);
+    assert_eq!(counts[1]["vulnerabilities"], 2);
+    assert_eq!(counts[1]["packages"], 2);
+    assert_eq!(counts[0]["fixed_by_update"], 1);
+    assert_eq!(all["scan"]["scanned"], 3);
+    assert_eq!(all["scan"]["errors"], 1);
+    assert!(all["scan"]["last_scan"].is_string());
+
+    // Severity thresholds.
+    let critical = api(&app, "/api/cves?severity=critical").await;
+    assert_eq!(attrs(&critical, "packages"), ["ripgrep"]);
+    assert_eq!(critical["packages"][0]["matching"], 1);
+    assert_eq!(
+        critical["packages"][0]["top_ids"],
+        serde_json::json!(["CVE-2024-0001"])
+    );
+    let low = api(&app, "/api/cves?severity=low").await;
+    assert_eq!(
+        attrs(&low, "packages"),
+        ["ripgrep", "curl", "python3Packages.requests"]
+    );
+    let bogus = api(&app, "/api/cves?severity=extreme").await;
+    assert_eq!(bogus["severity"], "high");
+    assert_eq!(bogus["total"], 2);
+
+    // Package filters apply.
+    let extra = api(&app, "/api/cves?repo=extra").await;
+    assert_eq!(attrs(&extra, "packages"), ["curl"]);
+    assert_eq!(extra["total"], 1);
+    let proposed = api(&app, "/api/cves?status=proposed").await;
+    assert_eq!(attrs(&proposed, "packages"), ["ripgrep"]);
+    let none = api(&app, "/api/cves?q=requests").await;
+    assert_eq!(none["total"], 0);
+    assert_eq!(len(&none["packages"]), 0);
+    assert_eq!(len(&none["severity_counts"]), 1);
+
+    // Paging.
+    let second = api(&app, "/api/cves?limit=1&page=2").await;
+    assert_eq!(attrs(&second, "packages"), ["curl"]);
+    assert_eq!(second["page"], 2);
 }
 
 #[tokio::test]
@@ -938,6 +982,7 @@ async fn empty_database_serves_every_endpoint() {
         "/api/packages",
         "/api/sessions",
         "/api/failures",
+        "/api/cves",
         "/api/watch",
         "/api/analytics",
         "/api/analytics?range=all",
@@ -949,10 +994,10 @@ async fn empty_database_serves_every_endpoint() {
     assert_eq!(len(&dash["running"]), 0);
     assert!(dash["watch"]["last_poll"].is_null());
     assert_eq!(api(&app, "/api/packages").await["total"], 0);
-    assert_eq!(
-        api(&app, "/api/packages").await["high_severity"]["total"],
-        0
-    );
+    let cves = api(&app, "/api/cves").await;
+    assert_eq!(cves["total"], 0);
+    assert_eq!(len(&cves["severity_counts"]), 0);
+    assert_eq!(cves["scan"]["scanned"], 0);
     assert_eq!(api(&app, "/api/sessions").await["total"], 0);
     assert_eq!(api(&app, "/api/failures").await["total"], 0);
     assert_eq!(api(&app, "/api/watch").await["cycle_total"], 0);

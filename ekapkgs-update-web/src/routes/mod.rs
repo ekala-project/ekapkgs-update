@@ -47,13 +47,14 @@ pub fn flag(params: &Params, key: &str) -> bool {
 }
 
 /// Client-side routes (see `frontend/src/Route.elm`).
-const PAGES: [&str; 8] = [
+const PAGES: [&str; 9] = [
     "/",
     "/packages",
     "/packages/:attr",
     "/sessions",
     "/sessions/:id",
     "/failures",
+    "/cves",
     "/watch",
     "/analytics",
 ];
@@ -77,6 +78,7 @@ pub fn router(state: AppState) -> Router {
         .route("/sessions/:id", get(api::session))
         .route("/sessions/:id/phases", get(api::session_phases))
         .route("/failures", get(api::failures))
+        .route("/cves", get(api::cves))
         .route("/watch", get(api::watch))
         .route("/analytics", get(api::analytics))
         .fallback(api::not_found);

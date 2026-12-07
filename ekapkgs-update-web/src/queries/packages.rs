@@ -208,7 +208,28 @@ pub async fn count(pool: &SqlitePool, filter: &PackageFilter) -> sqlx::Result<i6
 const CURRENT_VULNS_JOIN: &str = " JOIN package_vulnerabilities v ON v.repo_name = u.repo_name \
      AND v.attr_path = u.attr_path AND v.version = u.current_version";
 
-/// A package with high or critical vulnerabilities at its current version.
+/// Severity levels the CVE page filters by (`?severity=`), with the
+/// minimum `severity_rank_sql!` each one includes. `all` includes unknown.
+pub const SEVERITY_LEVELS: [(&str, i64); 5] = [
+    ("critical", 4),
+    ("high", 3),
+    ("medium", 2),
+    ("low", 1),
+    ("all", 0),
+];
+
+/// The default CVE page filter: high and critical.
+pub const DEFAULT_SEVERITY: &str = "high";
+
+/// Minimum severity rank of a `?severity=` value (`None` if unknown).
+pub fn severity_min_rank(level: &str) -> Option<i64> {
+    SEVERITY_LEVELS
+        .iter()
+        .find(|(name, _)| *name == level)
+        .map(|(_, rank)| *rank)
+}
+
+/// A package with vulnerabilities at its current version.
 #[derive(Debug, Clone, Serialize, FromRow)]
 pub struct VulnerablePackageRow {
     pub repo_name: String,
@@ -223,10 +244,14 @@ pub struct VulnerablePackageRow {
     pub pr_open: bool,
     pub critical: i64,
     pub high: i64,
-    /// High/critical vulnerabilities not affecting `latest_upstream_version`.
+    pub medium: i64,
+    pub low: i64,
+    /// Vulnerabilities at or above the requested severity.
+    pub matching: i64,
+    /// Matching vulnerabilities not affecting `latest_upstream_version`.
     pub fixed_by_update: i64,
     pub max_score: Option<f64>,
-    /// Up to three of the most severe vulnerability ids (JSON array).
+    /// Up to three of the most severe matching vulnerability ids (JSON array).
     #[serde(skip)]
     pub top_ids_json: String,
     #[sqlx(skip)]
@@ -234,32 +259,41 @@ pub struct VulnerablePackageRow {
     pub cve_scanned_at: Option<String>,
 }
 
-/// Packages matching `filter` with high or critical vulnerabilities, most
-/// severe first (critical count, high count, CVSS score).
-pub async fn high_severity(
+/// Packages matching `filter` with vulnerabilities of at least `min_rank`
+/// (`severity_rank_sql!`), most severe first (critical count, high count,
+/// CVSS score).
+pub async fn vulnerable(
     pool: &SqlitePool,
     filter: &PackageFilter,
+    min_rank: i64,
     limit: i64,
+    offset: i64,
 ) -> sqlx::Result<Vec<VulnerablePackageRow>> {
     let sql = format!(
         "SELECT u.repo_name, u.attr_path, u.pname, u.status, u.current_version, \
          u.latest_upstream_version, u.pr_url, u.pr_number, {} AS pr_open, \
          SUM(v.severity = 'critical') AS critical, SUM(v.severity = 'high') AS high, \
-         SUM(COALESCE(v.fixed_in_latest, 0)) AS fixed_by_update, \
+         SUM(v.severity = 'medium') AS medium, SUM(v.severity = 'low') AS low, \
+         SUM({} >= ?6) AS matching, \
+         SUM(CASE WHEN {} >= ?6 THEN COALESCE(v.fixed_in_latest, 0) ELSE 0 END) \
+           AS fixed_by_update, \
          MAX(v.cvss_score) AS max_score, \
          (SELECT json_group_array(vuln_id) FROM (SELECT t.vuln_id FROM \
             package_vulnerabilities t WHERE t.repo_name = u.repo_name \
             AND t.attr_path = u.attr_path AND t.version = u.current_version \
-            AND t.severity IN ('critical', 'high') \
+            AND {} >= ?6 \
             ORDER BY {} DESC, t.cvss_score IS NULL, t.cvss_score DESC, t.vuln_id LIMIT 3)) \
            AS top_ids_json, \
          u.cve_scanned_at \
          FROM updates u{CURRENT_VULNS_JOIN}{FILTER_SQL} \
-         AND v.severity IN ('critical', 'high') \
-         GROUP BY u.repo_name, u.attr_path \
-         ORDER BY critical DESC, high DESC, max_score IS NULL, max_score DESC, u.attr_path \
-         LIMIT ?6",
+         GROUP BY u.repo_name, u.attr_path HAVING matching > 0 \
+         ORDER BY critical DESC, high DESC, medium DESC, low DESC, \
+           max_score IS NULL, max_score DESC, u.attr_path, u.repo_name \
+         LIMIT ?7 OFFSET ?8",
         pr_open_sql!(),
+        severity_rank_sql!("v.severity"),
+        severity_rank_sql!("v.severity"),
+        severity_rank_sql!("t.severity"),
         severity_rank_sql!("t.severity")
     );
     let mut rows: Vec<VulnerablePackageRow> = bind_filter!(
@@ -268,7 +302,9 @@ pub async fn high_severity(
         filter.status_db(),
         filter.backlog_only()
     )
+    .bind(min_rank)
     .bind(limit)
+    .bind(offset)
     .fetch_all(pool)
     .await?;
     for row in &mut rows {
@@ -277,17 +313,90 @@ pub async fn high_severity(
     Ok(rows)
 }
 
-/// Number of packages matching `filter` with high or critical
-/// vulnerabilities.
-pub async fn high_severity_count(pool: &SqlitePool, filter: &PackageFilter) -> sqlx::Result<i64> {
+/// Number of packages matching `filter` with vulnerabilities of at least
+/// `min_rank`.
+pub async fn vulnerable_count(
+    pool: &SqlitePool,
+    filter: &PackageFilter,
+    min_rank: i64,
+) -> sqlx::Result<i64> {
     let sql = format!(
         "SELECT COUNT(*) FROM updates u{FILTER_SQL} AND EXISTS (SELECT 1 FROM \
          package_vulnerabilities v WHERE v.repo_name = u.repo_name \
          AND v.attr_path = u.attr_path AND v.version = u.current_version \
-         AND v.severity IN ('critical', 'high'))"
+         AND {} >= ?6)",
+        severity_rank_sql!("v.severity")
     );
     bind_filter!(
         sqlx::query_scalar::<_, i64>(&sql),
+        filter,
+        filter.status_db(),
+        filter.backlog_only()
+    )
+    .bind(min_rank)
+    .fetch_one(pool)
+    .await
+}
+
+/// Vulnerabilities at current versions with one severity.
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct SeverityCount {
+    pub severity: String,
+    /// Distinct vulnerabilities (a CVE affecting two packages counts once).
+    pub vulnerabilities: i64,
+    /// Affected packages.
+    pub packages: i64,
+    /// Affected packages whose latest upstream release is not affected.
+    pub fixed_by_update: i64,
+}
+
+/// Vulnerability counts per severity (most severe first) for packages
+/// matching `filter`.
+pub async fn severity_counts(
+    pool: &SqlitePool,
+    filter: &PackageFilter,
+) -> sqlx::Result<Vec<SeverityCount>> {
+    let sql = format!(
+        "SELECT v.severity, COUNT(DISTINCT v.vuln_id) AS vulnerabilities, \
+         COUNT(DISTINCT u.repo_name || char(0) || u.attr_path) AS packages, \
+         COUNT(DISTINCT CASE WHEN v.fixed_in_latest = 1 \
+           THEN u.repo_name || char(0) || u.attr_path END) AS fixed_by_update \
+         FROM updates u{CURRENT_VULNS_JOIN}{FILTER_SQL} \
+         GROUP BY v.severity ORDER BY {} DESC, v.severity",
+        severity_rank_sql!("v.severity")
+    );
+    bind_filter!(
+        sqlx::query_as::<_, SeverityCount>(&sql),
+        filter,
+        filter.status_db(),
+        filter.backlog_only()
+    )
+    .fetch_all(pool)
+    .await
+}
+
+/// CVE scan coverage of packages matching `filter`.
+#[derive(Debug, Clone, Default, Serialize, FromRow)]
+pub struct ScanState {
+    /// Packages scanned at their current version.
+    pub scanned: i64,
+    /// Packages whose last scan failed.
+    pub errors: i64,
+    /// Most recent completed scan.
+    pub last_scan: Option<String>,
+}
+
+/// Scan coverage for packages matching `filter`.
+pub async fn scan_state(pool: &SqlitePool, filter: &PackageFilter) -> sqlx::Result<ScanState> {
+    let sql = format!(
+        "SELECT COALESCE(SUM(u.cve_scanned_at IS NOT NULL \
+           AND u.cve_scanned_version = u.current_version), 0) AS scanned, \
+         COALESCE(SUM(u.cve_scan_error IS NOT NULL), 0) AS errors, \
+         MAX(u.cve_scanned_at) AS last_scan \
+         FROM updates u{FILTER_SQL}"
+    );
+    bind_filter!(
+        sqlx::query_as::<_, ScanState>(&sql),
         filter,
         filter.status_db(),
         filter.backlog_only()

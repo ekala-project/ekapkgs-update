@@ -577,7 +577,7 @@ Every tracked package with a GitHub, GitLab, SourceHut or PyPI upstream (`SCANNA
 - **When**: a package is due when it was never scanned, its version changed, or the last scan is older than 24h (`ScanOptions::max_age`; `--force` rescans everything). Scans run from `ekapkgs-update cve-scan [--repo] [attrs…]`, at the end of `run` (repo `''`) and after every watch poll cycle (cheap when nothing is due). `--skip-cve` on `run`/`watch` disables both this and the PR-body CVE section.
 - Directory-listing upstreams (GNU FTP, SourceForge) have no OSV package identity and are not scanned.
 
-The dashboard's packages page shows a "Packages with high-severity CVEs" table (`/api/packages` → `high_severity`, following the page filters, top 50), and the package page a "Known vulnerabilities" panel (`/api/packages/:attr` → `vulnerabilities`).
+The dashboard's CVEs tab (`/cves`, `Page/Cves.elm`; `/api/cves?q=&repo=&severity=&page=`) lists packages with vulnerabilities at their current version at or above a minimum severity (`critical`, `high` (default), `medium`, `low`, `all`), most severe first and paginated, with per-severity counts (`severity_counts`) and scan coverage (`scan`). The package page has a "Known vulnerabilities" panel (`/api/packages/:attr` → `vulnerabilities`).
 
 ### Export (`commands/export.rs`)
 
