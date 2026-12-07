@@ -19,6 +19,7 @@ import Http
 import Json.Decode as D
 import Msg exposing (LiveState, Msg(..))
 import Page.Analytics
+import Page.Cves
 import Page.Dashboard
 import Page.Failures
 import Page.Package
@@ -65,6 +66,7 @@ type PageData
     | SessionsData Page.Sessions.Data
     | SessionData Page.Session.Data
     | FailuresData Page.Failures.Data
+    | CvesData Page.Cves.Data
     | WatchData Page.Watch.Data
     | AnalyticsData Page.Analytics.Data
 
@@ -137,6 +139,9 @@ decoderFor route =
 
         Route.Failures ->
             D.map FailuresData Page.Failures.decoder
+
+        Route.Cves ->
+            D.map CvesData Page.Cves.decoder
 
         Route.Watch ->
             D.map WatchData Page.Watch.decoder
@@ -304,6 +309,7 @@ view model =
                         , ( "/packages", "Packages", Route.Packages )
                         , ( "/sessions", "Sessions", Route.Sessions )
                         , ( "/failures", "Failures", Route.Failures )
+                        , ( "/cves", "CVEs", Route.Cves )
                         , ( "/watch", "Watch", Route.Watch )
                         , ( "/analytics", "Analytics", Route.Analytics )
                         ]
@@ -419,6 +425,9 @@ viewData ctx data =
 
         FailuresData d ->
             Page.Failures.view ctx d
+
+        CvesData d ->
+            Page.Cves.view ctx d
 
         WatchData d ->
             Page.Watch.view ctx d

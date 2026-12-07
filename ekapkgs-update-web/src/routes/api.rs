@@ -27,6 +27,7 @@ pub const PACKAGES_PER_PAGE: i64 = 50;
 pub const SESSIONS_PER_PAGE: i64 = 50;
 pub const FAILURES_PER_PAGE: i64 = 25;
 pub const CYCLES_PER_PAGE: i64 = 25;
+pub const CVES_PER_PAGE: i64 = 50;
 
 /// Window for the dashboard success rate (and its comparison window).
 pub const SUCCESS_WINDOW_DAYS: i64 = 30;
@@ -38,8 +39,6 @@ const RECENT_PRS: i64 = 8;
 const RUNNING_PHASES: i64 = 200;
 /// Phase rows fetched for a package's history.
 const HISTORY_PHASES: i64 = 400;
-/// Packages listed in the packages page's high-severity CVE table.
-const HIGH_SEVERITY_PACKAGES: i64 = 50;
 /// Failure logs on a package page.
 const PACKAGE_LOGS: i64 = 15;
 /// Failure logs on a session page.
@@ -157,8 +156,6 @@ pub async fn packages(
     let page = clamp_page(page(&params), total, limit);
     let rows = pkg_q::list(pool, &filter, sort, limit, (page - 1) * limit).await?;
     let counts = pkg_q::status_counts(pool, &filter).await?;
-    let vulnerable = pkg_q::high_severity(pool, &filter, HIGH_SEVERITY_PACKAGES).await?;
-    let vulnerable_total = pkg_q::high_severity_count(pool, &filter).await?;
     let all_total = pkg_q::status_counts(pool, &PackageFilter::default())
         .await?
         .total;
@@ -176,10 +173,37 @@ pub async fn packages(
         "status_counts": counts,
         "repos": pkg_q::repos(pool).await?,
         "upstream_types": pkg_q::upstream_types(pool).await?,
-        "high_severity": {
-            "packages": vulnerable,
-            "total": vulnerable_total,
-        },
+    })))
+}
+
+/// `GET /api/cves?q=&repo=&severity=&page=&limit=` — packages with known
+/// vulnerabilities at their current version (OSV.dev scans), at or above
+/// `severity` (`critical`, `high` (default), `medium`, `low`, `all`).
+/// `status=`/`upstream=` filter like `/api/packages`.
+pub async fn cves(
+    State(state): State<AppState>,
+    Query(params): Query<Params>,
+) -> ApiResult<Json<Value>> {
+    let pool = state.db.pool();
+    let filter = package_filter(&params);
+    let severity = param(&params, "severity")
+        .filter(|s| pkg_q::severity_min_rank(s).is_some())
+        .unwrap_or_else(|| pkg_q::DEFAULT_SEVERITY.to_owned());
+    let min_rank = pkg_q::severity_min_rank(&severity).unwrap_or_default();
+    let limit = limit(&params, CVES_PER_PAGE);
+    let total = pkg_q::vulnerable_count(pool, &filter, min_rank).await?;
+    let page = clamp_page(page(&params), total, limit);
+    let rows = pkg_q::vulnerable(pool, &filter, min_rank, limit, (page - 1) * limit).await?;
+    Ok(Json(json!({
+        "packages": rows,
+        "total": total,
+        "page": page,
+        "per_page": limit,
+        "severity": severity,
+        "severities": pkg_q::SEVERITY_LEVELS.iter().map(|(s, _)| *s).collect::<Vec<_>>(),
+        "severity_counts": pkg_q::severity_counts(pool, &filter).await?,
+        "scan": pkg_q::scan_state(pool, &filter).await?,
+        "repos": pkg_q::repos(pool).await?,
     })))
 }
 

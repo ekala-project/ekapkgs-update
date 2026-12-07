@@ -16,6 +16,7 @@ type Route
     | Sessions
     | Session String
     | Failures
+    | Cves
     | Watch
     | Analytics
     | NotFound
@@ -36,6 +37,7 @@ parser =
         , P.map Sessions (P.s "sessions")
         , P.map (decode >> Session) (P.s "sessions" </> P.string)
         , P.map Failures (P.s "failures")
+        , P.map Cves (P.s "cves")
         , P.map Watch (P.s "watch")
         , P.map Analytics (P.s "analytics")
         ]
@@ -71,6 +73,9 @@ apiUrl route rawQuery =
 
                 Failures ->
                     Just "/api/failures"
+
+                Cves ->
+                    Just "/api/cves"
 
                 Watch ->
                     Just "/api/watch"
