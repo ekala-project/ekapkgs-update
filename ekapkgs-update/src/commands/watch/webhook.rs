@@ -15,7 +15,8 @@
 //!   ([`Database::record_pr_closed`]).
 //!
 //! GitHub does not retry failed deliveries; the periodic head check catches
-//! up on anything missed.
+//! up on missed pushes and merges, the PR check ([`super::prs`]) on missed
+//! closures.
 
 use std::net::SocketAddr;
 use std::sync::Arc;

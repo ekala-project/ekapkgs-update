@@ -681,6 +681,13 @@ pub enum Commands {
         /// moved (e.g. a PR was merged) and re-index it. 0 disables.
         #[arg(long, default_value = "5", value_name = "MINUTES")]
         head_check_interval: u64,
+        /// How often, in minutes, to ask GitHub about the PRs still recorded
+        /// as open: a PR closed without merging has its proposal withdrawn
+        /// (as the webhook does), a merged one triggers the head check.
+        /// Catches closures without `--webhook-listen` or after a missed
+        /// delivery. 0 disables.
+        #[arg(long, default_value = "60", value_name = "MINUTES")]
+        pr_check_interval: u64,
         /// Serve the GitHub webhook endpoint (`POST /github/webhook`) on this
         /// address, e.g. 127.0.0.1:3041 behind a TLS-terminating proxy.
         /// Needs `github_app.webhook_secret_file` in the config file.
@@ -1372,6 +1379,7 @@ impl Commands {
                 poll_interval,
                 index_refresh_hours,
                 head_check_interval,
+                pr_check_interval,
                 webhook_listen,
                 upstream,
                 fork,
@@ -1428,6 +1436,7 @@ impl Commands {
                     run_audit: audit,
                     skip_security: no_security,
                 };
+                watch_config.pr_check_minutes = pr_check_interval;
                 watch_config.repos = config_file.repos;
                 if let Some(listen) = webhook_listen {
                     let secret = crate::github::auth::webhook_secret(&config_file.github_app)?

@@ -475,6 +475,41 @@ pub async fn get_pull_request(
         .with_context(|| format!("decode JSON from {url}"))
 }
 
+/// Whether a pull request is open, closed or merged (`GET /pulls/{n}`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct GithubPullRequestState {
+    /// `open` or `closed`.
+    pub state: String,
+    /// Closed by a merge.
+    #[serde(default)]
+    pub merged: bool,
+}
+
+/// Fetch the state of pull request `pr_number`. A non-success status is an
+/// [`HttpStatusError`] (with the rate-limit headers taken into account), so
+/// callers can tell a rate limit from a missing PR.
+pub async fn get_pull_request_state(
+    owner: &str,
+    repo: &str,
+    pr_number: i64,
+    token: &str,
+) -> anyhow::Result<GithubPullRequestState> {
+    let url = format!("https://api.github.com/repos/{owner}/{repo}/pulls/{pr_number}");
+    let client = crate::http::client();
+    let response = github_request_builder(&client, reqwest::Method::GET, &url, Some(token))
+        .send()
+        .await
+        .with_context(|| format!("GET {url}"))?;
+    if !response.status().is_success() {
+        let err = HttpStatusError::from_response("GitHub pull request lookup", &response);
+        return Err(anyhow::Error::new(err).context(format!("GET {url}")));
+    }
+    response
+        .json()
+        .await
+        .with_context(|| format!("decode JSON from {url}"))
+}
+
 /// List files changed by a pull request.
 pub async fn get_pull_request_files(
     owner: &str,

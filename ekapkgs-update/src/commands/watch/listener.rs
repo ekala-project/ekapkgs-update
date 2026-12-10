@@ -23,6 +23,9 @@
 //!    (e.g. a merged PR), see [`refresh`]. Poll cycles reload the sources
 //!    from the database, so they pick up re-indexed packages.
 //! 6. Repos are re-synced and re-indexed every `index_refresh_interval`.
+//! 7. Every `pr_check_interval`, a background task asks GitHub about the
+//!    PRs still recorded as open, withdrawing closed ones and announcing
+//!    merged ones to the head watcher, see [`prs`].
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
@@ -41,6 +44,7 @@ use super::feeds::{
     release_flagged_prerelease, releases_usable, update_version_for_entry,
     upstream_source_from_index,
 };
+use super::prs;
 use super::refresh::{self, index_config, index_repo_locked};
 use super::webhook::{self, WebhookState};
 use super::{ResolvedRepo, sync};
@@ -118,6 +122,7 @@ pub async fn run_watch_loop(
     poll_interval: Duration,
     index_refresh_interval: Duration,
     head_check_interval: Option<Duration>,
+    pr_check_interval: Option<Duration>,
     webhook: Option<super::WebhookListen>,
     session_config: serde_json::Value,
     shutdown: impl Future<Output = &'static str> + Send + 'static,
@@ -148,14 +153,37 @@ pub async fn run_watch_loop(
             humantime(interval)
         );
     }
-    // Webhook deliveries ask the head watcher to check a repo right away.
-    let (webhook_server, triggers) = match webhook {
-        Some(webhook) => {
-            let (tx, rx) = mpsc::unbounded_channel();
+    // Webhook deliveries and merged PRs found by the PR check ask the head
+    // watcher to check a repo right away.
+    let pr_check_interval = pr_check_interval.map(|i| i.max(MIN_INTERVAL));
+    let (trigger_tx, triggers) = if webhook.is_some() || pr_check_interval.is_some() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
+    let webhook_server = match (webhook, trigger_tx.clone()) {
+        (Some(webhook), Some(tx)) => {
             let state = WebhookState::new(webhook.secret, db.clone(), Arc::clone(&repos), tx);
-            (Some(webhook::serve(webhook.listen, state).await?), Some(rx))
+            Some(webhook::serve(webhook.listen, state).await?)
         },
-        None => (None, None),
+        _ => None,
+    };
+    let pr_checker = match (pr_check_interval, trigger_tx) {
+        (Some(interval), Some(tx)) => {
+            info!(
+                "Checking open PRs for closures and merges every {}",
+                humantime(interval)
+            );
+            Some(tokio::spawn(prs::watch_prs(
+                Arc::clone(&repos),
+                db.clone(),
+                interval,
+                tx,
+                prs::github_fetcher(),
+            )))
+        },
+        _ => None,
     };
     let head_watcher = (head_check_interval.is_some() || triggers.is_some()).then(|| {
         tokio::spawn(refresh::watch_heads(
@@ -233,7 +261,10 @@ pub async fn run_watch_loop(
         }
     }
 
-    for task in [head_watcher, webhook_server].into_iter().flatten() {
+    for task in [head_watcher, webhook_server, pr_checker]
+        .into_iter()
+        .flatten()
+    {
         task.abort();
     }
     info!("Watch service stopped");

@@ -167,6 +167,7 @@ let
       --poll-interval ${toString cfg.watch.pollIntervalMinutes} \
       --index-refresh-hours ${toString cfg.watch.indexRefreshHours} \
       --head-check-interval ${toString cfg.watch.headCheckMinutes} \
+      --pr-check-interval ${toString cfg.watch.prCheckMinutes} \
       ${lib.optionalString cfg.watch.webhook.enable "--webhook-listen ${cfg.watch.webhook.host}:${toString cfg.watch.webhook.port}"} \
       ${
         lib.optionalString (
@@ -705,6 +706,21 @@ in
           a PR was merged. A repository that moved is synced and re-indexed,
           so merged updates show up as current without waiting for
           {option}`indexRefreshHours`. `0` disables the check.
+        '';
+      };
+
+      prCheckMinutes = lib.mkOption {
+        type = lib.types.ints.unsigned;
+        default = 60;
+        example = 30;
+        description = ''
+          How often (in minutes) to ask the GitHub API about the pull requests
+          watch still records as open. A PR closed without merging has its
+          proposal withdrawn (the version is retried after the failure
+          backoff, a newer release is proposed at once); a merged one triggers
+          the head check. This covers closures without {option}`webhook.enable`
+          or after a missed delivery. At most 200 requests per check. `0`
+          disables it.
         '';
       };
 

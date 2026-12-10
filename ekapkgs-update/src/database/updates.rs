@@ -772,6 +772,24 @@ impl Database {
         Ok(withdrawn)
     }
 
+    /// The numbers of `repo_name`'s PRs still recorded as open (`pr_url` and
+    /// `proposed_version` both set), each once: a group PR is shared by its
+    /// members. Rows without a `pr_number` are left out.
+    pub async fn open_pr_numbers(&self, repo_name: &str) -> Result<Vec<i64>> {
+        sqlx::query_scalar(
+            r#"
+            SELECT DISTINCT pr_number FROM updates
+            WHERE repo_name = ? AND pr_number IS NOT NULL
+              AND pr_url IS NOT NULL AND proposed_version IS NOT NULL
+            ORDER BY pr_number
+            "#,
+        )
+        .bind(repo_name)
+        .fetch_all(&self.pool)
+        .await
+        .context("list open PRs")
+    }
+
     /// Record PR information for a successful update
     pub async fn record_pr_info(
         &self,
