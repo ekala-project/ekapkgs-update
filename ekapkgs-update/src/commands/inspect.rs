@@ -28,6 +28,9 @@ pub async fn inspect(
     let repo_name = repo
         .as_deref()
         .map(crate::commands::run::preservation::repo_from_label);
+    for (repo, root) in db.group_of(repo_name, &identifier).await? {
+        println!("{}", group_note(&repo, &root));
+    }
     let phases = db.get_phases_by_attr(repo_name, &identifier).await?;
 
     if phases.is_empty() {
@@ -197,6 +200,14 @@ pub async fn inspect(
     Ok(())
 }
 
+/// The line pointing at a package's update group.
+fn group_note(repo_name: &str, root: &str) -> String {
+    let label = crate::commands::run::preservation::repo_label(repo_name);
+    format!(
+        "Update group: {root} (repo {label}); see `ekapkgs-update groups --repo {label} {root}`"
+    )
+}
+
 /// List artifacts in a directory with sizes
 async fn list_artifacts(base_path: &PathBuf) -> anyhow::Result<()> {
     let mut entries = fs::read_dir(base_path).await?;
@@ -224,5 +235,28 @@ fn format_size(bytes: u64) -> String {
         format!("{:.1} KB", bytes as f64 / 1024.0)
     } else {
         format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn group_note_names_the_root_and_the_command() {
+        for (repo, expected) in [
+            (
+                "",
+                "Update group: aws-crt-cpp (repo default); \
+                 see `ekapkgs-update groups --repo default aws-crt-cpp`",
+            ),
+            (
+                "core",
+                "Update group: aws-crt-cpp (repo core); \
+                 see `ekapkgs-update groups --repo core aws-crt-cpp`",
+            ),
+        ] {
+            assert_eq!(group_note(repo, "aws-crt-cpp"), expected);
+        }
     }
 }

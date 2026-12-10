@@ -52,6 +52,7 @@ use std::str::FromStr;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
+pub use groups::GroupedPackage;
 #[allow(unused_imports)] // Some re-exports are only used by ekapkgs-update-web / tests
 pub use sessions::{PhaseRecord, SessionCounter, SessionMode, SessionStatus, UpdateSession};
 use sqlx::Row;
