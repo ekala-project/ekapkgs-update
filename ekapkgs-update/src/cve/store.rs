@@ -8,6 +8,7 @@ use chrono::Utc;
 use sqlx::{FromRow, SqlitePool};
 
 use super::scan::{MergedVuln, SCANNABLE_UPSTREAMS, ScanTarget, VulnInfo, VulnSeverity};
+use crate::vcs_sources::compare_version_components;
 
 /// Packages due for a scan: never scanned, scanned before `stale_before`
 /// (RFC 3339), or scanned at another version. `force` selects every
@@ -234,6 +235,115 @@ pub async fn high_severity_packages(
     .context("select packages with high-severity vulnerabilities")
 }
 
+/// A known vulnerability at a package's current version that its newer
+/// upstream release does not have (`fixed_in_latest`), from the last scan.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SecurityFix {
+    pub vuln_id: String,
+    pub severity: VulnSeverity,
+    pub cvss_score: Option<f64>,
+    pub summary: Option<String>,
+    /// The scanned version (the package's `current_version`).
+    pub version: String,
+    /// The newer version the scan compared against.
+    pub latest_version: Option<String>,
+}
+
+impl SecurityFix {
+    /// Whether updating `current` to `target` fixes it, as far as the scan
+    /// knows: the scan was of `current`, and `target` is the version it
+    /// compared against or a newer one. A scan of another version, or a
+    /// target older than the scanned release (a `minor` strategy proposing
+    /// a lower version than the newest one), proves nothing.
+    pub fn fixed_by(&self, current: &str, target: &str) -> bool {
+        self.version == current
+            && self.latest_version.as_deref().is_some_and(|latest| {
+                target == latest || compare_version_components(target, latest).is_ge()
+            })
+    }
+}
+
+#[derive(FromRow)]
+struct SecurityFixRow {
+    vuln_id: String,
+    severity: String,
+    cvss_score: Option<f64>,
+    summary: Option<String>,
+    version: String,
+    latest_version: Option<String>,
+}
+
+/// Vulnerabilities of `attr`'s current version that its newer upstream
+/// release fixes (`fixed_in_latest`), most severe first. Rows of another
+/// version (scanned before the package was updated) are left out.
+pub async fn security_fixes(pool: &SqlitePool, repo: &str, attr: &str) -> Result<Vec<SecurityFix>> {
+    let rows: Vec<SecurityFixRow> = sqlx::query_as(
+        "SELECT v.vuln_id, v.severity, v.cvss_score, v.summary, v.version, v.latest_version \
+         FROM package_vulnerabilities v JOIN updates u \
+           ON u.repo_name = v.repo_name AND u.attr_path = v.attr_path \
+          AND u.current_version = v.version \
+         WHERE v.repo_name = ?1 AND v.attr_path = ?2 AND v.fixed_in_latest = 1",
+    )
+    .bind(repo)
+    .bind(attr)
+    .fetch_all(pool)
+    .await
+    .with_context(|| format!("select security fixes of {attr}"))?;
+    let mut fixes: Vec<SecurityFix> = rows
+        .into_iter()
+        .map(|r| SecurityFix {
+            vuln_id: r.vuln_id,
+            severity: VulnSeverity::parse(&r.severity),
+            cvss_score: r.cvss_score,
+            summary: r.summary,
+            version: r.version,
+            latest_version: r.latest_version,
+        })
+        .collect();
+    fixes.sort_by(|a, b| {
+        b.severity
+            .cmp(&a.severity)
+            .then(
+                b.cvss_score
+                    .unwrap_or(-1.0)
+                    .total_cmp(&a.cvss_score.unwrap_or(-1.0)),
+            )
+            .then_with(|| a.vuln_id.cmp(&b.vuln_id))
+    });
+    Ok(fixes)
+}
+
+/// The [`security_fixes`] that updating `attr` from `current` to `target`
+/// fixes ([`SecurityFix::fixed_by`]).
+pub async fn security_fixes_for_update(
+    pool: &SqlitePool,
+    repo: &str,
+    attr: &str,
+    current: &str,
+    target: &str,
+) -> Result<Vec<SecurityFix>> {
+    let mut fixes = security_fixes(pool, repo, attr).await?;
+    fixes.retain(|f| f.fixed_by(current, target));
+    Ok(fixes)
+}
+
+/// The most severe of `fixes`.
+pub fn max_severity(fixes: &[SecurityFix]) -> Option<VulnSeverity> {
+    fixes.iter().map(|f| f.severity).max()
+}
+
+/// `CVE-1 (critical, 9.8), GHSA-x (high)`: the fixes, for a PR body.
+pub fn fixes_list(fixes: &[SecurityFix]) -> String {
+    fixes
+        .iter()
+        .map(|f| match f.cvss_score {
+            Some(score) => format!("{} ({}, {score:.1})", f.vuln_id, f.severity.as_str()),
+            None => format!("{} ({})", f.vuln_id, f.severity.as_str()),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -376,6 +486,102 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn security_fixes_lists_fixed_current_rows() {
+        let pool = setup().await;
+        let past = (Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+        let curl = due_targets(&pool, None, &past, false)
+            .await
+            .unwrap()
+            .remove(0);
+        let mut critical = merged("CVE-1", VulnSeverity::Critical, Some(true));
+        critical.cvss_score = Some(9.8);
+        let mut unscored = merged("CVE-4", VulnSeverity::High, Some(true));
+        unscored.cvss_score = None;
+        record_scan(
+            &pool,
+            &curl,
+            &[
+                merged("CVE-2", VulnSeverity::High, Some(false)),
+                merged("CVE-3", VulnSeverity::Medium, Some(true)),
+                unscored,
+                critical,
+            ],
+            "2026-11-01T00:00:00+00:00",
+        )
+        .await
+        .unwrap();
+
+        let fixes = security_fixes(&pool, "", "curl").await.unwrap();
+        let ids: Vec<&str> = fixes.iter().map(|f| f.vuln_id.as_str()).collect();
+        assert_eq!(ids, ["CVE-1", "CVE-4", "CVE-3"]);
+        assert_eq!(max_severity(&fixes), Some(VulnSeverity::Critical));
+        assert_eq!(
+            fixes_list(&fixes),
+            "CVE-1 (critical, 9.8), CVE-4 (high), CVE-3 (medium, 7.5)"
+        );
+        assert_eq!(fixes[0].latest_version.as_deref(), Some("8.5.0"));
+
+        // Only for the scanned current version and a target at or past the
+        // scanned latest one.
+        let count = |current: &'static str, target: &'static str| {
+            let pool = pool.clone();
+            async move {
+                security_fixes_for_update(&pool, "", "curl", current, target)
+                    .await
+                    .unwrap()
+                    .len()
+            }
+        };
+        assert_eq!(count("8.4.0", "8.5.0").await, 3);
+        assert_eq!(count("8.4.0", "8.6.1").await, 3);
+        assert_eq!(count("8.4.0", "8.4.1").await, 0);
+        assert_eq!(count("8.3.0", "8.5.0").await, 0);
+
+        // Other repos and packages have none.
+        assert!(
+            security_fixes(&pool, "other", "curl")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(security_fixes(&pool, "", "hello").await.unwrap().is_empty());
+
+        // Stale once the package moved on.
+        sqlx::query("UPDATE updates SET current_version = '8.5.0' WHERE attr_path = 'curl'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(security_fixes(&pool, "", "curl").await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn fixed_by_cases() {
+        let fix = |version: &str, latest: Option<&str>| SecurityFix {
+            vuln_id: "CVE-1".to_owned(),
+            severity: VulnSeverity::High,
+            cvss_score: None,
+            summary: None,
+            version: version.to_owned(),
+            latest_version: latest.map(str::to_owned),
+        };
+        for (version, latest, current, target, expected) in [
+            ("1.0", Some("1.2"), "1.0", "1.2", true),
+            ("1.0", Some("1.2"), "1.0", "1.3", true),
+            ("1.0", Some("1.2"), "1.0", "1.2.0", true),
+            ("1.0", Some("1.2"), "1.0", "1.1", false),
+            ("1.0", Some("1.2"), "1.0", "1.2rc1", false),
+            ("1.0", Some("1.2"), "0.9", "1.2", false),
+            ("1.0", None, "1.0", "1.2", false),
+        ] {
+            assert_eq!(
+                fix(version, latest).fixed_by(current, target),
+                expected,
+                "{version} -> {latest:?}: {current} -> {target}"
+            );
+        }
     }
 
     #[tokio::test]

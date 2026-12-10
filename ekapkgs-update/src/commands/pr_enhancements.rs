@@ -9,6 +9,9 @@ use std::path::Path;
 
 use serde::Serialize;
 
+use crate::cve::scan::VulnSeverity;
+use crate::cve::store::SecurityFix;
+
 /// Configuration for optional PR enhancements.
 ///
 /// Naming convention: positive flags are `true` to enable a feature
@@ -45,9 +48,108 @@ pub struct PrEnhancementsConfig {
 
     /// Whether to skip security checks during audits
     pub skip_security: bool,
+
+    /// GitHub label added to PRs whose new version fixes known
+    /// vulnerabilities (`--security-label`); `None` adds none.
+    pub security_label: Option<String>,
+
+    /// Failed updates fixing a vulnerability at least this severe back off
+    /// for at most a day (`--security-min-severity`; applied to the
+    /// [`crate::database::Database`] handle of `run`/`watch`).
+    pub security_min_severity: Option<VulnSeverity>,
+}
+
+/// `--security-min-severity`: a [`VulnSeverity`] name, or `off`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SecurityThreshold(pub Option<VulnSeverity>);
+
+impl std::str::FromStr for SecurityThreshold {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" => Ok(Self(None)),
+            "critical" => Ok(Self(Some(VulnSeverity::Critical))),
+            "high" => Ok(Self(Some(VulnSeverity::High))),
+            "medium" => Ok(Self(Some(VulnSeverity::Medium))),
+            "low" => Ok(Self(Some(VulnSeverity::Low))),
+            "unknown" | "any" => Ok(Self(Some(VulnSeverity::Unknown))),
+            other => Err(format!(
+                "unknown severity '{other}' (expected critical, high, medium, low, unknown or off)"
+            )),
+        }
+    }
+}
+
+/// `--security-label`: an empty value turns labelling off.
+pub fn security_label(label: &str) -> Option<String> {
+    let label = label.trim();
+    (!label.is_empty()).then(|| label.to_owned())
+}
+
+/// The PR body line naming the vulnerabilities an update fixes (empty
+/// without any).
+pub fn security_fixes_line(fixes: &[SecurityFix]) -> String {
+    if fixes.is_empty() {
+        return String::new();
+    }
+    format!(
+        "\n\n**Fixes known vulnerabilities:** {}",
+        crate::cve::store::fixes_list(fixes)
+    )
 }
 
 impl PrEnhancementsConfig {
+    /// Known vulnerabilities that updating `attr_path` from `current` to
+    /// `target` fixes, according to the last CVE scan (see
+    /// [`crate::cve::store::security_fixes`]). Empty with `--skip-cve` or
+    /// when the lookup fails (logged).
+    pub async fn security_fixes(
+        &self,
+        db: &crate::database::Database,
+        repo_name: &str,
+        attr_path: &str,
+        current: &str,
+        target: &str,
+    ) -> Vec<SecurityFix> {
+        if self.skip_cve_check {
+            return Vec::new();
+        }
+        match crate::cve::store::security_fixes_for_update(
+            db.pool(),
+            repo_name,
+            attr_path,
+            current,
+            target,
+        )
+        .await
+        {
+            Ok(fixes) => fixes,
+            Err(e) => {
+                tracing::warn!("{}: security fix lookup failed: {:#}", attr_path, e);
+                Vec::new()
+            },
+        }
+    }
+
+    /// Add the security label to PR `number` when it fixes vulnerabilities.
+    /// Best effort: a failure is logged.
+    pub async fn label_security_pr(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: i64,
+        fixes: bool,
+        token: &str,
+    ) {
+        let Some(label) = self.security_label.as_deref().filter(|_| fixes) else {
+            return;
+        };
+        match crate::github::add_labels(owner, repo, number, &[label], token).await {
+            Ok(()) => tracing::info!("Labelled PR #{} '{}'", number, label),
+            Err(e) => tracing::warn!("Failed to label PR #{} '{}': {:#}", number, label, e),
+        }
+    }
     /// Whether any rebuild-count threshold should cause this update to be
     /// skipped.
     pub fn should_skip_for_rebuilds(&self, rebuild_count: usize) -> bool {
@@ -383,5 +485,54 @@ impl PrEnhancementsConfig {
 
         info!("Directory diff completed successfully");
         Ok(Some(markdown))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn security_threshold_parses() {
+        for (input, expected) in [
+            ("high", Ok(Some(VulnSeverity::High))),
+            ("Critical", Ok(Some(VulnSeverity::Critical))),
+            ("medium", Ok(Some(VulnSeverity::Medium))),
+            ("low", Ok(Some(VulnSeverity::Low))),
+            ("unknown", Ok(Some(VulnSeverity::Unknown))),
+            ("off", Ok(None)),
+            ("none", Ok(None)),
+            ("severe", Err(())),
+        ] {
+            assert_eq!(
+                input
+                    .parse::<SecurityThreshold>()
+                    .map(|t| t.0)
+                    .map_err(|_| ()),
+                expected,
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn security_label_and_fixes_line() {
+        assert_eq!(security_label("security"), Some("security".to_owned()));
+        assert_eq!(security_label(" "), None);
+        assert_eq!(security_label(""), None);
+
+        assert_eq!(security_fixes_line(&[]), "");
+        let fix = SecurityFix {
+            vuln_id: "CVE-2026-1".to_owned(),
+            severity: VulnSeverity::Critical,
+            cvss_score: Some(9.81),
+            summary: None,
+            version: "1.0".to_owned(),
+            latest_version: Some("1.1".to_owned()),
+        };
+        assert_eq!(
+            security_fixes_line(&[fix]),
+            "\n\n**Fixes known vulnerabilities:** CVE-2026-1 (critical, 9.8)"
+        );
     }
 }

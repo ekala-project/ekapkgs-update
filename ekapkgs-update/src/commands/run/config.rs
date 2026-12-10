@@ -171,6 +171,8 @@ impl RunConfig {
                 cachix_cache,
                 run_audit: audit,
                 skip_security: no_security,
+                security_label: None,
+                security_min_severity: crate::database::DEFAULT_SECURITY_MIN_SEVERITY,
             },
             interactive,
             preserve_failures,
@@ -247,7 +249,8 @@ impl RunConfig {
         let expanded_db_path = shellexpand::tilde(&database_path).to_string();
 
         // Initialize database
-        let db = Database::new(&expanded_db_path).await?;
+        let mut db = Database::new(&expanded_db_path).await?;
+        db.set_security_min_severity(pr_enhancements.security_min_severity);
         info!("Database initialized at: {}", expanded_db_path);
 
         // Close `run` sessions left `running` by a process that is gone
@@ -360,7 +363,8 @@ impl RunConfig {
                     }
                 }
             }
-            for job in grouper_groups.finish(&db_grouper, "", held).await {
+            let jobs = grouper_groups.finish(&db_grouper, "", held).await;
+            for job in super::grouping::security_first(&db_grouper, jobs).await {
                 if job_tx.send(job).is_err() {
                     break;
                 }
@@ -478,6 +482,12 @@ impl RunConfig {
                 signal = shutdown_signal() => {
                     tracing::warn!("Received {}, skipping the CVE scan", signal);
                 },
+            }
+            // Failures recorded before the scan found what they would fix.
+            match db.apply_security_backoff(Some("")).await {
+                Ok(0) => {},
+                Ok(n) => info!("Shortened the failure backoff of {} security fix(es)", n),
+                Err(e) => tracing::warn!("Failed to apply the security backoff: {:#}", e),
             }
         }
 

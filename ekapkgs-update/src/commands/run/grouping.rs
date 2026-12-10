@@ -11,6 +11,7 @@ use std::sync::Mutex;
 use tracing::{debug, info, warn};
 
 use super::types::{GroupRequest, UpdateJob, UpdateRequest};
+use crate::cve::scan::VulnSeverity;
 use crate::database::Database;
 use crate::groups::{resolve_parent, resolve_roots};
 
@@ -318,6 +319,38 @@ impl RunGroups {
     }
 }
 
+/// `jobs` with those fixing the most severe known vulnerabilities (from the
+/// last CVE scan) first; the order is kept otherwise. `run` dispatches its
+/// held group jobs this way once the checker finished.
+pub(super) async fn security_first(db: &Database, jobs: Vec<UpdateJob>) -> Vec<UpdateJob> {
+    let mut keyed = Vec::with_capacity(jobs.len());
+    for job in jobs {
+        let mut severity = None;
+        for req in job.requests() {
+            match crate::cve::store::security_fixes_for_update(
+                db.pool(),
+                req.repo(),
+                &req.attr_path,
+                &req.current_version,
+                &req.new_version,
+            )
+            .await
+            {
+                Ok(fixes) => severity = severity.max(crate::cve::store::max_severity(&fixes)),
+                Err(e) => debug!("{}: security fix lookup failed: {e:#}", req.attr_path),
+            }
+        }
+        keyed.push((severity, job));
+    }
+    order_by_severity(keyed)
+}
+
+/// Most severe first, stable among equals (`None`, fixing nothing, last).
+fn order_by_severity<T>(mut keyed: Vec<(Option<VulnSeverity>, T)>) -> Vec<T> {
+    keyed.sort_by_key(|(severity, _)| std::cmp::Reverse(*severity));
+    keyed.into_iter().map(|(_, job)| job).collect()
+}
+
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -331,6 +364,20 @@ mod tests {
         let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
         sqlx::migrate!("./migrations").run(&pool).await.unwrap();
         Database::from(pool)
+    }
+
+    #[test]
+    fn security_fixes_go_first_in_stable_order() {
+        use VulnSeverity::{Critical, High, Low};
+        let ordered = order_by_severity(vec![
+            (None, "a"),
+            (Some(Low), "b"),
+            (Some(Critical), "c"),
+            (None, "d"),
+            (Some(High), "e"),
+            (Some(Critical), "f"),
+        ]);
+        assert_eq!(ordered, ["c", "f", "e", "b", "a", "d"]);
     }
 
     #[tokio::test]

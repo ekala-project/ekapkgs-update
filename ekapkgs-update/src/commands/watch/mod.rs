@@ -232,7 +232,8 @@ impl WatchConfig {
             (self.pr_check_minutes > 0).then(|| Duration::from_secs(self.pr_check_minutes * 60));
 
         let expanded_db = shellexpand::tilde(&self.database_path).to_string();
-        let db = crate::database::Database::new(&expanded_db).await?;
+        let mut db = crate::database::Database::new(&expanded_db).await?;
+        db.set_security_min_severity(self.pr_enhancements.security_min_severity);
         info!("Database: {}", expanded_db);
 
         if self.claude_fix {

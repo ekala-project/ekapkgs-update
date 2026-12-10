@@ -277,6 +277,12 @@ async fn scan_vulnerabilities(db: &Database) {
     if let Err(e) = crate::cve::scan::scan_due(db.pool(), &options).await {
         warn!("CVE scan failed: {:#}", e);
     }
+    // Failures recorded before the scan found what they would fix.
+    match db.apply_security_backoff(None).await {
+        Ok(0) => {},
+        Ok(n) => info!("Shortened the failure backoff of {} security fix(es)", n),
+        Err(e) => warn!("Failed to apply the security backoff: {:#}", e),
+    }
 }
 
 /// When each repo's index is due next.

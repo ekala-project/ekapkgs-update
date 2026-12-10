@@ -1609,6 +1609,17 @@ async fn create_pr_for_update(
 ) -> anyhow::Result<ProposedPr> {
     let github_token = crate::github::auth::token_for(&config.owner, &config.repo).await?;
 
+    // Known vulnerabilities this version fixes (from the last CVE scan): a
+    // summary line in the body and the security label, on every PR path.
+    let security_fixes = pr_enhancements
+        .security_fixes(db, repo_name, attr_path, old_version, new_version)
+        .await;
+    let (owner, repo, token): (&str, &str, &str) = (&config.owner, &config.repo, &github_token);
+    let fixes_vulnerabilities = !security_fixes.is_empty();
+    let label = move |number: i64| {
+        pr_enhancements.label_security_pr(owner, repo, number, fixes_vulnerabilities, token)
+    };
+
     // A branch pushed to a fork must be addressed as `<fork-owner>:<branch>`.
     let branch_name = crate::git::update_branch_name(attr_path, new_version);
     let push_repo = match crate::git::remote_github_repo(worktree_path, fork).await {
@@ -1643,6 +1654,7 @@ async fn create_pr_for_update(
                 "{}: PR #{} from {} is already open, reusing it",
                 attr_path, existing.number, branch_name
             );
+            label(existing.number).await;
             return Ok((existing.html_url, existing.number).into());
         },
         Ok(None) => {},
@@ -1669,6 +1681,8 @@ async fn create_pr_for_update(
         let version = crate::github::existing_prs::proposed_version(&pr.title, attr_path)
             .filter(|v| *v != new_version)
             .map(str::to_owned);
+        // It proposes this version or a newer one, so it fixes them too.
+        label(pr.number).await;
         return Ok(ProposedPr {
             url: pr.html_url.clone(),
             number: pr.number,
@@ -1771,7 +1785,8 @@ async fn create_pr_for_update(
     let title = crate::git::update_title(attr_path, old_version, new_version);
     let mut body = format!(
         "## Summary\n\nThis PR updates `{attr_path}` from version {old_version} to \
-         {new_version}.\n\n## Changes\n\n- Updated package version\n- Updated source hash"
+         {new_version}.{}\n\n## Changes\n\n- Updated package version\n- Updated source hash",
+        super::super::pr_enhancements::security_fixes_line(&security_fixes)
     );
     for component in components {
         body.push_str(&format!(
@@ -1846,6 +1861,7 @@ async fn create_pr_for_update(
             "{}: updated PR #{} ({}) to {}",
             attr_path, pr.number, reuse.pr.title, new_version
         );
+        label(pr.number).await;
         return Ok((pr.html_url, pr.number).into());
     }
 
@@ -1861,6 +1877,7 @@ async fn create_pr_for_update(
         draft,
     )
     .await?;
+    label(pr.number).await;
 
     // The caller records the PR (`Attempt::record_pr_outcome`).
     Ok((pr.html_url, pr.number).into())

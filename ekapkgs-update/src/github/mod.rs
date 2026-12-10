@@ -444,6 +444,33 @@ pub async fn update_pull_request(
         .with_context(|| format!("decode JSON from {url}"))
 }
 
+/// Add `labels` to a pull request (the issues labels API; labels it
+/// already has are kept, and GitHub creates missing labels).
+pub async fn add_labels(
+    owner: &str,
+    repo: &str,
+    pr_number: i64,
+    labels: &[&str],
+    token: &str,
+) -> anyhow::Result<()> {
+    let url = format!("https://api.github.com/repos/{owner}/{repo}/issues/{pr_number}/labels");
+    let client = crate::http::client();
+    let response = github_request_builder(&client, reqwest::Method::POST, &url, Some(token))
+        .json(&serde_json::json!({ "labels": labels }))
+        .send()
+        .await
+        .with_context(|| format!("POST {url}"))?;
+    if !response.status().is_success() {
+        let status = response.status();
+        let body = response
+            .text()
+            .await
+            .with_context(|| format!("read error body from {url}"))?;
+        anyhow::bail!("GitHub label request failed with status {status}: {body}");
+    }
+    Ok(())
+}
+
 /// Fetch details for a single pull request.
 pub async fn get_pull_request(
     owner: &str,
