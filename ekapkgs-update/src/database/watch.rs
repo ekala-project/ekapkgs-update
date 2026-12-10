@@ -135,6 +135,41 @@ pub struct SourcePollState {
 /// `(upstream_type, upstream_key, instance)`, instance `''` when absent.
 pub type SourceKey = (String, String, String);
 
+/// An upstream source that needs attention ([`Database::problem_sources`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProblemSource {
+    pub upstream_type: String,
+    pub upstream_key: String,
+    /// `''` when not applicable.
+    pub instance: String,
+    pub health: SourceHealth,
+    /// New `owner/repo` of a `moved` source.
+    pub moved_to: Option<String>,
+    pub consecutive_failures: i64,
+    pub last_error: Option<String>,
+    pub last_polled_at: Option<DateTime<Utc>>,
+    /// Packages indexed against the source.
+    pub packages: Vec<SourcePackage>,
+}
+
+/// A package indexed against a [`ProblemSource`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourcePackage {
+    /// `''` for `run` / single-repo watch.
+    pub repo_name: String,
+    pub attr_path: String,
+    /// `meta.position` (`<file>:<line>`) from the index, when recorded.
+    pub position: Option<String>,
+}
+
+impl SourcePackage {
+    /// The package file from `position` (without the line number).
+    pub fn file(&self) -> Option<&str> {
+        let position = self.position.as_deref()?;
+        Some(position.rsplit_once(':').map_or(position, |(file, _)| file))
+    }
+}
+
 /// Kind of a `watch_cycles` row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WatchCycleKind {
@@ -601,6 +636,76 @@ impl Database {
                 )
             })
             .collect())
+    }
+
+    /// Upstream sources that need attention (`health` other than `ok`, or
+    /// failing polls), with the packages indexed against them: not found
+    /// first, then moved, then other failures, most failures first.
+    ///
+    /// `repo` limits the packages (and so the sources) to one repository;
+    /// `health` to one health value.
+    pub async fn problem_sources(
+        &self,
+        repo: Option<&str>,
+        health: Option<SourceHealth>,
+    ) -> Result<Vec<ProblemSource>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT s.upstream_type, s.upstream_key, s.instance, s.health, s.moved_to,
+                   s.consecutive_failures, s.last_error, s.last_polled_at,
+                   i.repo_name, i.attr_path, i.position
+            FROM upstream_sources s
+            LEFT JOIN upstream_index i
+              ON i.upstream_type = s.upstream_type
+             AND i.upstream_key = s.upstream_key
+             AND COALESCE(i.instance, '') = s.instance
+            WHERE (s.health <> 'ok' OR s.consecutive_failures > 0)
+              AND (?1 IS NULL OR s.health = ?1)
+              AND (?2 IS NULL OR i.repo_name = ?2)
+            ORDER BY CASE s.health WHEN 'not_found' THEN 0 WHEN 'moved' THEN 1 ELSE 2 END,
+                     s.consecutive_failures DESC, s.upstream_type, s.upstream_key, s.instance,
+                     i.repo_name, i.attr_path
+            "#,
+        )
+        .bind(health.map(SourceHealth::as_str))
+        .bind(repo)
+        .fetch_all(&self.pool)
+        .await
+        .context("read problem sources")?;
+
+        let mut sources: Vec<ProblemSource> = Vec::new();
+        for row in &rows {
+            let key: (String, String, String) = (
+                row.get("upstream_type"),
+                row.get("upstream_key"),
+                row.get("instance"),
+            );
+            let same = sources.last().is_some_and(|s| {
+                (&s.upstream_type, &s.upstream_key, &s.instance) == (&key.0, &key.1, &key.2)
+            });
+            if !same {
+                sources.push(ProblemSource {
+                    upstream_type: key.0,
+                    upstream_key: key.1,
+                    instance: key.2,
+                    health: SourceHealth::parse(row.get::<&str, _>("health")),
+                    moved_to: row.get("moved_to"),
+                    consecutive_failures: row.get("consecutive_failures"),
+                    last_error: row.get("last_error"),
+                    last_polled_at: parse_rfc3339(row.get("last_polled_at")),
+                    packages: Vec::new(),
+                });
+            }
+            if let Some(attr_path) = row.get::<Option<String>, _>("attr_path") {
+                let source = sources.last_mut().expect("pushed above");
+                source.packages.push(SourcePackage {
+                    repo_name: row.get("repo_name"),
+                    attr_path,
+                    position: row.get("position"),
+                });
+            }
+        }
+        Ok(sources)
     }
 
     /// Record the result of polling an upstream source.
@@ -1078,5 +1183,136 @@ mod tests {
             .unwrap();
         assert_eq!(state.health, SourceHealth::NotFound);
         assert!(state.last_polled_at.is_some());
+    }
+
+    fn index_entry(
+        attr: &str,
+        key: &str,
+        position: Option<&str>,
+    ) -> crate::database::NewUpstreamIndexEntry {
+        crate::database::NewUpstreamIndexEntry {
+            attr_path: attr.to_owned(),
+            pname: None,
+            upstream_type: "github".to_owned(),
+            upstream_key: key.to_owned(),
+            instance: None,
+            current_version: "1.0".to_owned(),
+            src_url: None,
+            drv_path: None,
+            policy: crate::vcs_sources::VersionPolicy::default(),
+            position: position.map(str::to_owned),
+        }
+    }
+
+    #[tokio::test]
+    async fn problem_sources_lists_packages_per_source() {
+        let db = setup_db().await;
+        db.replace_upstream_index(
+            "core",
+            &[
+                index_entry(
+                    "moved-a",
+                    "old/moved",
+                    Some("/r/core/pkgs/a/default.nix:12"),
+                ),
+                index_entry("moved-b", "old/moved", None),
+                index_entry("gone", "o/gone", Some("/r/core/pkgs/gone.nix:3")),
+                index_entry("fine", "o/fine", None),
+                index_entry("flaky", "o/flaky", None),
+            ],
+            true,
+            &[],
+        )
+        .await
+        .unwrap();
+        db.replace_upstream_index(
+            "extra",
+            &[index_entry("moved-c", "old/moved", None)],
+            true,
+            &[],
+        )
+        .await
+        .unwrap();
+        let ok = |moved_to| SourcePoll::Success {
+            latest_version: Some("1.0"),
+            latest_tag: Some("v1.0"),
+            release_count: 1,
+            moved_to,
+        };
+        db.record_source_poll("github", "old/moved", None, &ok(Some("new/moved")))
+            .await
+            .unwrap();
+        db.record_source_poll("github", "o/fine", None, &ok(None))
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            db.record_source_poll(
+                "github",
+                "o/gone",
+                None,
+                &SourcePoll::Failure {
+                    error: "HTTP 404 Not Found",
+                    health: SourceHealth::NotFound,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        db.record_source_poll(
+            "github",
+            "o/flaky",
+            None,
+            &SourcePoll::Failure {
+                error: "timeout",
+                health: SourceHealth::Error,
+            },
+        )
+        .await
+        .unwrap();
+
+        let all = db.problem_sources(None, None).await.unwrap();
+        let summary: Vec<(&str, SourceHealth, Vec<&str>)> = all
+            .iter()
+            .map(|s| {
+                (
+                    s.upstream_key.as_str(),
+                    s.health,
+                    s.packages.iter().map(|p| p.attr_path.as_str()).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("o/gone", SourceHealth::NotFound, vec!["gone"]),
+                (
+                    "old/moved",
+                    SourceHealth::Moved,
+                    vec!["moved-a", "moved-b", "moved-c"]
+                ),
+                ("o/flaky", SourceHealth::Error, vec!["flaky"]),
+            ]
+        );
+        assert_eq!(all[0].consecutive_failures, 2);
+        assert_eq!(all[0].last_error.as_deref(), Some("HTTP 404 Not Found"));
+        assert_eq!(all[0].packages[0].file(), Some("/r/core/pkgs/gone.nix"));
+        assert_eq!(all[1].moved_to.as_deref(), Some("new/moved"));
+        assert_eq!(all[1].packages[1].file(), None);
+
+        let moved = db
+            .problem_sources(Some("core"), Some(SourceHealth::Moved))
+            .await
+            .unwrap();
+        assert_eq!(moved.len(), 1);
+        let attrs: Vec<_> = moved[0].packages.iter().map(|p| &p.attr_path).collect();
+        assert_eq!(attrs, ["moved-a", "moved-b"]);
+        assert_eq!(moved[0].packages[0].repo_name, "core");
+
+        assert!(
+            db.problem_sources(Some("nope"), None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }

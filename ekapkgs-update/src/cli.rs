@@ -468,6 +468,34 @@ pub enum Commands {
         /// Only these attribute paths
         attr_paths: Vec<String>,
     },
+    /// List upstream sources watch found unhealthy (moved, not found,
+    /// failing) and the packages using them; `--fix` points packages of
+    /// moved GitHub repositories at the new location
+    Sources {
+        /// Path to SQLite database for tracking updates
+        #[arg(short, long, default_value = DEFAULT_DATABASE_PATH)]
+        database: String,
+        /// Only packages of this repository (a `[[repos]]` name, or
+        /// `default` for `run` / single-repo watch)
+        #[arg(long)]
+        repo: Option<String>,
+        /// Only sources with this health: moved, not_found or error
+        #[arg(long)]
+        health: Option<String>,
+        /// Rewrite the package files of moved GitHub sources (fetcher
+        /// owner/repo, `github-repo`, github.com URLs) in the repository's
+        /// checkout. Hashes are not refreshed.
+        #[arg(long)]
+        fix: bool,
+        /// With --fix: commit each rewritten package
+        /// (`<attr>: update source to <owner>/<repo>`)
+        #[arg(long)]
+        commit: bool,
+        /// Entry point of the `default` repository; its checkout is the git
+        /// repository containing it (`[[repos]]` use their `path`)
+        #[arg(short, long, default_value = "default.nix")]
+        file: String,
+    },
     /// Retry a failed update from preserved worktree
     Retry {
         /// Package attribute path to retry
@@ -1195,6 +1223,25 @@ impl Commands {
                 attr_paths,
             } => {
                 commands::cve_scan::cve_scan(database, repo, attr_paths, max_age_hours, force).await
+            },
+            Commands::Sources {
+                database,
+                repo,
+                health,
+                fix,
+                commit,
+                file,
+            } => {
+                commands::sources::sources(commands::sources::SourcesOptions {
+                    database,
+                    repo,
+                    health,
+                    fix,
+                    commit,
+                    file,
+                    repos: config_file.repos,
+                })
+                .await
             },
             Commands::Retry {
                 attr_path,

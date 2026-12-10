@@ -16,6 +16,7 @@ pub mod reset_failures;
 pub mod retry;
 pub mod review;
 pub mod run;
+pub mod sources;
 pub mod status;
 #[cfg(test)]
 mod tests_lint;

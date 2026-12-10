@@ -120,6 +120,7 @@ ekapkgs-update/                     # Main CLI crate
       lint.rs, tests_lint.rs        # `lint`: check .nix files (incl. `format`); exits non-zero on findings or file errors
       prune_maintainers.rs          # Remove deprecated maintainers and teams from .nix files
       cve_scan.rs                   # `cve-scan`: scan tracked packages for known vulnerabilities (OSV.dev)
+      sources.rs                    # `sources`: list problem upstream sources (moved/not found/failing) + `--fix` moved GitHub repos
     llm/                            # OpenAI-compatible LLM client (EKAPKGS_LLM_BASE_URL); types.rs = request/response types
     package/                        # PackageMetadata extraction via nix-instantiate
     vcs_sources/                    # UpstreamSource enum, SemverStrategy, Release matching (tests.rs)
@@ -132,7 +133,7 @@ ekapkgs-update/                     # Main CLI crate
     github/existing_prs.rs          # Pre-PR scan of the repo's open PRs by the PR author (`--pr-author`) for the same package
     pypi/sdist.rs                   # Pure sdist/wheel filename matching (PEP 503 names, wheel tags) used after PyPI version bumps
     rewrite/                        # Nix file rewriting (regex + rnix AST validation): attributes, rev_update, rev_fixup, patches,
-                                    #   maintainers, teams, variants, fetch_pypi, error.rs; table tests in tests_*.rs
+                                    #   maintainers, teams, variants, fetch_pypi, github_repo (moved repos), error.rs; table tests in tests_*.rs
     hash_discovery.rs               # Extract correct hash from nix-build stderr
     http.rs                         # Shared reqwest client with connect/request timeouts (API clients use `http::client()`, never `Client::new()`)
     nix/                            # Nix eval helpers, `iets eval-jobs` (run_eval.rs: --impure, --select/--apply, exit status; nix_eval_jobs.rs: its nix-eval-jobs-format JSON), eval_cache.rs, flake.rs (flake packages), rebuild_count.rs
@@ -279,7 +280,7 @@ Config: [[repos]] (name, upstream, entrypoint, select, eval_entrypoint, fork, pa
 
 **Feed poller** (`commands/watch/feeds.rs`): Uses RSS/Atom feeds for GitHub (`releases.atom`, then `tags.atom` for tags-only projects) and PyPI (cheaper than API), falls back to `UpstreamSource::fetch_all_releases()` for GitLab/SourceHut/DirectoryListing (GitHub and GitLab fall back from an empty or failed releases list to tags: `releases_or_tags`). `poll_source` takes the first feed with an entry some package of the source can use (`releases_usable`: passes its prerelease/regex filters and is its current version or a newer one its strategy accepts); otherwise it tries the next feed, then the API, and uses the first non-empty feed when the API fails or lists nothing (`poll_with`, testable without network). An API rate limit (429, or a 403 with `x-ratelimit-remaining: 0`/`retry-after`: `HttpStatusError::from_response`; a plain 403 is a permission error) trips the cycle's `ApiGate` for that platform (`api_platform`: GitHub, each GitLab instance, PyPI, …): later sources of that platform make no API requests (`ApiSkipped`: nothing recorded, they stay due). Feeds carry no prerelease/yanked flags, so before dispatching a feed release to a package that excludes prereleases, `observe` asks the platform once (`release_flagged_prerelease`: GitHub `releases/tags/<tag>` `prerelease`, PyPI `info.yanked`); a flagged release is marked as a prerelease and the target picked again (also keeping it out of the source's recorded latest). Only dispatch candidates are checked, and a failed check dispatches, except when the platform is rate limited: then the source is deferred (`PrereleaseCheckDeferred`, stays due). GitHub tags come from the `/releases/tag/<tag>` link, not the entry title (the title is the release name). `update_version_for_entry` applies the entry's stored `VersionPolicy`. GitHub's `releases.atom` also lists bare tags, so watch can dispatch a version whose release isn't published yet; `get_compatible_release` therefore looks an explicit target up among the tags (`fetch_tag_releases`, GitHub/GitLab) when the releases endpoint doesn't have it.
 
-**Source health** (`upstream_sources.health`, `SourceHealth`): `ok`, `error` (transient: network, rate limit, 5xx), `not_found` (a release endpoint returned 404/410 — `HttpStatusError::is_not_found`, found via `failure_health`: deleted, private, or a wrong owner/repo in the package) or `moved` (polled fine, but a GitHub feed redirected to another repo; `relocation` compares the final feed URL, and `moved_to` holds the new `owner/repo`). Only the feed shows the new name: the GitHub API redirects to `/repositories/<id>`. Release fetchers must return `HttpStatusError` (`from_response`, which reads the rate-limit headers) for non-success statuses, not a formatted `bail!`, or 404s are classified as transient. Sources no `upstream_index` row references any more are deleted when an index build prunes (`replace_upstream_index`), so corrected URL parses don't leave dead rows on the dashboard. The dashboard's watch page lists them as "Problem sources" (`problem_sources`).
+**Source health** (`upstream_sources.health`, `SourceHealth`): `ok`, `error` (transient: network, rate limit, 5xx), `not_found` (a release endpoint returned 404/410 — `HttpStatusError::is_not_found`, found via `failure_health`: deleted, private, or a wrong owner/repo in the package) or `moved` (polled fine, but a GitHub feed redirected to another repo; `relocation` compares the final feed URL, and `moved_to` holds the new `owner/repo`). Only the feed shows the new name: the GitHub API redirects to `/repositories/<id>`. Release fetchers must return `HttpStatusError` (`from_response`, which reads the rate-limit headers) for non-success statuses, not a formatted `bail!`, or 404s are classified as transient. Sources no `upstream_index` row references any more are deleted when an index build prunes (`replace_upstream_index`), so corrected URL parses don't leave dead rows on the dashboard. The dashboard's watch page lists them as "Problem sources" (`problem_sources`), and so does `ekapkgs-update sources` (see Problem Sources below).
 
 **Event loop** (`commands/watch/listener.rs`):
 
@@ -458,6 +459,18 @@ Projects push tags that are not releases: libunwind's `v1.10-branchpoint` anchor
 - a word of an entry of `passthru.ekapkgs-update.allowed-suffixes` (default `[ ]`; `"lts-lgpl"` allows `lts` and `lgpl`).
 
 The list is part of `VersionPolicy` (`allowed_suffixes`), which `get_compatible_release`, `find_best_release` and `Release::matches` take as a whole. It is read by `PackageMetadata::from_attr_path`, `INDEX_APPLY_EXPR` (a malformed value counts as none) and component specs, stored in `upstream_index.allowed_suffixes` (JSON array, NULL = none), and also applied by the mkManyVariants release scans. An explicit target version (`find_explicit_release`) is never filtered.
+
+### Problem Sources (`commands/sources.rs`, `rewrite/github_repo.rs`)
+
+`ekapkgs-update sources [--repo R] [--health moved|not_found|error]` lists the sources `Database::problem_sources` returns (health other than `ok` or failing polls; not found, then moved, then errors, most failures first) with `moved_to`, consecutive failures, last error and the packages indexed against them (`upstream_index` joined on type/key/instance), each with its file from `upstream_index.position` (`meta.position`, written by watch's index builds since `20261128_upstream_index_position.sql`; NULL until the next one).
+
+`--fix` takes only `moved` GitHub sources and rewrites each package's file with `rewrite::relocate_github_repo` (pure, table tests in `tests_github_repo.rs`; names compare case-insensitively):
+
+- the one attribute set binding `owner` and `repo` to the old literals (a fetcher); several such sets are refused, and so is a set binding one of them through an expression (`repo = pname;`) when no exact set exists;
+- `github-repo = "<old>";` bound exactly once;
+- every literal `http(s)://(www.)github.com/<old>` URL followed by `/`, `.git`, a quote, `#`, `?`, whitespace or the end (never `<old>-data`).
+
+Nothing to rewrite is `NotFound`, ambiguity `Structural`. The checkout is the `[[repos]]` `path` (evaluated against `eval_entrypoint`/`entrypoint`), or for the `default` repo the git repository containing `--file`. The package file is the indexed position when it lies inside the checkout, else `meta.position` evaluated now; files outside the checkout are refused. Several attrs sharing a file are rewritten once. Changes stay uncommitted unless `--commit`: one commit per package file (`<attr>: update source to <owner>/<repo>`, only that path; a file with uncommitted changes is refused). Hashes are not refreshed (GitHub usually serves the same archive under the new name); the summary says so.
 
 ### Explicit Upstream Source
 
