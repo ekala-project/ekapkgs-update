@@ -10,8 +10,8 @@ use sqlx::{QueryBuilder, Row, Sqlite};
 use tracing::{debug, info};
 
 use super::types::{
-    FailedUpdate, FailureResetFilter, PackageInfo, ResetFailure, UpdateLog, UpdateRecord,
-    UpdateStatus, summarize_error,
+    FailedUpdate, FailureResetFilter, PackageInfo, ResetFailure, ResetScope, UpdateLog,
+    UpdateRecord, UpdateStatus, summarize_error,
 };
 use super::{Database, FIRST_BACKOFF_DAYS, MAX_BACKOFF_DAYS, SECOND_BACKOFF_DAYS, parse_rfc3339};
 use crate::vcs_sources::compare_version_components;
@@ -1031,9 +1031,25 @@ fn like_substring(needle: &str) -> String {
     out
 }
 
-/// Append the `WHERE` clause selecting the failed rows `filter` matches.
+/// SQL predicate of a skipped row (built but not proposed). It is the row's
+/// latest hold: the next failure or success clears `skipped_version`.
+const SKIPPED_ROW: &str = "skipped_version IS NOT NULL";
+/// SQL predicate of a failed row. A `failed` row with a later skip counts as
+/// skipped, so the kinds never overlap.
+const FAILED_ROW: &str = "(status = 'failed' AND skipped_version IS NULL)";
+
+/// Append the `WHERE` clause selecting the rows `filter` matches.
 fn push_failure_filter(qb: &mut QueryBuilder<'_, Sqlite>, filter: &FailureResetFilter) {
-    qb.push(" WHERE status = 'failed'");
+    match filter.scope {
+        ResetScope::Failed => qb.push(" WHERE ").push(FAILED_ROW),
+        ResetScope::Skipped => qb.push(" WHERE ").push(SKIPPED_ROW),
+        ResetScope::FailedAndSkipped => qb
+            .push(" WHERE (")
+            .push(FAILED_ROW)
+            .push(" OR ")
+            .push(SKIPPED_ROW)
+            .push(")"),
+    };
     if let Some(repo) = &filter.repo_name {
         qb.push(" AND repo_name = ").push_bind(repo.clone());
     }
@@ -1065,7 +1081,13 @@ fn push_failure_filter(qb: &mut QueryBuilder<'_, Sqlite>, filter: &FailureResetF
     }
     if let Some(needle) = &filter.error_match {
         let pattern = like_substring(needle);
-        qb.push(" AND (last_error LIKE ")
+        // Skipped rows match their reason; failed rows their error summary
+        // or the full log of the last failure.
+        qb.push(" AND (CASE WHEN ")
+            .push(SKIPPED_ROW)
+            .push(" THEN skipped_reason LIKE ")
+            .push_bind(pattern.clone())
+            .push(" ESCAPE '\\' ELSE (last_error LIKE ")
             .push_bind(pattern.clone())
             .push(
                 " ESCAPE '\\' OR EXISTS (SELECT 1 FROM update_logs l \
@@ -1077,19 +1099,28 @@ fn push_failure_filter(qb: &mut QueryBuilder<'_, Sqlite>, filter: &FailureResetF
                    AND l.error_log LIKE ",
             )
             .push_bind(pattern)
-            .push(" ESCAPE '\\'))");
+            .push(" ESCAPE '\\')) END)");
     }
 }
 
 impl Database {
-    /// Clear the failure backoff of the `failed` rows `filter` matches, so the
-    /// next `run`/`watch` poll attempts them again.
+    /// Clear the backoff of the rows `filter` matches (failed, skipped or
+    /// both, [`ResetScope`]), so the next `run`/`watch` poll attempts them
+    /// again.
     ///
     /// For failures that were not the package's fault (a broken nix daemon,
     /// a full disk): `next_attempt` is cleared and `failure_count` reset, so
     /// they do not step up the backoff of a later genuine failure. `status`,
     /// `failed_version` and `last_error` are kept for the dashboard until the
-    /// retry overwrites them. With `dry_run`, nothing is changed.
+    /// retry overwrites them.
+    ///
+    /// For skipped updates (built, not proposed): `next_attempt` is cleared,
+    /// which releases the hold (`run` checks `next_attempt`, and watch's
+    /// `dispatch_decision` backs off a `skipped_version` only while it is in
+    /// the future). `skipped_version`/`skipped_reason` stay as history until
+    /// the retry overwrites them, like a failure's, and `failure_count` is
+    /// left alone: no failure is being forgiven. With `dry_run`, nothing is
+    /// changed.
     ///
     /// Returns the matched rows as they were before the reset.
     pub async fn reset_failures(
@@ -1101,7 +1132,8 @@ impl Database {
 
         let mut select = QueryBuilder::<Sqlite>::new(
             "SELECT repo_name, attr_path, failed_version, failure_count, last_error, \
-                    last_attempted, next_attempt FROM updates",
+                    last_attempted, next_attempt, skipped_version, skipped_reason \
+             FROM updates",
         );
         push_failure_filter(&mut select, filter);
         select.push(" ORDER BY repo_name, attr_path");
@@ -1109,7 +1141,7 @@ impl Database {
             .build()
             .fetch_all(&mut *tx)
             .await
-            .context("select failed updates to reset")?;
+            .context("select updates to reset")?;
 
         let matched = rows
             .iter()
@@ -1122,24 +1154,26 @@ impl Database {
                     last_error: row.try_get("last_error")?,
                     last_attempted: parse_rfc3339(row.try_get("last_attempted")?),
                     next_attempt: parse_rfc3339(row.try_get("next_attempt")?),
+                    skipped_version: row.try_get("skipped_version")?,
+                    skipped_reason: row.try_get("skipped_reason")?,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
 
         if !dry_run && !matched.is_empty() {
             let mut update = QueryBuilder::<Sqlite>::new(
-                "UPDATE updates SET next_attempt = NULL, failure_count = 0",
+                "UPDATE updates SET next_attempt = NULL, failure_count = CASE WHEN ",
             );
+            update
+                .push(SKIPPED_ROW)
+                .push(" THEN failure_count ELSE 0 END");
             push_failure_filter(&mut update, filter);
             let result = update
                 .build()
                 .execute(&mut *tx)
                 .await
                 .context("reset failure backoff")?;
-            info!(
-                "Reset failure backoff of {} packages",
-                result.rows_affected()
-            );
+            info!("Reset the backoff of {} packages", result.rows_affected());
         }
 
         tx.commit().await.context("commit reset_failures")?;
@@ -1640,6 +1674,145 @@ mod tests {
             ..FailureResetFilter::default()
         };
         assert_eq!(db.reset_failures(&past, true).await.unwrap().len(), 4);
+    }
+
+    /// Skipped updates (built, not proposed) are released by
+    /// `ResetScope::Skipped`/`FailedAndSkipped` only; the filters apply to
+    /// them too, `error_match` against `skipped_reason`.
+    #[tokio::test]
+    async fn reset_failures_releases_skipped_updates() {
+        let db = setup_db().await;
+        db.record_failed_update(&FailedUpdate {
+            repo_name: "",
+            attr_path: "broken",
+            old_version: Some("1.0"),
+            new_version: Some("1.1"),
+            error_log: "error: builder failed\n",
+            phase: Some("build"),
+            session_id: Some("s1"),
+            ..FailedUpdate::default()
+        })
+        .await
+        .unwrap();
+        db.record_skipped_update("", "curl", "8.10", "built 8.10, PR declined", Some("s1"))
+            .await
+            .unwrap();
+        db.record_skipped_update("a", "curl", "8.10", "no PR configuration", Some("s2"))
+            .await
+            .unwrap();
+        // Failed earlier, then skipped at a newer version: the skip is the
+        // row's current hold, so it counts as skipped (and keeps its count).
+        db.record_failed_update(&FailedUpdate {
+            repo_name: "",
+            attr_path: "both",
+            old_version: Some("1.0"),
+            new_version: Some("1.1"),
+            error_log: "error: builder failed\n",
+            phase: Some("build"),
+            session_id: Some("s1"),
+            ..FailedUpdate::default()
+        })
+        .await
+        .unwrap();
+        db.record_skipped_update("", "both", "1.2", "built 1.2, PR declined", Some("s1"))
+            .await
+            .unwrap();
+
+        let listed = |rows: &[ResetFailure]| {
+            rows.iter()
+                .map(|r| {
+                    let kind = if r.is_skipped() { "skipped" } else { "failed" };
+                    format!("{}:{}:{kind}", r.repo_name, r.attr_path)
+                })
+                .collect::<Vec<_>>()
+        };
+        let scoped = |scope| FailureResetFilter {
+            scope,
+            ..FailureResetFilter::default()
+        };
+        assert_eq!(
+            listed(
+                &db.reset_failures(&scoped(ResetScope::Failed), true)
+                    .await
+                    .unwrap()
+            ),
+            [":broken:failed"]
+        );
+        assert_eq!(
+            listed(
+                &db.reset_failures(&scoped(ResetScope::Skipped), true)
+                    .await
+                    .unwrap()
+            ),
+            [":both:skipped", ":curl:skipped", "a:curl:skipped"]
+        );
+        assert_eq!(
+            listed(
+                &db.reset_failures(&scoped(ResetScope::FailedAndSkipped), true)
+                    .await
+                    .unwrap()
+            ),
+            [
+                ":both:skipped",
+                ":broken:failed",
+                ":curl:skipped",
+                "a:curl:skipped"
+            ]
+        );
+        // Dry runs changed nothing.
+        assert!(!db.should_check_update("", "curl").await.unwrap());
+
+        // error_match is the skip reason; it does not match the failure log
+        // of a skipped row or the reason of a failed one.
+        let declined = FailureResetFilter {
+            error_match: Some("pr DECLINED".into()),
+            ..scoped(ResetScope::FailedAndSkipped)
+        };
+        assert_eq!(
+            listed(&db.reset_failures(&declined, true).await.unwrap()),
+            [":both:skipped", ":curl:skipped"]
+        );
+        let builder = FailureResetFilter {
+            error_match: Some("builder failed".into()),
+            ..scoped(ResetScope::FailedAndSkipped)
+        };
+        assert_eq!(
+            listed(&db.reset_failures(&builder, true).await.unwrap()),
+            [":broken:failed"]
+        );
+        let by_session = FailureResetFilter {
+            session_ids: vec!["s2".into()],
+            ..scoped(ResetScope::Skipped)
+        };
+        assert_eq!(
+            listed(&db.reset_failures(&by_session, true).await.unwrap()),
+            ["a:curl:skipped"]
+        );
+        let future = FailureResetFilter {
+            since: Some(Utc::now() + Duration::hours(1)),
+            ..scoped(ResetScope::Skipped)
+        };
+        assert!(db.reset_failures(&future, true).await.unwrap().is_empty());
+
+        // Reset: the hold is gone, the skip is kept as history.
+        let repo = FailureResetFilter {
+            repo_name: Some(String::new()),
+            ..scoped(ResetScope::Skipped)
+        };
+        let rows = db.reset_failures(&repo, false).await.unwrap();
+        assert_eq!(listed(&rows), [":both:skipped", ":curl:skipped"]);
+        for attr in ["curl", "both"] {
+            let rec = db.get_update_record("", attr).await.unwrap().unwrap();
+            assert!(rec.next_attempt.is_none(), "{attr}");
+            assert!(rec.skipped_version.is_some(), "{attr}");
+            assert!(db.should_check_update("", attr).await.unwrap(), "{attr}");
+        }
+        let both = db.get_update_record("", "both").await.unwrap().unwrap();
+        assert_eq!(both.failure_count, 1);
+        assert_eq!(both.status, UpdateStatus::Failed);
+        // Other repos and failed rows keep their backoff.
+        assert!(!db.should_check_update("a", "curl").await.unwrap());
+        assert!(!db.should_check_update("", "broken").await.unwrap());
     }
 
     #[tokio::test]
