@@ -19,6 +19,9 @@
 //! - `updates.group_parent` / `updates.group_root`: update groups (see
 //!   [`crate::groups`] and [`groups`]).
 //!
+//! History tables are pruned by `ekapkgs-update gc` (and `watch
+//! --retention-days`); [`retention`] decides which rows are still needed.
+//!
 //! ## Backoff Semantics
 //!
 //! Checks that find nothing to do back off 2 days → 4 days → 6 days (max).
@@ -45,6 +48,7 @@
 //! `Database` is `Clone`, so multiple handles can share the same underlying pool.
 
 mod groups;
+mod retention;
 mod sessions;
 mod types;
 mod updates;
@@ -56,6 +60,11 @@ use std::str::FromStr;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 pub use groups::GroupedPackage;
+#[allow(unused_imports)] // Some re-exports are only used by ekapkgs-update-web / tests
+pub use retention::{
+    DEFAULT_CHUNK_SIZE as RETENTION_CHUNK_SIZE, PreservedProtection, RetentionCounts,
+    RetentionOutcome, RetentionPolicy, VacuumKind,
+};
 #[allow(unused_imports)] // Some re-exports are only used by ekapkgs-update-web / tests
 pub use sessions::{PhaseRecord, SessionCounter, SessionMode, SessionStatus, UpdateSession};
 use sqlx::Row;

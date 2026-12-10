@@ -168,6 +168,7 @@ let
       --index-refresh-hours ${toString cfg.watch.indexRefreshHours} \
       --head-check-interval ${toString cfg.watch.headCheckMinutes} \
       --pr-check-interval ${toString cfg.watch.prCheckMinutes} \
+      --retention-days ${toString cfg.watch.retentionDays} \
       ${lib.optionalString cfg.watch.webhook.enable "--webhook-listen ${cfg.watch.webhook.host}:${toString cfg.watch.webhook.port}"} \
       ${
         lib.optionalString (
@@ -756,6 +757,19 @@ in
           the head check. This covers closures without {option}`webhook.enable`
           or after a missed delivery. At most 200 requests per check. `0`
           disables it.
+        '';
+      };
+
+      retentionDays = lib.mkOption {
+        type = lib.types.ints.unsigned;
+        default = 0;
+        example = 90;
+        description = ''
+          Delete update history (sessions, phases, failure logs, autofix
+          attempts, watch cycles and preserved failures) older than this many
+          days, once a day, like `ekapkgs-update gc --older-than`. Running
+          sessions, current failures, open autofix items and successful
+          autofix examples are kept. `0` keeps everything.
         '';
       };
 

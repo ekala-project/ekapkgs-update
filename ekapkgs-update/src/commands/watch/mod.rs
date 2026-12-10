@@ -120,6 +120,8 @@ pub struct WatchConfig {
     /// How often to check open PRs for closures and merges, in minutes
     /// (0 = off)
     pub pr_check_minutes: u64,
+    /// Daily `gc` of history older than this many days (0 = off)
+    pub retention_days: u32,
     /// Upstream git remote for PR creation
     pub upstream: Option<String>,
     /// Fork git remote for PR creation
@@ -197,6 +199,7 @@ impl WatchConfig {
             index_refresh_hours,
             head_check_minutes,
             pr_check_minutes: 60,
+            retention_days: 0,
             upstream,
             fork,
             run_passthru_tests,
@@ -349,7 +352,18 @@ impl WatchConfig {
 
         let repos = Arc::new(resolved_repos);
 
-        listener::run_watch_loop(
+        let retention = (self.retention_days > 0).then(|| {
+            info!(
+                "Deleting history older than {} days once a day",
+                self.retention_days
+            );
+            tokio::spawn(crate::commands::gc::run_periodically(
+                db.clone(),
+                self.retention_days,
+                self.dry_run,
+            ))
+        });
+        let result = listener::run_watch_loop(
             repos,
             db,
             updater_config,
@@ -361,7 +375,11 @@ impl WatchConfig {
             session_config,
             crate::commands::run::shutdown_signal(),
         )
-        .await
+        .await;
+        if let Some(task) = retention {
+            task.abort();
+        }
+        result
     }
 
     /// Single-repo legacy mode: the user's own working copy, driven by CLI

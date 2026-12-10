@@ -3,6 +3,7 @@ pub mod audit;
 pub mod autofix;
 pub mod cve_scan;
 pub mod export;
+pub mod gc;
 pub mod groups;
 pub mod inspect;
 pub mod lint;
