@@ -113,6 +113,15 @@ pub enum Commands {
         /// against (e.g. the repository's default.nix). Defaults to --file.
         #[arg(long, value_name = "FILE")]
         eval_file: Option<String>,
+        /// Only check and update this attribute path (repeatable), e.g.
+        /// `python3Packages.foo` or `'"389-ds-base"'`, instead of the whole
+        /// package set. Named packages ignore their check and failure
+        /// backoff; a member of an update group brings its group along.
+        #[arg(short = 'A', long = "attr", value_name = "ATTR_PATH")]
+        attr: Vec<String>,
+        /// Attribute paths to limit the run to (same as --attr)
+        #[arg(value_name = "ATTR_PATH")]
+        attrs: Vec<String>,
         /// Path to SQLite database for tracking updates
         #[arg(short, long, default_value = DEFAULT_DATABASE_PATH)]
         database: String,
@@ -977,6 +986,8 @@ impl Commands {
                 file,
                 select,
                 eval_file,
+                attr,
+                attrs,
                 database,
                 upstream,
                 fork,
@@ -1009,6 +1020,7 @@ impl Commands {
                     file,
                     select,
                     eval_file,
+                    attr.into_iter().chain(attrs).collect(),
                     database,
                     upstream,
                     fork,

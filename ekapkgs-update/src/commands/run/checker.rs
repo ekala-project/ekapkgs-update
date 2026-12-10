@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use futures::{StreamExt, pin_mut};
 use tokio::sync::{Mutex, Semaphore, mpsc};
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use super::grouping::RunGroups;
 use super::types::UpdateRequest;
@@ -24,11 +24,18 @@ const PROGRESS_INTERVAL: usize = 250;
 /// `file` is enumerated with iets eval-jobs (optionally through `select`);
 /// `eval_file` is the entry point attr paths are evaluated against.
 ///
+/// `preserve_attr_paths` keeps iets's attr paths through `select` (see
+/// [`nix::run_eval::EvalJobsOptions`]; `run --attr`'s select). With
+/// `ignore_backoff` every enumerated package is checked, whatever its
+/// backoff (`run --attr`: the user named them).
+///
 /// Returns `(checked, skipped_by_backoff, eval_errors)`. When `session_id`
 /// is set, progress is written to the session periodically.
 pub async fn release_checker_service_with_limits(
     file: String,
     select: Option<String>,
+    preserve_attr_paths: bool,
+    ignore_backoff: bool,
     eval_file: String,
     db: Database,
     tx: mpsc::UnboundedSender<UpdateRequest>,
@@ -39,12 +46,14 @@ pub async fn release_checker_service_with_limits(
     max_eval_workers: Option<usize>,
     session_id: Option<String>,
 ) -> (usize, usize, usize) {
+    let file_desc = file.clone();
     let stream = nix::run_eval::run_eval_jobs_with_options(
         file,
         nix::run_eval::EvalJobsOptions {
             max_workers: max_eval_workers,
             select,
             apply: None,
+            preserve_attr_paths,
         },
     );
     pin_mut!(stream);
@@ -70,7 +79,12 @@ pub async fn release_checker_service_with_limits(
                 groups.note_known(attr_path);
 
                 // Check backoff period
-                match db.should_check_update(RUN_REPO, attr_path).await {
+                let should_check = if ignore_backoff {
+                    Ok(true)
+                } else {
+                    db.should_check_update(RUN_REPO, attr_path).await
+                };
+                match should_check {
                     Ok(false) => {
                         debug!("{}: Skipping (in backoff period)", attr_path);
                         skipped_count += 1;
@@ -141,6 +155,9 @@ pub async fn release_checker_service_with_limits(
             Ok(NixEvalItem::Error(e)) => {
                 if e.is_function_error() {
                     debug!("Skipping function attribute: {}", e.attr);
+                } else if e.error.contains(super::attrs::NOT_FOUND_MARKER) {
+                    error!("{}: no such attribute in {}", e.attr, file_desc);
+                    error_count += 1;
                 } else {
                     warn!(
                         "Evaluation error for {}: {}",

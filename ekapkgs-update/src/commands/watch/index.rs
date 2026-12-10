@@ -209,6 +209,7 @@ pub async fn build_upstream_index(
             max_workers: max_eval_workers,
             select: target.select.map(str::to_owned),
             apply: Some(INDEX_APPLY_EXPR.to_owned()),
+            preserve_attr_paths: false,
         },
     );
     pin_mut!(stream);

@@ -142,6 +142,16 @@ fn reconcile(
 }
 
 impl Database {
+    /// Every attr path tracked in a repo (`''` = default repo).
+    pub async fn attr_paths(&self, repo_name: &str) -> Result<std::collections::HashSet<String>> {
+        let rows: Vec<(String,)> =
+            sqlx::query_as("SELECT attr_path FROM updates WHERE repo_name = ?")
+                .bind(repo_name)
+                .fetch_all(&self.pool)
+                .await?;
+        Ok(rows.into_iter().map(|(attr,)| attr).collect())
+    }
+
     /// Get the update record for a package in a repo (`''` = default repo).
     pub async fn get_update_record(
         &self,
