@@ -24,6 +24,7 @@
 pub mod feeds;
 pub mod index;
 mod listener;
+mod prs;
 mod refresh;
 mod sync;
 mod webhook;
@@ -116,6 +117,9 @@ pub struct WatchConfig {
     pub index_refresh_hours: u64,
     /// How often to check for upstream branch movement, in minutes (0 = off)
     pub head_check_minutes: u64,
+    /// How often to check open PRs for closures and merges, in minutes
+    /// (0 = off)
+    pub pr_check_minutes: u64,
     /// Upstream git remote for PR creation
     pub upstream: Option<String>,
     /// Fork git remote for PR creation
@@ -192,6 +196,7 @@ impl WatchConfig {
             poll_interval_minutes: poll_interval,
             index_refresh_hours,
             head_check_minutes,
+            pr_check_minutes: 60,
             upstream,
             fork,
             run_passthru_tests,
@@ -223,6 +228,8 @@ impl WatchConfig {
         let index_refresh = Duration::from_secs(self.index_refresh_hours * 3600);
         let head_check = (self.head_check_minutes > 0)
             .then(|| Duration::from_secs(self.head_check_minutes * 60));
+        let pr_check =
+            (self.pr_check_minutes > 0).then(|| Duration::from_secs(self.pr_check_minutes * 60));
 
         let expanded_db = shellexpand::tilde(&self.database_path).to_string();
         let db = crate::database::Database::new(&expanded_db).await?;
@@ -297,6 +304,7 @@ impl WatchConfig {
             "poll_interval_minutes": self.poll_interval_minutes,
             "index_refresh_hours": self.index_refresh_hours,
             "head_check_minutes": self.head_check_minutes,
+            "pr_check_minutes": self.pr_check_minutes,
         });
 
         // Concurrency
@@ -347,6 +355,7 @@ impl WatchConfig {
             poll_interval,
             index_refresh,
             head_check,
+            pr_check,
             self.webhook,
             session_config,
             crate::commands::run::shutdown_signal(),

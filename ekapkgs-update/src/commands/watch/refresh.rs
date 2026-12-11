@@ -7,7 +7,9 @@
 //! `HEAD` then differs from the indexed commit, the repo is re-indexed.
 //! Unmanaged checkouts are re-indexed when their `HEAD` moves. A webhook
 //! delivery (push, merged PR) triggers the same check for its repo at once;
-//! the interval check then only catches missed deliveries.
+//! the interval check then only catches missed deliveries. So does a merge
+//! found by the PR check ([`super::prs`]); a PR closed without merging moves
+//! no branch, so only the webhook and the PR check notice it.
 //!
 //! This is what notices merged PRs: re-indexing registers the merged version
 //! as the package's current version, which marks its proposal merged
