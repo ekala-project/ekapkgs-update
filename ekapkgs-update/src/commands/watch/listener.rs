@@ -1664,6 +1664,52 @@ mod tests {
         Database::from(pool)
     }
 
+    /// `reset-failures --skipped` releases a skipped version: watch backs it
+    /// off before the reset and dispatches it after, although the row keeps
+    /// `skipped_version` as history.
+    #[tokio::test]
+    async fn reset_skipped_update_is_dispatched_again() {
+        use crate::database::{FailureResetFilter, ResetScope};
+
+        let db = setup_db().await;
+        // Bootstrap: the first observation records the baseline.
+        db.record_observation("r", "curl", "8.9", "8.9")
+            .await
+            .unwrap();
+        db.record_skipped_update("r", "curl", "8.10", "built 8.10, PR declined", None)
+            .await
+            .unwrap();
+        let decide = |prev: &UpdateRecord| dispatch_decision("8.9", "8.10", Some(prev), Utc::now());
+
+        let prev = db.get_update_record("r", "curl").await.unwrap().unwrap();
+        assert_eq!(decide(&prev), Decision::Backoff);
+
+        // The default scope (failed rows only) leaves the skip alone.
+        let failed_only = FailureResetFilter {
+            attr_paths: vec!["curl".into()],
+            ..FailureResetFilter::default()
+        };
+        assert!(
+            db.reset_failures(&failed_only, false)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let skipped = FailureResetFilter {
+            scope: ResetScope::Skipped,
+            ..failed_only
+        };
+        let rows = db.reset_failures(&skipped, false).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].is_skipped());
+
+        let prev = db.get_update_record("r", "curl").await.unwrap().unwrap();
+        assert_eq!(prev.skipped_version.as_deref(), Some("8.10"));
+        assert_eq!(decide(&prev), Decision::Dispatch);
+        assert!(db.should_check_update("r", "curl").await.unwrap());
+    }
+
     fn test_repo() -> ResolvedRepo {
         ResolvedRepo {
             name: "r".into(),

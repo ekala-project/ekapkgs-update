@@ -378,7 +378,9 @@ pub enum Commands {
     ///
     /// For failures that were not the package's fault (e.g. a broken nix
     /// daemon). Resets `next_attempt` and `failure_count`; the next `run` or
-    /// `watch` poll retries them. Filters combine with AND.
+    /// `watch` poll retries them. With `--skipped` / `--include-skipped`,
+    /// also releases updates that built but were not proposed (held back for
+    /// 2 days). Filters combine with AND.
     ResetFailures {
         /// Path to SQLite database for tracking updates
         #[arg(short, long, default_value = DEFAULT_DATABASE_PATH)]
@@ -399,13 +401,23 @@ pub enum Commands {
         /// Only failures at or before this time (same formats as --since)
         #[arg(long)]
         until: Option<String>,
-        /// Only failures whose error summary or log contains this text (case-insensitive)
+        /// Only failures whose error summary or log contains this text
+        /// (case-insensitive); for skipped updates, the reason they were not
+        /// proposed
         #[arg(long)]
         error_match: Option<String>,
-        /// Reset every failed update when no filter is given
+        /// Release skipped updates (built but not proposed: PR declined in
+        /// --interactive, no PR configuration) instead of failed ones
+        #[arg(long, conflicts_with = "include_skipped")]
+        skipped: bool,
+        /// Release skipped updates as well as failed ones
+        #[arg(long)]
+        include_skipped: bool,
+        /// Reset every matching update (failed, or skipped with --skipped /
+        /// --include-skipped) when no filter is given
         #[arg(long)]
         all: bool,
-        /// List the matching failures without changing anything
+        /// List the matching updates without changing anything
         #[arg(long)]
         dry_run: bool,
     },
@@ -1109,6 +1121,8 @@ impl Commands {
                 since,
                 until,
                 error_match,
+                skipped,
+                include_skipped,
                 all,
                 dry_run,
             } => {
@@ -1121,6 +1135,8 @@ impl Commands {
                         since,
                         until,
                         error_match,
+                        skipped,
+                        include_skipped,
                         all,
                         dry_run,
                     },

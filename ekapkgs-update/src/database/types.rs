@@ -139,11 +139,31 @@ impl PackageInfo {
     }
 }
 
-/// Which `failed` rows [`Database::reset_failures`] clears the backoff of.
+/// Which holds [`Database::reset_failures`] releases.
 ///
-/// Every set field must match (AND); an empty filter matches every failed row.
+/// A row is *skipped* when `skipped_version` is set (an update built but was
+/// not proposed; the next failure or success clears it, so it is the row's
+/// most recent hold) and *failed* when its status is `failed` without one.
+/// The two kinds never overlap.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ResetScope {
+    /// Only failed updates (failure backoff).
+    #[default]
+    Failed,
+    /// Only skipped updates (built but not proposed).
+    Skipped,
+    /// Both.
+    FailedAndSkipped,
+}
+
+/// Which rows [`Database::reset_failures`] clears the backoff of.
+///
+/// Every set field must match (AND); an empty filter matches every row of
+/// the `scope`.
 #[derive(Debug, Clone, Default)]
 pub struct FailureResetFilter {
+    /// Failed rows, skipped rows or both.
+    pub scope: ResetScope,
     /// Only this repo (`''` = the `run` command / legacy watch).
     pub repo_name: Option<String>,
     /// Only these attr paths.
@@ -155,7 +175,8 @@ pub struct FailureResetFilter {
     /// Only rows last attempted at or before this time.
     pub until: Option<DateTime<Utc>>,
     /// Case-insensitive substring of the summary (`last_error`) or of the
-    /// full log of the last failure (`update_logs.error_log`).
+    /// full log of the last failure (`update_logs.error_log`); for skipped
+    /// rows, of the reason they were not proposed (`skipped_reason`).
     pub error_match: Option<String>,
 }
 
@@ -169,6 +190,17 @@ pub struct ResetFailure {
     pub last_error: Option<String>,
     pub last_attempted: Option<DateTime<Utc>>,
     pub next_attempt: Option<DateTime<Utc>>,
+    /// Set for a skipped row (built but not proposed).
+    pub skipped_version: Option<String>,
+    pub skipped_reason: Option<String>,
+}
+
+impl ResetFailure {
+    /// The row was held back as a skipped update, not a failed one.
+    #[must_use]
+    pub fn is_skipped(&self) -> bool {
+        self.skipped_version.is_some()
+    }
 }
 
 /// A failed update attempt to record in `update_logs` and `updates`.
