@@ -42,6 +42,15 @@ pub struct ReviewConfig {
     /// Limit for each `nix-build` (package or its `passthru.tests`); `None`
     /// waits indefinitely.
     pub build_timeout: Option<std::time::Duration>,
+    /// Also build the packages that consume the PR's packages directly.
+    pub direct_referrers: bool,
+    /// Entry point enumerating every package, for `direct_referrers`
+    /// (default: `file`).
+    pub referrers_file: Option<String>,
+    /// `iets eval-jobs --select` function applied to `referrers_file`.
+    pub referrers_select: Option<String>,
+    /// Referrer builds run at once.
+    pub referrer_jobs: usize,
 }
 
 /// Parse a `--repo` value into owner/repo.
@@ -268,7 +277,13 @@ pub async fn execute(config: ReviewConfig) -> anyhow::Result<()> {
         .await
         .context("the review command must be run inside a checkout of the repository")?;
     let entry_relative = entry_point_in_repo(Path::new(&config.file), &cwd, &repo_dir)?;
-    let worktree_label = format!("review-pr-{}", config.pr_number);
+    let referrers_relative = match &config.referrers_file {
+        Some(file) => entry_point_in_repo(Path::new(file), &cwd, &repo_dir)?,
+        None => entry_relative.clone(),
+    };
+    // Repo-scoped: reviews of two repositories run concurrently and their PR
+    // numbers overlap, but worktrees share one directory.
+    let worktree_label = format!("review-{owner}-{repo}-pr-{}", config.pr_number);
     let worktree_path = create_worktree(&repo_dir, &worktree_label).await?;
 
     // Ensure cleanup on early return
@@ -289,6 +304,7 @@ pub async fn execute(config: ReviewConfig) -> anyhow::Result<()> {
             &changed_files,
             &worktree_path,
             &entry_relative,
+            &referrers_relative,
         ) => result,
         signal = shutdown_signal(!config.interactive) => {
             warn!("Received {signal}, cleaning up and stopping the review");
@@ -298,6 +314,9 @@ pub async fn execute(config: ReviewConfig) -> anyhow::Result<()> {
 
     // Clean up worktree regardless of outcome
     drop(cleanup_guard);
+    cleanup_worktree(&repo_dir, &base_worktree_path(&worktree_path))
+        .await
+        .ok();
     cleanup_worktree(&repo_dir, &worktree_path).await.ok();
     delete_review_refs(&repo_dir, config.pr_number).await;
 
@@ -412,6 +431,7 @@ async fn execute_in_worktree(
     changed_files: &[github::GithubPrFile],
     worktree_path: &Path,
     entry_relative: &Path,
+    referrers_relative: &Path,
 ) -> anyhow::Result<()> {
     let RepoCoords { owner, repo } = &config.repo;
 
@@ -670,6 +690,25 @@ async fn execute_in_worktree(
         }
     }
 
+    // 6b. Build the packages that consume the PR's packages directly (if
+    // --direct-referrers). Pointless when the PR's own packages failed.
+    let mut referrers = ReferrersOutcome::default();
+    if config.direct_referrers {
+        if build_failures.is_empty() {
+            referrers = review_direct_referrers(
+                config,
+                worktree_path,
+                &worktree_path.join(referrers_relative),
+                &attr_paths,
+                &base_sha,
+            )
+            .await?;
+            timed_out.extend(referrers.timed_out.iter().cloned());
+        } else {
+            info!("Not building direct referrers: the PR's own packages failed to build");
+        }
+    }
+
     // 7. Run best-practices agent review (if --best-practices)
     let mut agent_findings: Vec<BestPracticesFinding> = Vec::new();
     if config.best_practices {
@@ -752,6 +791,21 @@ async fn execute_in_worktree(
         }
     }
 
+    // Direct referrer results
+    if config.direct_referrers && build_failures.is_empty() {
+        println!(
+            "  {} direct referrer(s): {} built",
+            referrers.selected,
+            referrers.built.len()
+        );
+        for attr in &referrers.broken_on_base {
+            println!("  - {attr}: fails on the base branch too (not caused by this PR)");
+        }
+        for (attr, _) in &referrers.regressions {
+            println!("  ✗ {attr}: referrer build failed (builds on the base branch)");
+        }
+    }
+
     // Agent review results
     if config.best_practices {
         if agent_findings.is_empty() {
@@ -815,6 +869,35 @@ async fn execute_in_worktree(
         .await?;
 
         anyhow::bail!("Review failed: {} build failure(s)", build_failures.len(),);
+    }
+
+    if !referrers.regressions.is_empty() {
+        let review_body = format_referrer_failure_review(&referrers.regressions);
+        info!(
+            "Posting {} review on PR #{}",
+            review_event("REQUEST_CHANGES", own_pr),
+            pr.number
+        );
+        github::create_pull_request_review(
+            owner,
+            repo,
+            config.pr_number,
+            &review_body,
+            review_event("REQUEST_CHANGES", own_pr),
+            token,
+        )
+        .await?;
+
+        anyhow::bail!(
+            "Review failed: {} direct referrer(s) no longer build: {}",
+            referrers.regressions.len(),
+            referrers
+                .regressions
+                .iter()
+                .map(|(attr, _)| attr.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
     }
 
     if !agent_findings.is_empty() {
@@ -885,9 +968,15 @@ async fn execute_in_worktree(
          - {} package(s) built successfully: {}\n\
          {}\
          {}\
+         {}\
          \n🤖 Reviewed by ekapkgs-update",
         successful_builds.len(),
         successful_builds.join(", "),
+        if config.direct_referrers {
+            referrers.approval_lines()
+        } else {
+            String::new()
+        },
         if config.run_tests {
             if tested.is_empty() {
                 "- passthru.tests: none\n".to_owned()
@@ -944,6 +1033,271 @@ async fn execute_in_worktree(
     }
 
     Ok(())
+}
+
+/// What building the PR's direct referrers found.
+#[derive(Debug, Default)]
+struct ReferrersOutcome {
+    /// Number of direct referrers selected.
+    selected: usize,
+    /// Referrers that built.
+    built: Vec<String>,
+    /// Referrers that fail with the PR but build on the base branch, with the
+    /// build's stderr.
+    regressions: Vec<(String, String)>,
+    /// Referrers that fail on the base branch too: not the PR's fault.
+    broken_on_base: Vec<String>,
+    /// Referrer builds that hit `--build-timeout`.
+    timed_out: Vec<String>,
+}
+
+impl ReferrersOutcome {
+    /// The approval's referrer lines.
+    fn approval_lines(&self) -> String {
+        let mut lines = if self.selected == 0 {
+            "- direct referrers: none\n".to_owned()
+        } else {
+            format!(
+                "- {} direct referrer(s) built: {}\n",
+                self.built.len(),
+                self.built.join(", ")
+            )
+        };
+        if !self.broken_on_base.is_empty() {
+            lines.push_str(&format!(
+                "- direct referrers failing on the base branch too (not caused by this PR): {}\n",
+                self.broken_on_base.join(", ")
+            ));
+        }
+        lines
+    }
+}
+
+/// The detached worktree a review checks the base commit out in, to tell a
+/// referrer the PR broke from one that was already broken.
+fn base_worktree_path(worktree_path: &Path) -> PathBuf {
+    let mut path = worktree_path.as_os_str().to_owned();
+    path.push(".base");
+    PathBuf::from(path)
+}
+
+/// Realise a derivation (`nix-build <drv>`), limited to `limit`.
+async fn build_drv_with_timeout(
+    drv_path: &str,
+    limit: Option<std::time::Duration>,
+) -> Result<(bool, String), BuildError> {
+    let mut cmd = Command::new("nix-build");
+    cmd.arg(drv_path)
+        .arg("--no-out-link")
+        .args(crate::commands::update::get_extra_nix_build_args())
+        .kill_on_drop(true);
+    let build = cmd.output();
+    let output = match limit {
+        Some(limit) => tokio::time::timeout(limit, build)
+            .await
+            .map_err(|_| BuildError::TimedOut(limit))?,
+        None => build.await,
+    }
+    .context("run nix-build")
+    .map_err(BuildError::Failed)?;
+    Ok((
+        output.status.success(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    ))
+}
+
+/// Build the direct referrers of `attr_paths` (see
+/// [`crate::commands::review_referrers`]). A referrer that fails is built
+/// again from the base commit's jobset: only one that builds there counts
+/// against the PR.
+async fn review_direct_referrers(
+    config: &ReviewConfig,
+    worktree_path: &Path,
+    referrers_entry: &Path,
+    attr_paths: &[String],
+    base_sha: &str,
+) -> anyhow::Result<ReferrersOutcome> {
+    use futures::StreamExt;
+
+    use crate::commands::review_referrers::{evaluate_jobs, select_direct_referrers};
+
+    let entry = referrers_entry.to_string_lossy().into_owned();
+    info!("Evaluating {} to find direct referrers", entry);
+    let jobs = evaluate_jobs(&entry, config.referrers_select.clone())
+        .await
+        .context("evaluate the package set for direct referrers")?;
+
+    let mut selection = select_direct_referrers(&jobs, attr_paths, &[]);
+    if !selection.missing_seeds.is_empty() {
+        // Not enumerated (e.g. outside the CI selection): take the derivation
+        // from the review's entry point instead.
+        let eval_entry = worktree_path.join(&config.file);
+        let mut extra = Vec::new();
+        for attr in &selection.missing_seeds {
+            match crate::nix::instantiate_attr(&eval_entry.to_string_lossy(), attr).await {
+                Ok(drv) => extra.push(drv),
+                Err(e) => warn!(
+                    "Cannot find the derivation of {attr}; its referrers are not built: {e:#}"
+                ),
+            }
+        }
+        selection = select_direct_referrers(&jobs, attr_paths, &extra);
+    }
+
+    let mut outcome = ReferrersOutcome {
+        selected: selection.referrers.len(),
+        ..ReferrersOutcome::default()
+    };
+    info!(
+        "Building {} direct referrer(s): {:?}",
+        selection.referrers.len(),
+        selection
+            .referrers
+            .iter()
+            .map(|r| r.attr.as_str())
+            .collect::<Vec<_>>()
+    );
+
+    let limit = config.build_timeout;
+    let mut results = futures::stream::iter(selection.referrers)
+        .map(|referrer| async move {
+            let result = build_drv_with_timeout(&referrer.drv_path, limit).await;
+            (referrer, result)
+        })
+        .buffer_unordered(config.referrer_jobs.max(1));
+
+    let mut failed: Vec<(String, String)> = Vec::new();
+    while let Some((referrer, result)) = results.next().await {
+        match result {
+            Ok((true, _)) => {
+                info!("  ✓ {} (referrer) built successfully", referrer.attr);
+                outcome.built.push(referrer.attr);
+            },
+            Ok((false, stderr)) => {
+                warn!("  ✗ {} (referrer) build failed", referrer.attr);
+                failed.push((referrer.attr, stderr));
+            },
+            Err(BuildError::TimedOut(limit)) => {
+                warn!(
+                    "  ✗ {} (referrer) build timed out after {}",
+                    referrer.attr,
+                    format_limit(limit)
+                );
+                outcome.timed_out.push(referrer.attr);
+            },
+            Err(BuildError::Failed(e)) => {
+                warn!("  ✗ {} (referrer) build error: {:#}", referrer.attr, e);
+                failed.push((referrer.attr, format!("{e:#}")));
+            },
+        }
+    }
+    outcome.built.sort();
+    failed.sort();
+
+    if !failed.is_empty() {
+        classify_referrer_failures(
+            config,
+            worktree_path,
+            referrers_entry,
+            base_sha,
+            failed,
+            &mut outcome,
+        )
+        .await?;
+    }
+    Ok(outcome)
+}
+
+/// Sort failed referrers into regressions and ones already broken on the base
+/// commit, by building the base commit's derivation of each.
+async fn classify_referrer_failures(
+    config: &ReviewConfig,
+    worktree_path: &Path,
+    referrers_entry: &Path,
+    base_sha: &str,
+    failed: Vec<(String, String)>,
+    outcome: &mut ReferrersOutcome,
+) -> anyhow::Result<()> {
+    let base_path = base_worktree_path(worktree_path);
+    let relative = referrers_entry
+        .strip_prefix(worktree_path)
+        .context("referrers entry point outside the review worktree")?;
+    info!(
+        "{} referrer(s) failed; checking them on the base commit {}",
+        failed.len(),
+        base_sha
+    );
+    cleanup_worktree(worktree_path, &base_path).await.ok();
+    run_git_checked(
+        worktree_path,
+        &[
+            "worktree",
+            "add",
+            "--force",
+            "--detach",
+            &base_path.to_string_lossy(),
+            base_sha,
+        ],
+    )
+    .await
+    .context("create the base worktree")?;
+
+    let result = async {
+        let base_entry = base_path.join(relative).to_string_lossy().into_owned();
+        let base_jobs = crate::commands::review_referrers::evaluate_jobs(
+            &base_entry,
+            config.referrers_select.clone(),
+        )
+        .await
+        .context("evaluate the base commit's package set")?;
+        let base_drvs: std::collections::HashMap<&str, &str> = base_jobs
+            .iter()
+            .map(|job| (job.attr.as_str(), job.drv_path.as_str()))
+            .collect();
+        for (attr, stderr) in failed {
+            let Some(drv) = base_drvs.get(attr.as_str()) else {
+                info!("  {attr} is not in the base commit's package set: counted as a regression");
+                outcome.regressions.push((attr, stderr));
+                continue;
+            };
+            match build_drv_with_timeout(drv, config.build_timeout).await {
+                Ok((true, _)) => {
+                    warn!("  ✗ {attr} builds on the base commit: regression");
+                    outcome.regressions.push((attr, stderr));
+                },
+                Ok((false, _)) => {
+                    info!("  - {attr} fails on the base commit too");
+                    outcome.broken_on_base.push(attr);
+                },
+                Err(BuildError::TimedOut(_)) => {
+                    outcome.timed_out.push(format!("{attr} (base commit)"));
+                },
+                Err(BuildError::Failed(e)) => {
+                    return Err(e.context(format!("build {attr} on the base commit")));
+                },
+            }
+        }
+        anyhow::Ok(())
+    }
+    .await;
+    cleanup_worktree(worktree_path, &base_path).await.ok();
+    result
+}
+
+/// Build a review body for direct referrers the PR breaks.
+fn format_referrer_failure_review(failures: &[(String, String)]) -> String {
+    let mut body = String::from(
+        "## ekapkgs-update review: direct referrers fail to build\n\n\
+         These packages consume a package this PR changes. They build on the base branch \
+         but fail with this PR:\n\n",
+    );
+    for (attr, stderr) in failures {
+        body.push_str(&format!("**{attr}**:\n```\n"));
+        body.push_str(&last_n_lines(stderr, 20));
+        body.push_str("\n```\n\n");
+    }
+    body.push_str("---\n🤖 Reviewed by ekapkgs-update\n");
+    body
 }
 
 /// The review event to post. GitHub rejects `APPROVE` and `REQUEST_CHANGES`

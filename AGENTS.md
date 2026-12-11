@@ -92,6 +92,7 @@ ekapkgs-update/                     # Main CLI crate
         checks.rs                   #   Check implementations (symlinks, layout, RPATH, shebangs, .pc files, etc.)
         report.rs                   #   Terminal (ANSI), markdown (PR body), and JSON formatters
       review.rs                     # PR review: checkout, build, test, agent review, merge
+      review_referrers.rs           # `review --direct-referrers`: eval-jobs pass, select packages consuming the PR's packages
       migrate/                      # nixpkgs → ekapkgs paradigm migration (arguments.rs, final_attrs.rs, transforms.rs)
       pr_enhancements.rs            # PrEnhancementsConfig (CVE, Repology, rebuilds, Cachix, audit)
       autofix/                        # LLM-assisted automatic fix pipeline
@@ -522,7 +523,8 @@ Databases from before 20261111: `20261113_legacy_failure_backfill.sql` marks pac
 The `review` command automates PR review by checking out the PR branch, building changed packages, and optionally running tests and a best-practices agent review:
 
 ```
-ekapkgs-update review <PR_NUMBER> --repo owner/repo [--tests] [--best-practices]
+ekapkgs-update review <PR_NUMBER> --repo owner/repo [--tests] [--best-practices] \
+  [--direct-referrers --referrers-file ci/packages.nix --referrers-select 'x: x.buildable']
 ```
 
 **Workflow:**
@@ -534,6 +536,7 @@ ekapkgs-update review <PR_NUMBER> --repo owner/repo [--tests] [--best-practices]
 5. Validate each candidate attr path exists in the entry point. Changed files covered by no validated package (`unmapped_files`: CI workflows, `all-packages.nix`, `lib/`, top-level files) fail the review unless `--allow-unmapped-files`
 6. Build each package with `nix-build` (`--no-out-link`, like every `build_nix_expr` build). Each build, and each `passthru.tests` build, is limited by `--build-timeout` (minutes, default 360, `0` = none; nix-build is killed). A timeout is not the PR's fault, so no review is posted and the command fails
 7. *(if `--tests`)* Build `passthru.tests` for each successfully built package. Results and the approval only say tests passed when some ran (`tests_summary`). Test failures prompt post/edit/skip on a terminal; without one (batch runs) the REQUEST_CHANGES review is posted
+7b. *(if `--direct-referrers`, and the PR's packages built)* Build the direct referrers: one `iets eval-jobs --show-input-drvs` pass over `--referrers-file` (default `--file`, with `--referrers-select`), then every job whose `inputDrvs` contain the derivation of one of the PR's packages (`review_referrers::select_direct_referrers`, pure; one job per derivation, aliases of a seed are the seed; seeds the jobset does not list are instantiated from `--file`, `nix::instantiate_attr`). Their derivations are realised directly (`nix-build <drv>`, `--referrer-jobs` at once, `--build-timeout` each). A failed referrer is built again from the base commit's jobset in a detached worktree (`<review worktree>.base`, removed afterwards and by `execute`'s cleanup): it blocks the review (REQUEST_CHANGES) only when it builds there; otherwise it is listed in the approval as failing on the base branch too. Mirrors eka-ci's `direct-referrers` rebuild strategy, with the review's attr paths as the seeds
 8. *(if `--best-practices`)* Invoke an agent CLI (default: `claude`) with a structured prompt checking for common Nix packaging issues (build input placement, metadata, deprecated patterns, hash format, etc.)
 9. If all checks pass: post APPROVE review and merge the PR, pinned to the reviewed `head.sha` (GitHub refuses the merge if the PR moved)
 10. If any checks fail: post REQUEST_CHANGES review with failure details and exit non-zero

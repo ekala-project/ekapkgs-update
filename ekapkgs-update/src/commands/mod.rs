@@ -16,6 +16,7 @@ pub mod report;
 pub mod reset_failures;
 pub mod retry;
 pub mod review;
+pub mod review_referrers;
 pub mod run;
 pub mod sources;
 pub mod status;

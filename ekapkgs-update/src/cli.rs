@@ -697,6 +697,24 @@ pub enum Commands {
         /// hung remote builders.
         #[arg(long, default_value = "360")]
         build_timeout: u64,
+        /// Also build the direct referrers: every package that lists one of
+        /// the PR's packages among its direct build inputs (`inputDrvs`).
+        /// A referrer that fails only blocks the review when it builds on the
+        /// base branch
+        #[arg(long)]
+        direct_referrers: bool,
+        /// Entry point enumerating every package, evaluated with `iets
+        /// eval-jobs` to find direct referrers (default: --file), e.g.
+        /// `ci/packages.nix`
+        #[arg(long, requires = "direct_referrers")]
+        referrers_file: Option<String>,
+        /// `iets eval-jobs --select` function for --referrers-file, e.g.
+        /// `x: x.buildable`
+        #[arg(long, requires = "direct_referrers")]
+        referrers_select: Option<String>,
+        /// Number of direct referrer builds run at once
+        #[arg(long, default_value = "4", requires = "direct_referrers")]
+        referrer_jobs: usize,
     },
     /// Lint a Nix package expression for whitespace formatting compliance.
     ///
@@ -1463,6 +1481,10 @@ impl Commands {
                 builders,
                 max_jobs,
                 build_timeout,
+                direct_referrers,
+                referrers_file,
+                referrers_select,
+                referrer_jobs,
             } => {
                 apply_nix_build_args(builders, max_jobs, &config_file);
 
@@ -1481,6 +1503,10 @@ impl Commands {
                     allow_unmapped_files,
                     interactive,
                     build_timeout: commands::review::build_timeout_from_minutes(build_timeout),
+                    direct_referrers,
+                    referrers_file,
+                    referrers_select,
+                    referrer_jobs,
                 })
                 .await
             },

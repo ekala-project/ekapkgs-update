@@ -17,7 +17,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use anyhow::Context;
 use tokio::process::Command;
 use tracing::{debug, info, warn};
 
@@ -1044,7 +1043,11 @@ async fn verify_group(
         if targets.contains(&attr.as_str()) {
             continue;
         }
-        if !members.contains(attr.as_str()) && instantiate(worktree_entry, attr).await.is_err() {
+        if !members.contains(attr.as_str())
+            && crate::nix::instantiate_attr(worktree_entry, attr)
+                .await
+                .is_err()
+        {
             debug!(
                 "group {}: {} does not evaluate; not verified",
                 group.root, attr
@@ -1206,38 +1209,12 @@ async fn claude_fix_group(
     }
 }
 
-/// `nix-instantiate <entry> -A <attr>`: the attr's derivation path.
-async fn instantiate(entry: &str, attr: &str) -> anyhow::Result<String> {
-    let entry = normalize_entry_point(entry);
-    let output = Command::new("nix-instantiate")
-        .arg(entry.as_ref())
-        .arg("-A")
-        .arg(attr)
-        .output()
-        .await
-        .context("run nix-instantiate")?;
-    if !output.status.success() {
-        anyhow::bail!(
-            "nix-instantiate -A {attr} failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-    let drv = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_owned();
-    // `drv!out` style paths from multi-output attrs.
-    Ok(drv.split('!').next().unwrap_or_default().to_owned())
-}
-
 /// The order members are committed in: dependencies first (from the
 /// derivation graph), falling back to alphabetical order.
 async fn commit_order(entry: &str, members: &[String]) -> Vec<String> {
     let mut drvs: HashMap<String, String> = HashMap::new();
     for attr in members {
-        match instantiate(entry, attr).await {
+        match crate::nix::instantiate_attr(entry, attr).await {
             Ok(drv) => {
                 drvs.insert(drv, attr.clone());
             },
@@ -1675,6 +1652,8 @@ async fn create_group_pr(
 
 #[cfg(test)]
 mod tests {
+    use anyhow::Context;
+
     use super::*;
     use crate::commands::run::branch_git::PendingUndo;
 
@@ -1870,7 +1849,7 @@ rec {
     /// sandbox (no daemon, read-only store) or without nix on `PATH` it
     /// cannot, and the test is skipped.
     async fn nix_store_usable(entry: &str, attr: &str) -> bool {
-        let drv = match instantiate(entry, attr).await {
+        let drv = match crate::nix::instantiate_attr(entry, attr).await {
             Ok(drv) if drv.ends_with(".drv") => drv,
             Ok(drv) => {
                 eprintln!("skipping: nix-instantiate printed no derivation: {drv:?}");
