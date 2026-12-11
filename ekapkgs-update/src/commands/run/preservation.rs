@@ -547,6 +547,66 @@ async fn extract_package_metadata(
     }
 }
 
+/// Remove a preserved failure's directory (`failed/<session>/<package>/`).
+///
+/// Its `worktree/` was moved there with `git worktree move`, so it is still
+/// registered in the source repository: it is removed with `git worktree
+/// remove --force` from that repository (found through the worktree's own
+/// `.git` file), or, when git refuses, deleted and the registration pruned.
+/// A copied worktree (the fallback when the move failed) is not registered
+/// at its path, so git refuses it and it is simply deleted. A source
+/// repository that is gone leaves nothing to clean up.
+pub async fn remove_preserved_failure(package_dir: &Path) -> anyhow::Result<()> {
+    let worktree = package_dir.join("worktree");
+    let common_dir = if fs::symlink_metadata(worktree.join(".git"))
+        .await
+        .is_ok_and(|m| m.is_file())
+    {
+        git_stdout(
+            &worktree,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )
+        .await
+        .ok()
+        .map(PathBuf::from)
+    } else {
+        None
+    };
+    if let Some(common_dir) = &common_dir {
+        let removed = Command::new("git")
+            .arg("--git-dir")
+            .arg(common_dir)
+            .args(["worktree", "remove", "--force"])
+            .arg(&worktree)
+            .output()
+            .await;
+        match removed {
+            Ok(output) if output.status.success() => {},
+            Ok(output) => debug!(
+                "git worktree remove {} failed: {}",
+                worktree.display(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+            Err(e) => debug!("git worktree remove {} failed: {e}", worktree.display()),
+        }
+    }
+    if fs::symlink_metadata(package_dir).await.is_ok() {
+        fs::remove_dir_all(package_dir)
+            .await
+            .with_context(|| format!("remove {}", package_dir.display()))?;
+    }
+    if let Some(common_dir) = &common_dir {
+        // Forget the worktree if `worktree remove` refused it.
+        let _ = Command::new("git")
+            .arg("--git-dir")
+            .arg(common_dir)
+            .args(["worktree", "prune"])
+            .output()
+            .await;
+    }
+    Ok(())
+}
+
 /// Clean up old preserved failures
 pub async fn cleanup_old_failures(older_than_days: u32) -> anyhow::Result<usize> {
     let base_dirs = directories::ProjectDirs::from("com", "ekapusta", "ekapkgs-update")
@@ -579,7 +639,7 @@ pub async fn cleanup_old_failures(older_than_days: u32) -> anyhow::Result<usize>
                 let manifest_content = fs::read_to_string(&manifest_path).await?;
                 if let Ok(artifacts) = serde_json::from_str::<FailureArtifacts>(&manifest_content) {
                     if artifacts.timestamp < cutoff {
-                        fs::remove_dir_all(package_entry.path()).await?;
+                        remove_preserved_failure(&package_entry.path()).await?;
                         removed += 1;
                     }
                 }
@@ -756,6 +816,16 @@ mod tests {
             git(&preserved, &["diff", "--name-only", "HEAD"]),
             "pkg.nix\n"
         );
+
+        // Removing the preserved failure also unregisters its worktree in
+        // the source repository.
+        let package_dir = preserved.parent().unwrap();
+        remove_preserved_failure(package_dir).await.unwrap();
+        assert!(!package_dir.exists());
+        let listed = git(&repo, &["worktree", "list", "--porcelain"]);
+        assert_eq!(listed.matches("worktree ").count(), 1, "{listed}");
+        // Nothing left to remove: not an error.
+        remove_preserved_failure(package_dir).await.unwrap();
     }
 
     /// A failed branch-mode single update is preserved in a worktree at

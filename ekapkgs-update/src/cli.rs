@@ -459,6 +459,34 @@ pub enum Commands {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Delete update history older than a cutoff
+    ///
+    /// Prunes sessions, phases, failure logs, autofix attempts and watch
+    /// cycles, and preserved failures (`failed/<session>/...`, removing their
+    /// git worktrees from the source repository). Kept regardless of age:
+    /// running sessions, the last attempt of every package, the newest
+    /// failure of packages still failing, open autofix items and autofix
+    /// items with a successful attempt (RAG examples).
+    Gc {
+        /// Path to SQLite database for tracking updates
+        #[arg(short, long, default_value = DEFAULT_DATABASE_PATH)]
+        database: String,
+        /// Delete history older than this many days
+        #[arg(long, value_name = "DAYS", value_parser = clap::value_parser!(u32).range(1..))]
+        older_than: u32,
+        /// Only history of this repository (a `[[repos]]` name, or `default`
+        /// for `run` / single-repo watch). Sessions go once no repo's rows
+        /// reference them.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Print what would be deleted without deleting anything
+        #[arg(long)]
+        dry_run: bool,
+        /// Reclaim the freed space afterwards (`VACUUM`, or `PRAGMA
+        /// incremental_vacuum` for incremental auto-vacuum databases)
+        #[arg(long)]
+        vacuum: bool,
+    },
     /// Scan tracked packages for known vulnerabilities (OSV.dev) and list
     /// those with high or critical CVEs
     CveScan {
@@ -731,6 +759,10 @@ pub enum Commands {
         /// Needs `github_app.webhook_secret_file` in the config file.
         #[arg(long, value_name = "ADDR")]
         webhook_listen: Option<std::net::SocketAddr>,
+        /// Delete history older than this many days once a day, like `gc
+        /// --older-than` (0 = keep everything)
+        #[arg(long, default_value = "0", value_name = "DAYS")]
+        retention_days: u32,
         /// Upstream git remote. Inferred if left unset.
         #[arg(long)]
         upstream: Option<String>,
@@ -1238,6 +1270,22 @@ impl Commands {
                 )
                 .await
             },
+            Commands::Gc {
+                database,
+                older_than,
+                repo,
+                dry_run,
+                vacuum,
+            } => {
+                commands::gc::gc(commands::gc::GcOptions {
+                    database,
+                    older_than_days: older_than,
+                    repo,
+                    dry_run,
+                    vacuum,
+                })
+                .await
+            },
             Commands::CveScan {
                 database,
                 repo,
@@ -1451,6 +1499,7 @@ impl Commands {
                 head_check_interval,
                 pr_check_interval,
                 webhook_listen,
+                retention_days,
                 upstream,
                 fork,
                 pr_author,
@@ -1512,6 +1561,7 @@ impl Commands {
                 };
                 watch_config.pr_check_minutes = pr_check_interval;
                 watch_config.repos = config_file.repos;
+                watch_config.retention_days = retention_days;
                 if let Some(listen) = webhook_listen {
                     let secret = crate::github::auth::webhook_secret(&config_file.github_app)?
                         .ok_or_else(|| {
