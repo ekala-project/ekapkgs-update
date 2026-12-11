@@ -448,6 +448,7 @@ fn index_entry_for(
         src_url: metadata.src_url,
         drv_path: Some(drv.drv_path.clone()),
         policy,
+        position: attrs.position.clone(),
     };
     Ok((entry, info))
 }

@@ -67,8 +67,8 @@ pub use updates::effective_current_version;
 pub(crate) use updates::version_at_least;
 #[allow(unused_imports)] // Some re-exports are only used by ekapkgs-update-web / tests
 pub use watch::{
-    IndexOutcome, RepoIndexState, RepoSyncStatus, SourceHealth, SourceKey, SourcePoll,
-    SourcePollState, WatchCycleKind, WatchCycleStats, WatchedRepoInfo,
+    IndexOutcome, ProblemSource, RepoIndexState, RepoSyncStatus, SourceHealth, SourceKey,
+    SourcePackage, SourcePoll, SourcePollState, WatchCycleKind, WatchCycleStats, WatchedRepoInfo,
 };
 
 use crate::vcs_sources::{SemverStrategy, VersionPolicy};
@@ -467,8 +467,8 @@ impl Database {
                 INSERT INTO upstream_index
                     (repo_name, attr_path, upstream_type, upstream_key, instance,
                      current_version, src_url, indexed_at, pname, drv_path, semver_strategy,
-                     include_prereleases, version_regex, allowed_suffixes)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     include_prereleases, version_regex, allowed_suffixes, position)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(repo_name, attr_path, upstream_type, upstream_key)
                 DO UPDATE SET
                     instance = excluded.instance,
@@ -480,7 +480,8 @@ impl Database {
                     semver_strategy = excluded.semver_strategy,
                     include_prereleases = excluded.include_prereleases,
                     version_regex = excluded.version_regex,
-                    allowed_suffixes = excluded.allowed_suffixes
+                    allowed_suffixes = excluded.allowed_suffixes,
+                    position = excluded.position
                 "#,
             )
             .bind(repo_name)
@@ -497,6 +498,7 @@ impl Database {
             .bind(entry.policy.include_prereleases)
             .bind(&entry.policy.version_regex)
             .bind(allowed_suffixes_column(&entry.policy.allowed_suffixes))
+            .bind(&entry.position)
             .execute(&mut *tx)
             .await
             .with_context(|| format!("insert upstream_index entry {}", entry.attr_path))?;
@@ -829,6 +831,8 @@ pub struct NewUpstreamIndexEntry {
     pub src_url: Option<String>,
     pub drv_path: Option<String>,
     pub policy: VersionPolicy,
+    /// `meta.position` (`<file>:<line>`), when evaluated.
+    pub position: Option<String>,
 }
 
 #[cfg(test)]

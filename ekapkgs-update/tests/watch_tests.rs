@@ -602,6 +602,7 @@ fn new_entry(
         src_url: None,
         drv_path: Some(format!("/nix/store/aaaa-{attr_path}.drv")),
         policy,
+        position: None,
     }
 }
 
