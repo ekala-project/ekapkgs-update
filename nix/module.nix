@@ -179,6 +179,8 @@ let
           cfg.watch.commitStrategy != null
         ) "--commit-strategy ${cfg.watch.commitStrategy}"
       } \
+      --security-label ${lib.escapeShellArg cfg.security.label} \
+      --security-min-severity ${cfg.security.minSeverity} \
       ${lib.escapeShellArgs cfg.watch.extraArgs}
   '';
 
@@ -212,6 +214,8 @@ let
           cfg.cachix.cacheName != null
         ) "--cachix-cache ${lib.escapeShellArg cfg.cachix.cacheName}"
       } \
+      --security-label ${lib.escapeShellArg cfg.security.label} \
+      --security-min-severity ${cfg.security.minSeverity} \
       ${lib.escapeShellArgs cfg.extraArgs}
   '';
 
@@ -518,6 +522,37 @@ in
         Additional command-line arguments passed to the
         `ekapkgs-update run` invocation.
       '';
+    };
+
+    security = {
+      label = lib.mkOption {
+        type = lib.types.str;
+        default = "security";
+        description = ''
+          GitHub label added to PRs whose new version fixes known
+          vulnerabilities of the current one (from the CVE scan). Passed
+          as `--security-label` to the `run` and `watch` services; an
+          empty string adds no label.
+        '';
+      };
+
+      minSeverity = lib.mkOption {
+        type = lib.types.enum [
+          "critical"
+          "high"
+          "medium"
+          "low"
+          "unknown"
+          "off"
+        ];
+        default = "high";
+        description = ''
+          Failed updates that would fix a known vulnerability at least this
+          severe are retried after one day instead of the usual 2/4/6-day
+          failure backoff. Passed as `--security-min-severity` to the
+          `run` and `watch` services; `off` disables it.
+        '';
+      };
     };
 
     cachix = {

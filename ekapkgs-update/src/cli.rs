@@ -6,6 +6,7 @@ use clap::builder::styling::{AnsiColor, Effects, Styles};
 use clap::{ColorChoice, Parser, Subcommand, ValueEnum};
 
 use crate::commands;
+use crate::commands::pr_enhancements::SecurityThreshold;
 use crate::config::ConfigFile;
 use crate::paths::DEFAULT_DATABASE_PATH;
 use crate::vcs_sources::SemverStrategy;
@@ -200,6 +201,15 @@ pub enum Commands {
         /// etc.)
         #[arg(long)]
         no_security: bool,
+        /// GitHub label added to PRs whose new version fixes known vulnerabilities
+        /// (from the CVE scan); empty adds none
+        #[arg(long, value_name = "LABEL", default_value = "security")]
+        security_label: String,
+        /// Retry failed updates that fix a vulnerability at least this severe after a day
+        /// instead of the 2/4/6-day failure backoff: critical, high, medium, low, unknown
+        /// (any) or off
+        #[arg(long, value_name = "SEVERITY", default_value = "high")]
+        security_min_severity: SecurityThreshold,
         /// On build/test failure in worktree mode, invoke Claude Code CLI to attempt
         /// an automated fix before giving up. Requires `claude` on PATH.
         #[arg(long)]
@@ -791,6 +801,15 @@ pub enum Commands {
         /// Disable security checks during audit
         #[arg(long)]
         no_security: bool,
+        /// GitHub label added to PRs whose new version fixes known vulnerabilities
+        /// (from the CVE scan); empty adds none
+        #[arg(long, value_name = "LABEL", default_value = "security")]
+        security_label: String,
+        /// Retry failed updates that fix a vulnerability at least this severe after a day
+        /// instead of the 2/4/6-day failure backoff: critical, high, medium, low, unknown
+        /// (any) or off
+        #[arg(long, value_name = "SEVERITY", default_value = "high")]
+        security_min_severity: SecurityThreshold,
     },
 }
 
@@ -1045,13 +1064,15 @@ impl Commands {
                 commit_strategy,
                 audit,
                 no_security,
+                security_label,
+                security_min_severity,
                 claude_fix,
                 claude_fix_max_turns,
                 claude_fix_timeout,
             } => {
                 apply_nix_build_args(builders, max_jobs, &config_file);
                 crate::github::existing_prs::set_pr_author(pr_author);
-                commands::run::RunConfig::from_args(
+                let mut run_config = commands::run::RunConfig::from_args(
                     file,
                     select,
                     eval_file,
@@ -1078,9 +1099,11 @@ impl Commands {
                     claude_fix,
                     claude_fix_max_turns,
                     claude_fix_timeout,
-                )
-                .execute()
-                .await
+                );
+                run_config.pr_enhancements.security_label =
+                    commands::pr_enhancements::security_label(&security_label);
+                run_config.pr_enhancements.security_min_severity = security_min_severity.0;
+                run_config.execute().await
             },
             Commands::Update {
                 file,
@@ -1449,6 +1472,8 @@ impl Commands {
                 cachix_cache,
                 audit,
                 no_security,
+                security_label,
+                security_min_severity,
             } => {
                 apply_nix_build_args(builders, max_jobs, &config_file);
                 crate::github::existing_prs::set_pr_author(pr_author);
@@ -1482,6 +1507,8 @@ impl Commands {
                     cachix_cache: crate::cachix::resolve_cache_name(cachix_cache.as_deref()),
                     run_audit: audit,
                     skip_security: no_security,
+                    security_label: commands::pr_enhancements::security_label(&security_label),
+                    security_min_severity: security_min_severity.0,
                 };
                 watch_config.pr_check_minutes = pr_check_interval;
                 watch_config.repos = config_file.repos;

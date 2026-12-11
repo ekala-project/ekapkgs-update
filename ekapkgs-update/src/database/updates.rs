@@ -7,13 +7,17 @@
 use anyhow::{Context, Result};
 use chrono::{DateTime, Duration, Utc};
 use sqlx::{QueryBuilder, Row, Sqlite};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use super::types::{
     FailedUpdate, FailureResetFilter, PackageInfo, ResetFailure, ResetScope, UpdateLog,
     UpdateRecord, UpdateStatus, summarize_error,
 };
-use super::{Database, FIRST_BACKOFF_DAYS, MAX_BACKOFF_DAYS, SECOND_BACKOFF_DAYS, parse_rfc3339};
+use super::{
+    Database, FIRST_BACKOFF_DAYS, MAX_BACKOFF_DAYS, SECOND_BACKOFF_DAYS, SECURITY_BACKOFF_DAYS,
+    parse_rfc3339,
+};
+use crate::cve::scan::VulnSeverity;
 use crate::vcs_sources::compare_version_components;
 
 /// Columns selected for [`UpdateLog`] rows.
@@ -66,6 +70,22 @@ pub(crate) fn failure_backoff_days(failure_count: i64) -> i64 {
         ..=1 => FIRST_BACKOFF_DAYS,
         2 => SECOND_BACKOFF_DAYS,
         _ => MAX_BACKOFF_DAYS,
+    }
+}
+
+/// Failure backoff of an update whose target fixes known vulnerabilities up
+/// to `fixed` severity (`None`: none known), with security threshold `min`
+/// (`None`: off): [`failure_backoff_days`], capped at
+/// [`SECURITY_BACKOFF_DAYS`] when `fixed` reaches `min`.
+pub(crate) fn security_failure_backoff_days(
+    failure_count: i64,
+    fixed: Option<VulnSeverity>,
+    min: Option<VulnSeverity>,
+) -> i64 {
+    let days = failure_backoff_days(failure_count);
+    match (fixed, min) {
+        (Some(fixed), Some(min)) if fixed >= min => days.min(SECURITY_BACKOFF_DAYS),
+        _ => days,
     }
 }
 
@@ -840,11 +860,110 @@ impl Database {
         Ok(())
     }
 
+    /// The most severe known vulnerability that updating `attr` from
+    /// `current` to `target` fixes (see [`crate::cve::store::security_fixes`]),
+    /// when the security backoff is on. Lookup errors are logged and count
+    /// as none.
+    async fn fixed_severity(
+        &self,
+        repo_name: &str,
+        attr_path: &str,
+        current: Option<&str>,
+        target: Option<&str>,
+    ) -> Option<VulnSeverity> {
+        self.security_min_severity?;
+        let (current, target) = (current?, target?);
+        match crate::cve::store::security_fixes_for_update(
+            &self.pool, repo_name, attr_path, current, target,
+        )
+        .await
+        {
+            Ok(fixes) => crate::cve::store::max_severity(&fixes),
+            Err(e) => {
+                warn!("{attr_path}: security fix lookup failed: {e:#}");
+                None
+            },
+        }
+    }
+
+    /// Cap the failure backoff of `failed` packages whose failed version
+    /// fixes a vulnerability at or above the security threshold at
+    /// [`SECURITY_BACKOFF_DAYS`] after their last attempt. The vulnerability
+    /// may have been found (or its severity raised) after the failure was
+    /// recorded, so this runs after every CVE scan. Returns the number of
+    /// rows changed.
+    pub async fn apply_security_backoff(&self, repo_name: Option<&str>) -> Result<u64> {
+        let Some(min) = self.security_min_severity else {
+            return Ok(0);
+        };
+        let rows: Vec<(String, String, String, String, String, String)> = sqlx::query_as(
+            r#"
+            SELECT u.repo_name, u.attr_path, u.current_version, u.failed_version,
+                   u.last_attempted, u.next_attempt
+            FROM updates u
+            WHERE u.status = 'failed' AND u.failed_version IS NOT NULL
+              AND u.current_version IS NOT NULL AND u.last_attempted IS NOT NULL
+              AND u.next_attempt IS NOT NULL
+              AND (?1 IS NULL OR u.repo_name = ?1)
+              AND EXISTS (SELECT 1 FROM package_vulnerabilities v
+                          WHERE v.repo_name = u.repo_name AND v.attr_path = u.attr_path
+                            AND v.version = u.current_version AND v.fixed_in_latest = 1)
+            "#,
+        )
+        .bind(repo_name)
+        .fetch_all(&self.pool)
+        .await
+        .context("select failed packages with security fixes")?;
+        let mut changed = 0;
+        for (repo, attr, current, failed, last_attempted, next_attempt) in rows {
+            let fixes = crate::cve::store::security_fixes_for_update(
+                &self.pool, &repo, &attr, &current, &failed,
+            )
+            .await?;
+            if crate::cve::store::max_severity(&fixes).is_none_or(|s| s < min) {
+                continue;
+            }
+            let (Some(last), Some(next)) = (
+                parse_rfc3339(Some(last_attempted)),
+                parse_rfc3339(Some(next_attempt)),
+            ) else {
+                continue;
+            };
+            let cap = last + Duration::days(SECURITY_BACKOFF_DAYS);
+            if next <= cap {
+                continue;
+            }
+            info!(
+                "{}: {} fixes {}; retrying the failed update after {}",
+                attr,
+                failed,
+                crate::cve::store::fixes_list(&fixes),
+                cap.to_rfc3339()
+            );
+            changed += sqlx::query(
+                "UPDATE updates SET next_attempt = ?1 \
+                 WHERE repo_name = ?2 AND attr_path = ?3 AND status = 'failed' \
+                   AND failed_version = ?4",
+            )
+            .bind(cap.to_rfc3339())
+            .bind(&repo)
+            .bind(&attr)
+            .bind(&failed)
+            .execute(&self.pool)
+            .await
+            .context("shorten security fix backoff")?
+            .rows_affected();
+        }
+        Ok(changed)
+    }
+
     /// Record a failed update attempt.
     ///
     /// Writes the full error log to `update_logs` and marks the package as
     /// `failed` with a stepped backoff based on consecutive failures:
-    /// 2 days → 4 days → 6 days (max).
+    /// 2 days → 4 days → 6 days (max), at most [`SECURITY_BACKOFF_DAYS`] when
+    /// the target version fixes a known vulnerability at or above the
+    /// security threshold ([`Database::set_security_min_severity`]).
     pub async fn record_failed_update(&self, failure: &FailedUpdate<'_>) -> Result<()> {
         let now = Utc::now();
         let key = failure.log_key();
@@ -890,8 +1009,18 @@ impl Database {
                 None => line,
             }
         };
-        let backoff_at =
-            |count: i64| (now + Duration::days(failure_backoff_days(count))).to_rfc3339();
+        let fixed = self
+            .fixed_severity(
+                failure.repo_name,
+                failure.attr_path,
+                failure.old_version,
+                failure.new_version,
+            )
+            .await;
+        let min = self.security_min_severity;
+        let backoff_at = |count: i64| {
+            (now + Duration::days(security_failure_backoff_days(count, fixed, min))).to_rfc3339()
+        };
 
         sqlx::query(
             r#"
@@ -1445,6 +1574,129 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(latest.error_log, "retry");
+    }
+
+    #[test]
+    fn security_backoff_steps() {
+        use VulnSeverity::{Critical, High, Low, Medium, Unknown};
+        for (count, fixed, min, days) in [
+            (1, None, Some(High), 2),
+            (2, None, Some(High), 4),
+            (3, None, Some(High), 6),
+            (1, Some(High), Some(High), 1),
+            (2, Some(High), Some(High), 1),
+            (5, Some(Critical), Some(High), 1),
+            (3, Some(Medium), Some(High), 6),
+            (2, Some(Unknown), Some(Low), 4),
+            (2, Some(Unknown), Some(Unknown), 1),
+            (3, Some(Low), Some(Low), 1),
+            (3, Some(Critical), None, 6),
+            (1, Some(Critical), None, 2),
+        ] {
+            assert_eq!(
+                security_failure_backoff_days(count, fixed, min),
+                days,
+                "{count} failures, fixes {fixed:?}, threshold {min:?}"
+            );
+        }
+    }
+
+    /// `curl` at 8.9 (latest 8.10) with a vulnerability of `severity` that
+    /// 8.10 fixes.
+    async fn vulnerable_curl(db: &Database, severity: &str) {
+        sqlx::query(
+            "INSERT INTO updates (repo_name, attr_path, status, current_version, \
+             latest_upstream_version) VALUES ('', 'curl', 'outdated', '8.9', '8.10')",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO package_vulnerabilities (repo_name, attr_path, vuln_id, osv_ids, \
+             version, severity, fixed_in_latest, latest_version, first_seen, last_seen) \
+             VALUES ('', 'curl', 'CVE-1', '[]', '8.9', ?1, 1, '8.10', 't', 't')",
+        )
+        .bind(severity)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    }
+
+    fn curl_failure() -> FailedUpdate<'static> {
+        FailedUpdate {
+            repo_name: "",
+            attr_path: "curl",
+            old_version: Some("8.9"),
+            new_version: Some("8.10"),
+            error_log: "error: boom",
+            ..FailedUpdate::default()
+        }
+    }
+
+    async fn backoff_hours(db: &Database) -> i64 {
+        let rec = db.get_update_record("", "curl").await.unwrap().unwrap();
+        (rec.next_attempt.unwrap() - rec.last_attempted.unwrap()).num_hours()
+    }
+
+    #[tokio::test]
+    async fn security_fixes_back_off_one_day() {
+        for (severity, min, hours) in [
+            ("high", Some(VulnSeverity::High), [24, 24]),
+            ("critical", Some(VulnSeverity::High), [24, 24]),
+            ("medium", Some(VulnSeverity::High), [48, 96]),
+            ("medium", Some(VulnSeverity::Medium), [24, 24]),
+            ("critical", None, [48, 96]),
+        ] {
+            let mut db = setup_db().await;
+            db.set_security_min_severity(min);
+            vulnerable_curl(&db, severity).await;
+            for expected in hours {
+                db.record_failed_update(&curl_failure()).await.unwrap();
+                assert_eq!(backoff_hours(&db).await, expected, "{severity} / {min:?}");
+            }
+        }
+
+        // A failure at an older target than the scan's proves nothing.
+        let db = setup_db().await;
+        vulnerable_curl(&db, "critical").await;
+        db.record_failed_update(&FailedUpdate {
+            new_version: Some("8.9.1"),
+            ..curl_failure()
+        })
+        .await
+        .unwrap();
+        assert_eq!(backoff_hours(&db).await, 48);
+    }
+
+    #[tokio::test]
+    async fn apply_security_backoff_caps_earlier_failures() {
+        let mut db = setup_db().await;
+        db.set_security_min_severity(None);
+        vulnerable_curl(&db, "high").await;
+        db.record_failed_update(&curl_failure()).await.unwrap();
+        db.record_failed_update(&curl_failure()).await.unwrap();
+        assert_eq!(backoff_hours(&db).await, 96);
+
+        // Off: nothing changes.
+        assert_eq!(db.apply_security_backoff(None).await.unwrap(), 0);
+        db.set_security_min_severity(Some(VulnSeverity::Critical));
+        assert_eq!(db.apply_security_backoff(None).await.unwrap(), 0);
+        // Other repo.
+        db.set_security_min_severity(Some(VulnSeverity::High));
+        assert_eq!(db.apply_security_backoff(Some("x")).await.unwrap(), 0);
+
+        assert_eq!(db.apply_security_backoff(Some("")).await.unwrap(), 1);
+        assert_eq!(backoff_hours(&db).await, 24);
+        // Idempotent.
+        assert_eq!(db.apply_security_backoff(None).await.unwrap(), 0);
+        assert_eq!(
+            db.get_update_record("", "curl")
+                .await
+                .unwrap()
+                .unwrap()
+                .failure_count,
+            2
+        );
     }
 
     #[test]

@@ -24,7 +24,10 @@
 //! Checks that find nothing to do back off 2 days → 4 days → 6 days (max).
 //! Failed attempts back off by consecutive failure count: 2 days → 4 days →
 //! 6 days (max). Successful updates reset the backoff to 2 days and clear the
-//! failure counter.
+//! failure counter. A failed update that would fix a known vulnerability at
+//! or above the security threshold (`--security-min-severity`, default
+//! high; see [`crate::cve::store::security_fixes`]) backs off for at most
+//! one day.
 //!
 //! ## Connection Pool and Cleanup
 //!
@@ -71,6 +74,7 @@ pub use watch::{
     SourcePackage, SourcePoll, SourcePollState, WatchCycleKind, WatchCycleStats, WatchedRepoInfo,
 };
 
+use crate::cve::scan::VulnSeverity;
 use crate::vcs_sources::{SemverStrategy, VersionPolicy};
 
 /// Parse an optional RFC 3339 timestamp string into UTC, ignoring parse errors.
@@ -145,7 +149,18 @@ impl std::fmt::Display for RebuildBucket {
 #[derive(Clone)]
 pub struct Database {
     pool: SqlitePool,
+    /// Failed updates that fix a known vulnerability at least this severe
+    /// back off for at most [`SECURITY_BACKOFF_DAYS`]; `None` turns that off
+    /// (`--security-min-severity`).
+    security_min_severity: Option<VulnSeverity>,
 }
+
+/// Default of `--security-min-severity`.
+pub const DEFAULT_SECURITY_MIN_SEVERITY: Option<VulnSeverity> = Some(VulnSeverity::High);
+
+/// Longest failure backoff (days) of an update that fixes a vulnerability at
+/// or above the security threshold.
+pub const SECURITY_BACKOFF_DAYS: i64 = 1;
 
 impl From<SqlitePool> for Database {
     /// Construct a `Database` from a pre-built `SqlitePool`.
@@ -155,7 +170,10 @@ impl From<SqlitePool> for Database {
     /// [`Database::new`]'s schema-bootstrap steps when the test fixture
     /// has already run them.
     fn from(pool: SqlitePool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            security_min_severity: DEFAULT_SECURITY_MIN_SEVERITY,
+        }
     }
 }
 
@@ -253,7 +271,7 @@ impl Database {
 
         debug!("Database migrations completed");
 
-        let db = Self { pool };
+        let db = Self::from(pool);
 
         // State the SQL migrations can't derive (needs Rust version comparison).
         // Best effort: a failure here must not stop the CLI or the dashboard.
@@ -274,7 +292,14 @@ impl Database {
             debug!("Failed to cleanup Repology cache: {}", e);
         }
 
-        Ok(Self { pool })
+        Ok(Self::from(pool))
+    }
+
+    /// Set the severity at which a failed update's backoff is capped at
+    /// [`SECURITY_BACKOFF_DAYS`] (`None`: never). Set it before cloning the
+    /// handle; clones keep the value they were made with.
+    pub fn set_security_min_severity(&mut self, min: Option<VulnSeverity>) {
+        self.security_min_severity = min;
     }
 
     /// Get a reference to the database connection pool

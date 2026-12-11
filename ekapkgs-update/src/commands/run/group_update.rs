@@ -1447,6 +1447,35 @@ async fn create_group_pr(
         ));
     }
 
+    // Known vulnerabilities the members' new versions fix (last CVE scan).
+    let mut security_lines = Vec::new();
+    for req in updated {
+        let fixes = opts
+            .pr_enhancements
+            .security_fixes(
+                opts.db,
+                req.repo(),
+                &req.attr_path,
+                &req.current_version,
+                &req.new_version,
+            )
+            .await;
+        if !fixes.is_empty() {
+            security_lines.push(format!(
+                "- `{}`: {}",
+                req.attr_path,
+                crate::cve::store::fixes_list(&fixes)
+            ));
+        }
+    }
+    let fixes_vulnerabilities = !security_lines.is_empty();
+    if fixes_vulnerabilities {
+        body.push_str(&format!(
+            "\n**Fixes known vulnerabilities:**\n\n{}\n",
+            security_lines.join("\n")
+        ));
+    }
+
     let updated_attrs: HashSet<&str> = updated.iter().map(|r| r.attr_path.as_str()).collect();
     let mut verified: Vec<&str> = group
         .verify
@@ -1608,6 +1637,15 @@ async fn create_group_pr(
         )
         .await?;
         info!("group {}: refreshed PR #{}", group.root, pr.number);
+        opts.pr_enhancements
+            .label_security_pr(
+                &config.owner,
+                &config.repo,
+                pr.number,
+                fixes_vulnerabilities,
+                &token,
+            )
+            .await;
         return Ok((pr.html_url, pr.number));
     }
 
@@ -1623,6 +1661,15 @@ async fn create_group_pr(
         draft,
     )
     .await?;
+    opts.pr_enhancements
+        .label_security_pr(
+            &config.owner,
+            &config.repo,
+            pr.number,
+            fixes_vulnerabilities,
+            &token,
+        )
+        .await;
     Ok((pr.html_url, pr.number))
 }
 
