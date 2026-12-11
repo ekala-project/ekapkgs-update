@@ -4,6 +4,7 @@ module Format exposing
     , addDays
     , badge
     , bytes
+    , categoryBadge
     , compact
     , cssPct
     , dash
@@ -793,6 +794,29 @@ type alias Badge =
 badge : String -> String -> Badge
 badge label t =
     { label = label, tone = t }
+
+
+{-| Badge for a failure category (`update_logs.failure_category`): packaging
+problems serious, upstream ones informational, a failed dependency a warning,
+the tool's own and unknown ones neutral.
+-}
+categoryBadge : String -> Badge
+categoryBadge category =
+    let
+        t =
+            if List.member category [ "patch", "missing_dependency", "dependency_version", "source_layout", "hash_mismatch", "configure", "compile", "link", "test", "import_check", "install" ] then
+                "serious"
+
+            else if List.member category [ "source_not_found", "network", "upstream_api", "no_sdist", "fetcher_static" ] then
+                "info"
+
+            else if category == "dependency_failed" then
+                "warn"
+
+            else
+                "neutral"
+    in
+    badge (humanize category) t
 
 
 {-| Badge for a vulnerability severity (`package_vulnerabilities.severity`).

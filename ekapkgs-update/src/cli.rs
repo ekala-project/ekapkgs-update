@@ -459,6 +459,34 @@ pub enum Commands {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Categorize recorded failures (patch, missing_dependency, …)
+    ///
+    /// Classifies `update_logs` rows that have no category or one from an
+    /// older classifier (all rows with `--recompute`). With `--llm`, rows the
+    /// rules leave as `other` or decide only by the build phase are sent to
+    /// the configured LLM (`[llm]`); its answer is kept only when the
+    /// category is valid and its evidence is quoted verbatim from the log.
+    CategorizeFailures {
+        /// Path to SQLite database for tracking updates
+        #[arg(short, long, default_value = DEFAULT_DATABASE_PATH)]
+        database: String,
+        /// Only this repository (a `[[repos]]` name, or `default` for `run` /
+        /// single-repo watch)
+        #[arg(long)]
+        repo: Option<String>,
+        /// Reclassify every row, not only unclassified or outdated ones
+        #[arg(long)]
+        recompute: bool,
+        /// Ask the LLM about rows the rules leave as `other` or phase-only
+        #[arg(long)]
+        llm: bool,
+        /// Print the categories without storing them
+        #[arg(long)]
+        dry_run: bool,
+        /// Print the number of rows per category and source
+        #[arg(long)]
+        stats: bool,
+    },
     /// Delete update history older than a cutoff
     ///
     /// Prunes sessions, phases, failure logs, autofix attempts and watch
@@ -962,9 +990,33 @@ fn apply_nix_build_args(builders: Option<String>, max_jobs: Option<usize>, confi
         extra_args.push("--max-jobs".to_owned());
         extra_args.push(max_jobs.to_string());
     }
+    extra_args.extend(log_lines_args(
+        config.nix.log_lines,
+        std::env::var("NIX_CONFIG").ok().as_deref(),
+    ));
     if !extra_args.is_empty() {
         commands::update::set_extra_nix_build_args(extra_args);
     }
+}
+
+/// Lines of a failed build's log nix prints when not configured: enough for
+/// the failure classifier (and the stored logs) to see the error.
+const DEFAULT_LOG_LINES: u32 = 150;
+
+/// `--option log-lines <n>`: `[nix] log_lines`, else [`DEFAULT_LOG_LINES`]
+/// unless `NIX_CONFIG` already sets it; `0` passes nothing.
+fn log_lines_args(configured: Option<u32>, nix_config: Option<&str>) -> Vec<String> {
+    let lines = match configured {
+        Some(0) => return Vec::new(),
+        Some(n) => n,
+        None if nix_config.is_some_and(|c| c.contains("log-lines")) => return Vec::new(),
+        None => DEFAULT_LOG_LINES,
+    };
+    vec![
+        "--option".to_owned(),
+        "log-lines".to_owned(),
+        lines.to_string(),
+    ]
 }
 
 /// Use config-file values as defaults for CLI arguments.
@@ -1266,6 +1318,26 @@ impl Commands {
                         include_skipped,
                         all,
                         dry_run,
+                    },
+                )
+                .await
+            },
+            Commands::CategorizeFailures {
+                database,
+                repo,
+                recompute,
+                llm,
+                dry_run,
+                stats,
+            } => {
+                commands::categorize_failures::categorize_failures(
+                    commands::categorize_failures::CategorizeOptions {
+                        database,
+                        repo,
+                        recompute,
+                        llm: llm.then_some(config_file.llm),
+                        dry_run,
+                        stats,
                     },
                 )
                 .await
@@ -1583,6 +1655,24 @@ mod tests {
     use clap::{CommandFactory, FromArgMatches};
 
     use super::*;
+
+    #[test]
+    fn log_lines_default_unless_configured() {
+        let args = |n: &str| vec!["--option".to_owned(), "log-lines".to_owned(), n.to_owned()];
+        for (configured, nix_config, expected) in [
+            (None, None, args("150")),
+            (None, Some("experimental-features = flakes"), args("150")),
+            (None, Some("log-lines = 40"), vec![]),
+            (Some(300), Some("log-lines = 40"), args("300")),
+            (Some(0), None, vec![]),
+        ] {
+            assert_eq!(
+                log_lines_args(configured, nix_config),
+                expected,
+                "{configured:?} {nix_config:?}"
+            );
+        }
+    }
 
     fn parse(config: &ConfigFile, argv: &[&str]) -> Args {
         let cmd = apply_config_defaults(Args::command(), config);

@@ -18,6 +18,7 @@ use super::{
     parse_rfc3339,
 };
 use crate::cve::scan::VulnSeverity;
+use crate::failure_category::FailureInput;
 use crate::vcs_sources::compare_version_components;
 
 /// Columns selected for [`UpdateLog`] rows.
@@ -306,6 +307,10 @@ impl Database {
     /// - A `failed` row with no `last_error` (backfilled by
     ///   20261113_legacy_failure_backfill) gets the summary of its newest
     ///   failure log.
+    /// - Failure logs with no category, or one from an older classifier
+    ///   ([`crate::failure_category::CLASSIFIER_VERSION`]), are classified,
+    ///   in chunks and for at most a few seconds per start
+    ///   (`backfill_failure_categories`).
     ///
     /// Returns the number of rows changed.
     pub(crate) async fn repair_derived_state(&self) -> Result<u64> {
@@ -369,6 +374,11 @@ impl Database {
             .rows_affected();
         }
 
+        changed += self
+            .backfill_failure_categories()
+            .await
+            .context("classify failure logs")?;
+
         Ok(changed)
     }
 
@@ -399,6 +409,8 @@ impl Database {
                 failed_version = excluded.failed_version,
                 failure_count = excluded.failure_count,
                 last_error = excluded.last_error,
+                last_failure_category = CASE WHEN excluded.last_error IS NULL THEN NULL
+                    ELSE updates.last_failure_category END,
                 last_checked = excluded.last_checked,
                 next_attempt = excluded.next_attempt
             "#,
@@ -648,6 +660,7 @@ impl Database {
                 failed_version = NULL,
                 failure_count = 0,
                 last_error = NULL,
+                last_failure_category = NULL,
                 last_attempted = excluded.last_attempted,
                 next_attempt = excluded.next_attempt,
                 rebuild_count = COALESCE(excluded.rebuild_count, updates.rebuild_count),
@@ -972,19 +985,46 @@ impl Database {
             failure.attr_path, key
         );
 
+        let pname: Option<String> =
+            sqlx::query_scalar("SELECT pname FROM updates WHERE repo_name = ? AND attr_path = ?")
+                .bind(failure.repo_name)
+                .bind(failure.attr_path)
+                .fetch_optional(&self.pool)
+                .await
+                .context("Failed to read package name")?
+                .flatten();
+        let category = crate::failure_category::classify(&FailureInput {
+            log: failure.error_log,
+            error_type: failure.error_type,
+            phase: failure.phase,
+            attr_path: failure.attr_path,
+            pname: pname.as_deref(),
+            drv_path: Some(&key),
+            new_version: failure.new_version,
+        });
+
         sqlx::query(
             r#"
             INSERT INTO update_logs (drv_path, attr_path, timestamp, status, error_log,
                                      old_version, new_version, repo_name, session_id,
-                                     phase, error_type)
-            VALUES (?, ?, ?, 'failed', ?, ?, ?, ?, ?, ?, ?)
+                                     phase, error_type, failure_category, failure_phase,
+                                     failure_detail, failed_drv, failure_dependency,
+                                     failure_category_source, failure_category_version)
+            VALUES (?, ?, ?, 'failed', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(repo_name, drv_path, COALESCE(new_version, '')) DO UPDATE SET
                 timestamp = excluded.timestamp,
                 error_log = excluded.error_log,
                 old_version = excluded.old_version,
                 session_id = excluded.session_id,
                 phase = excluded.phase,
-                error_type = excluded.error_type
+                error_type = excluded.error_type,
+                failure_category = excluded.failure_category,
+                failure_phase = excluded.failure_phase,
+                failure_detail = excluded.failure_detail,
+                failed_drv = excluded.failed_drv,
+                failure_dependency = excluded.failure_dependency,
+                failure_category_source = excluded.failure_category_source,
+                failure_category_version = excluded.failure_category_version
             "#,
         )
         .bind(&key)
@@ -997,6 +1037,13 @@ impl Database {
         .bind(failure.session_id)
         .bind(failure.phase)
         .bind(failure.error_type)
+        .bind(category.category.as_str())
+        .bind(category.phase.as_deref())
+        .bind(category.detail.as_deref())
+        .bind(category.failed_drv.as_deref())
+        .bind(category.dependency_failed)
+        .bind(category.source.as_str())
+        .bind(crate::failure_category::CLASSIFIER_VERSION)
         .execute(&self.pool)
         .await
         .context("Failed to record failed update log")?;
@@ -1025,15 +1072,16 @@ impl Database {
         sqlx::query(
             r#"
             INSERT INTO updates (repo_name, attr_path, status, current_version, failed_version,
-                                 failure_count, last_error, last_session_id, last_attempted,
-                                 next_attempt)
-            VALUES (?, ?, 'failed', ?, ?, 1, ?, ?, ?, ?)
+                                 failure_count, last_error, last_failure_category,
+                                 last_session_id, last_attempted, next_attempt)
+            VALUES (?, ?, 'failed', ?, ?, 1, ?, ?, ?, ?, ?)
             ON CONFLICT(repo_name, attr_path) DO UPDATE SET
                 status = 'failed',
                 current_version = COALESCE(excluded.current_version, updates.current_version),
                 failed_version = excluded.failed_version,
                 failure_count = updates.failure_count + 1,
                 last_error = excluded.last_error,
+                last_failure_category = excluded.last_failure_category,
                 last_session_id = excluded.last_session_id,
                 last_attempted = excluded.last_attempted,
                 next_attempt = CASE updates.failure_count + 1
@@ -1047,6 +1095,7 @@ impl Database {
         .bind(failure.old_version)
         .bind(failure.new_version)
         .bind(&summary)
+        .bind(category.category.as_str())
         .bind(failure.session_id)
         .bind(now.to_rfc3339())
         .bind(backoff_at(1))
@@ -1424,7 +1473,14 @@ mod tests {
         apply_migrations(&pool, 20261111..).await;
 
         let db = Database::from(pool);
-        assert_eq!(db.repair_derived_state().await.unwrap(), 3);
+        // Three package rows, and the three failure logs classified.
+        assert_eq!(db.repair_derived_state().await.unwrap(), 6);
+        let unclassified: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM update_logs WHERE failure_category IS NULL")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(unclassified, 0);
         // Idempotent.
         assert_eq!(db.repair_derived_state().await.unwrap(), 0);
 

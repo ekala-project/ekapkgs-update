@@ -433,6 +433,12 @@ logEntry now showPackage l =
 
                 Nothing ->
                     False
+
+        categoryTip =
+            String.concat
+                [ Maybe.withDefault "" (Maybe.map (\t -> " · " ++ t) l.errorType)
+                , Maybe.withDefault "" (Maybe.map (\p -> " · failed in " ++ p) l.failurePhase)
+                ]
     in
     details_ [ class "log-entry" ]
         [ summary []
@@ -442,8 +448,18 @@ logEntry now showPackage l =
 
                   else
                     []
-                , if nonEmpty l.errorType then
-                    [ badge (Format.badge (Maybe.withDefault "" l.errorType) "critical"), text " " ]
+                , case l.failureCategory of
+                    Just category ->
+                        [ span [ title ("Failure category" ++ categoryTip) ] [ badge (Format.categoryBadge category) ], text " " ]
+
+                    Nothing ->
+                        if nonEmpty l.errorType then
+                            [ badge (Format.badge (Maybe.withDefault "" l.errorType) "critical"), text " " ]
+
+                        else
+                            []
+                , if l.failureDependency == Just True then
+                    [ span [ class "tag", title "The failing derivation is a dependency, not the package itself" ] [ text "dependency" ], text " " ]
 
                   else
                     []
@@ -453,11 +469,15 @@ logEntry now showPackage l =
                   else
                     []
                 , [ span [ class "muted" ] [ ver l.oldVersion, text " → ", ver l.newVersion, text " · ", ts now (Just l.timestamp) ] ]
-                , if lastLine == "" then
-                    []
+                , case ( l.failureDetail, lastLine ) of
+                    ( Just detail, _ ) ->
+                        [ text " ", span [ class "log-summary" ] [ text (Format.truncate 180 detail) ] ]
 
-                  else
-                    [ text " ", span [ class "log-summary" ] [ text lastLine ] ]
+                    ( Nothing, "" ) ->
+                        []
+
+                    ( Nothing, _ ) ->
+                        [ text " ", span [ class "log-summary" ] [ text lastLine ] ]
                 ]
             )
         , div [ class "log-meta small" ]

@@ -9,7 +9,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use chrono::{Duration, Utc};
 use http_body_util::BodyExt;
 use hyper::Request;
-use serde_json::Value;
+use serde_json::{Value, json};
 use sqlx::SqlitePool;
 use sqlx::sqlite::SqlitePoolOptions;
 use tower::ServiceExt;
@@ -98,14 +98,17 @@ INSERT INTO update_phases (session_id, repo_name, attr_path, phase, started_at, 
     AGO(195), AGO(194), 3000, 'success', NULL, NULL, NULL);
 
 INSERT INTO update_logs (drv_path, repo_name, attr_path, timestamp, status, error_log,
-    old_version, new_version, session_id, phase, error_type) VALUES
+    old_version, new_version, session_id, phase, error_type, failure_category, failure_phase,
+    failure_detail, failure_dependency, failure_category_source, failure_category_version) VALUES
   ('/nix/store/abc-python3.12-requests-2.32.0.drv', '', 'python3Packages.requests', AGO(70),
     'failed', 'error: builder failed
 hash mismatch in fixed-output derivation', '2.31.0', '2.32.0',
-    'a1b2c3d4-0000-4000-8000-000000000001', 'build', 'BuildError'),
+    'a1b2c3d4-0000-4000-8000-000000000001', 'build', 'BuildError', 'hash_mismatch',
+    'buildPhase', 'requests-vendor', 1, 'rule', 1),
   ('extra:hello@2.12', 'extra', 'hello', AGO(90), 'failed',
     'START-OF-LOG ' || replace(hex(zeroblob(4000)), '00', 'x ') || ' final line: HashError',
-    '2.10', '2.12', NULL, 'source_hash_update', 'HashError');
+    '2.10', '2.12', NULL, 'source_hash_update', 'HashError', NULL, NULL, NULL, NULL, NULL,
+    NULL);
 
 INSERT INTO watched_repos (name, upstream, path, entrypoint, base_branch, fork_remote,
     head_commit, head_subject, sync_status, sync_error, last_synced_at, index_status,
@@ -807,6 +810,13 @@ async fn api_failures() {
     assert!(all["facets"]["repos"].is_array());
     assert!(all["facets"]["phases"].is_array());
     assert!(all["facets"]["error_types"].is_array());
+    assert_eq!(
+        all["facets"]["categories"],
+        json!([
+            { "category": null, "count": 1 },
+            { "category": "hash_mismatch", "count": 1 },
+        ])
+    );
 
     let drvs = |body: &Value| -> Vec<String> {
         body["logs"]
@@ -832,6 +842,15 @@ async fn api_failures() {
         drvs(&phase),
         ["/nix/store/abc-python3.12-requests-2.32.0.drv"]
     );
+
+    let category = api(&app, "/api/failures?category=hash_mismatch").await;
+    assert_eq!(attrs(&category, "logs"), ["python3Packages.requests"]);
+    let log = &category["logs"][0];
+    assert_eq!(log["failure_category"], "hash_mismatch");
+    assert_eq!(log["failure_phase"], "buildPhase");
+    assert_eq!(log["failure_detail"], "requests-vendor");
+    assert_eq!(log["failure_dependency"], true);
+    assert_eq!(api(&app, "/api/failures?category=patch").await["total"], 0);
 
     let none = api(&app, "/api/failures?q=zzz").await;
     assert_eq!(none["total"], 0);

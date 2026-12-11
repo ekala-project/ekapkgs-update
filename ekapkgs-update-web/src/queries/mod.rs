@@ -130,7 +130,8 @@ macro_rules! log_columns {
         "l.drv_path, l.repo_name, l.attr_path, l.timestamp, l.status, l.old_version, \
          l.new_version, l.session_id, l.phase, l.error_type, \
          CASE WHEN length(l.error_log) > 6000 THEN substr(l.error_log, -6000) \
-         ELSE l.error_log END AS log_tail, length(l.error_log) AS log_len"
+         ELSE l.error_log END AS log_tail, length(l.error_log) AS log_len, \
+         l.failure_category, l.failure_phase, l.failure_detail, l.failure_dependency"
     };
 }
 
