@@ -440,15 +440,15 @@ async fn run_group(
 }
 
 /// What a member records when its group failed: the member that failed its
-/// own error, every other member `group <root> failed: <attr> (<phase>)`.
+/// own error, every other member `group <root> failed: <attr> (<phase>)`
+/// ([`crate::groups::failure_message`], parsed back by the `groups` command).
 fn member_failure(root: &str, failure: &GroupFailure, member: &str) -> (UpdateError, String) {
     if member == failure.attr_path {
         return (failure.error.clone(), failure.error_log.clone());
     }
     let details = format!(
-        "group {root} failed: {} ({}): {}",
-        failure.attr_path,
-        failure.error.phase(),
+        "{}: {}",
+        crate::groups::failure_message(root, &failure.attr_path, failure.error.phase().as_str()),
         failure.error.summary()
     );
     let error = UpdateError::InfrastructureError {

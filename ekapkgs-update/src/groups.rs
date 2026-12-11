@@ -171,9 +171,59 @@ pub fn dependency_order(
     order
 }
 
+/// The error a group member records when another member (`attr`, failing in
+/// `phase`) failed the group: `group <root> failed: <attr> (<phase>)`.
+pub fn failure_message(root: &str, attr: &str, phase: &str) -> String {
+    format!("group {root} failed: {attr} ({phase})")
+}
+
+/// The cause named by a [`failure_message`] at the start of `text`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupFailureCause {
+    pub root: String,
+    pub attr: String,
+    pub phase: String,
+}
+
+/// Parse a [`failure_message`] at the start of `text` (anything after it,
+/// such as `: <summary>`, is ignored).
+pub fn parse_failure_message(text: &str) -> Option<GroupFailureCause> {
+    let rest = text.trim_start().strip_prefix("group ")?;
+    let (root, rest) = rest.split_once(" failed: ")?;
+    let (attr, rest) = rest.split_once(" (")?;
+    let (phase, _) = rest.split_once(')')?;
+    let valid = |s: &str| !s.is_empty() && !s.contains(char::is_whitespace);
+    (valid(root) && valid(attr) && valid(phase)).then(|| GroupFailureCause {
+        root: root.to_owned(),
+        attr: attr.to_owned(),
+        phase: phase.to_owned(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failure_message_round_trips() {
+        let message = failure_message("aws-crt-cpp", "aws-c-io", "build");
+        assert_eq!(message, "group aws-crt-cpp failed: aws-c-io (build)");
+        let cause = GroupFailureCause {
+            root: "aws-crt-cpp".to_owned(),
+            attr: "aws-c-io".to_owned(),
+            phase: "build".to_owned(),
+        };
+        for (text, expected) in [
+            (message.clone(), Some(cause.clone())),
+            (format!("{message}: error: boom"), Some(cause)),
+            ("build: error: boom".to_owned(), None),
+            ("group x failed: ".to_owned(), None),
+            ("group  failed: a (build)".to_owned(), None),
+            ("group x failed: a b (build)".to_owned(), None),
+        ] {
+            assert_eq!(parse_failure_message(&text), expected, "{text}");
+        }
+    }
 
     fn known(attrs: &[&str]) -> HashSet<String> {
         attrs.iter().map(|s| (*s).to_owned()).collect()

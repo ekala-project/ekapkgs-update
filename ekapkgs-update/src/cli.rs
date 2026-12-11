@@ -305,6 +305,25 @@ pub enum Commands {
         #[arg(short, long, default_value = DEFAULT_DATABASE_PATH)]
         database: String,
     },
+    /// Show update groups (`passthru.ekapkgs-update.parent`)
+    ///
+    /// Without a target, one line per group: members, pending members, the
+    /// open group PR and the last group failure. With a root or any member,
+    /// the group's tree and each member's state.
+    Groups {
+        /// A group root or member (attr path); omit to list every group
+        target: Option<String>,
+        /// Only this repository (a `[[repos]]` name, or `default` for `run` /
+        /// single-repo watch)
+        #[arg(long)]
+        repo: Option<String>,
+        /// Output format
+        #[arg(long, value_enum, default_value_t = commands::groups::GroupsFormat::Text)]
+        format: commands::groups::GroupsFormat,
+        /// Path to SQLite database for tracking updates
+        #[arg(short, long, default_value = DEFAULT_DATABASE_PATH)]
+        database: String,
+    },
     /// Inspect detailed failure information for a package
     Inspect {
         /// Package attribute path to inspect
@@ -1076,6 +1095,12 @@ impl Commands {
                 repo,
                 database,
             } => commands::log::show_log(database, identifier, repo).await,
+            Commands::Groups {
+                target,
+                repo,
+                format,
+                database,
+            } => commands::groups::groups(database, repo, target, format).await,
             Commands::Inspect {
                 identifier,
                 repo,
