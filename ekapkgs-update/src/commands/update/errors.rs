@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::types::UpdatePhase;
+use crate::failure_category::{FailureCategory, FailureInput};
 
 /// Structured error types for LLM understanding
 ///
@@ -319,9 +320,25 @@ impl UpdateError {
     /// based on the phase it occurred in and its message.
     pub fn classify(phase: UpdatePhase, attr_path: &str, error: &anyhow::Error) -> Self {
         let details = format!("{error:#}");
-        let lower = details.to_ascii_lowercase();
+        // Without warnings: nix's substituter noise (`unable to download
+        // '…/nix-cache-info': HTTP error 401`) is not this failure's cause.
+        let lower = crate::failure_category::strip_warnings(&details).to_ascii_lowercase();
+        let category = crate::failure_category::classify(&FailureInput {
+            log: &details,
+            phase: Some(phase.as_str()),
+            attr_path,
+            ..FailureInput::default()
+        });
+        let failed_download = matches!(
+            category.category,
+            FailureCategory::Network | FailureCategory::SourceNotFound
+        );
+        // A failed derivation build is a network error only when it was a
+        // download that failed.
+        let network_build = !crate::failure_category::is_build_failure(&details) || failed_download;
         let status_code = http_status_code(&lower);
-        let looks_network = status_code.is_some()
+        let looks_network = failed_download
+            || status_code.is_some()
             || [
                 "error sending request",
                 "connection refused",
@@ -361,7 +378,7 @@ impl UpdateError {
                 details,
             },
             UpdatePhase::SourceHashUpdate | UpdatePhase::DependencyHashUpdate
-                if looks_network && !lower.contains("builder for") =>
+                if looks_network && network_build =>
             {
                 UpdateError::NetworkError {
                     phase,
@@ -376,7 +393,7 @@ impl UpdateError {
             | UpdatePhase::PatchRecovery => UpdateError::BuildError {
                 phase,
                 exit_code: 1,
-                suspected_cause: suspect_build_cause(&details),
+                suspected_cause: crate::failure_category::build_failure_cause(&category),
                 stderr: details,
             },
             UpdatePhase::Testing => UpdateError::TestError {
@@ -438,47 +455,6 @@ fn http_status_code(lower: &str) -> Option<u16> {
         let with_reason = lower.contains(&format!("{code} {reason}"));
         (with_prefix || with_reason).then_some(code)
     })
-}
-
-/// Best-effort guess at a build failure cause from its log text.
-fn suspect_build_cause(log: &str) -> Option<BuildFailureCause> {
-    let lower = log.to_ascii_lowercase();
-    if lower.contains("hunk") && lower.contains("failed")
-        || lower.contains("reversed (or previously applied) patch")
-    {
-        let patch_file = log
-            .lines()
-            .find_map(|l| l.trim().strip_prefix("applying patch "))
-            .unwrap_or("")
-            .to_owned();
-        return Some(BuildFailureCause::ObsoletePatch { patch_file });
-    }
-    if lower.contains("undefined reference to") {
-        let missing_symbol = log
-            .split("undefined reference to")
-            .nth(1)
-            .and_then(|rest| rest.split(['`', '\'', '\n']).find(|s| !s.trim().is_empty()))
-            .unwrap_or("")
-            .trim()
-            .to_owned();
-        return Some(BuildFailureCause::LinkError { missing_symbol });
-    }
-    for marker in [
-        "modulenotfounderror: no module named ",
-        "no package '",
-        "could not find ",
-    ] {
-        if let Some(idx) = lower.find(marker) {
-            let rest = &log[idx + marker.len()..];
-            let package: String = rest
-                .trim_start_matches(['\'', '"'])
-                .chars()
-                .take_while(|c| !c.is_whitespace() && *c != '\'' && *c != '"')
-                .collect();
-            return Some(BuildFailureCause::MissingDependency { package });
-        }
-    }
-    None
 }
 
 #[cfg(test)]
@@ -553,20 +529,62 @@ mod classify_tests {
         }
     }
 
+    /// `suspected_cause` comes from the failure classifier.
+    fn cause(log: &str) -> Option<BuildFailureCause> {
+        match UpdateError::classify(UpdatePhase::Build, "pkg", &anyhow::anyhow!("{log}")) {
+            UpdateError::BuildError {
+                suspected_cause, ..
+            } => suspected_cause,
+            other => panic!("not a build error: {other:?}"),
+        }
+    }
+
     #[test]
     fn suspects_common_build_causes() {
         assert!(matches!(
-            suspect_build_cause("ModuleNotFoundError: No module named 'foo'"),
+            cause("ModuleNotFoundError: No module named 'foo'"),
             Some(BuildFailureCause::MissingDependency { package }) if package == "foo"
         ));
         assert!(matches!(
-            suspect_build_cause("main.c: undefined reference to `bar'"),
+            cause("main.c: undefined reference to `bar'"),
             Some(BuildFailureCause::LinkError { missing_symbol }) if missing_symbol == "bar"
         ));
         assert!(matches!(
-            suspect_build_cause("applying patch fix.patch\nHunk #1 FAILED at 10."),
-            Some(BuildFailureCause::ObsoletePatch { .. })
+            cause("applying patch /nix/store/x/fix.patch\npatching file a.c\nHunk #1 FAILED at 10."),
+            Some(BuildFailureCause::ObsoletePatch { patch_file }) if patch_file == "fix.patch"
         ));
-        assert!(suspect_build_cause("random failure").is_none());
+        assert!(cause("random failure").is_none());
+        // "chunk" contains "hunk" and every build log says "failed": the old
+        // substring check called this an obsolete patch.
+        assert!(cause("processing chunk 3 of 7\nbuild failed").is_none());
+    }
+
+    #[test]
+    fn build_failures_are_not_network_errors() {
+        // Current nix prints `Cannot build`, which the old `builder for`
+        // guard missed; the 401 is a substituter warning.
+        let log = "warning: unable to download 'https://cache/nix-cache-info': HTTP error 401\n\
+                   error: Cannot build '/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-foo-1.0.drv'.\n\
+                   Reason: builder failed with exit code 1.\n\
+                   Last 2 log lines:\n\
+                   > Running phase: buildPhase\n\
+                   > foo.c:1:2: error: expected ';'";
+        let err = UpdateError::classify(
+            UpdatePhase::SourceHashUpdate,
+            "foo",
+            &anyhow::anyhow!("{log}"),
+        );
+        assert_eq!(err.error_type_name(), "BuildError");
+        // A source download that failed is still a network error.
+        let log = "error: Cannot build '/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-foo-1.0.tar.gz.drv'.\n\
+                   Last 2 log lines:\n\
+                   > curl: (22) The requested URL returned error: 404\n\
+                   > error: cannot download foo-1.0.tar.gz from any mirror";
+        let err = UpdateError::classify(
+            UpdatePhase::SourceHashUpdate,
+            "foo",
+            &anyhow::anyhow!("{log}"),
+        );
+        assert_eq!(err.error_type_name(), "NetworkError");
     }
 }

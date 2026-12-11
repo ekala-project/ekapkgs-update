@@ -200,6 +200,11 @@ pub struct NixConfig {
     /// Maximum number of local build jobs.
     /// Passed as `--max-jobs` to `nix-build`.
     pub max_jobs: Option<usize>,
+
+    /// Lines of a failed build's log nix prints (`--option log-lines`).
+    /// Default 150 (nix's own default is 25, too few for the failure
+    /// classifier to see the error); `0` leaves nix's setting alone.
+    pub log_lines: Option<u32>,
 }
 
 /// GitHub App credentials. Without them, `GITHUB_TOKEN` is used.

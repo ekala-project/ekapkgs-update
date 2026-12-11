@@ -24,6 +24,22 @@ pub struct LogRow {
     pub log_tail: String,
     /// Full length of `error_log` in characters.
     pub log_len: i64,
+    /// `FailureCategory` name (`patch`, `missing_dependency`, …); NULL until
+    /// classified.
+    pub failure_category: Option<String>,
+    /// Stdenv phase the failing derivation was in (`buildPhase`).
+    pub failure_phase: Option<String>,
+    /// What failed: dependency, patch file, symbol, test id, URL, ….
+    pub failure_detail: Option<String>,
+    /// The failing derivation is not the package's own.
+    pub failure_dependency: Option<bool>,
+}
+
+/// Number of failures per category (`None` = not classified yet).
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct CategoryCount {
+    pub category: Option<String>,
+    pub count: i64,
 }
 
 /// Filters for `/failures`.
@@ -33,12 +49,13 @@ pub struct FailureFilter {
     pub repo: Option<String>,
     pub phase: Option<String>,
     pub error_type: Option<String>,
+    pub category: Option<String>,
 }
 
-/// ?1 like-pattern, ?2 repo, ?3 phase, ?4 error type.
+/// ?1 like-pattern, ?2 repo, ?3 phase, ?4 error type, ?5 category.
 const FILTER_SQL: &str = " WHERE (?1 IS NULL OR l.attr_path LIKE ?1 ESCAPE '\\') \
      AND (?2 IS NULL OR l.repo_name = ?2) AND (?3 IS NULL OR l.phase = ?3) \
-     AND (?4 IS NULL OR l.error_type = ?4)";
+     AND (?4 IS NULL OR l.error_type = ?4) AND (?5 IS NULL OR l.failure_category = ?5)";
 
 /// One page of failures, newest first.
 pub async fn list(
@@ -48,7 +65,7 @@ pub async fn list(
     offset: i64,
 ) -> sqlx::Result<Vec<LogRow>> {
     let sql = format!(
-        "SELECT {} FROM update_logs l{FILTER_SQL} ORDER BY l.timestamp DESC LIMIT ?5 OFFSET ?6",
+        "SELECT {} FROM update_logs l{FILTER_SQL} ORDER BY l.timestamp DESC LIMIT ?6 OFFSET ?7",
         log_columns!()
     );
     sqlx::query_as(&sql)
@@ -56,6 +73,7 @@ pub async fn list(
         .bind(filter.repo.as_deref())
         .bind(filter.phase.as_deref())
         .bind(filter.error_type.as_deref())
+        .bind(filter.category.as_deref())
         .bind(limit)
         .bind(offset)
         .fetch_all(pool)
@@ -70,6 +88,7 @@ pub async fn count(pool: &SqlitePool, filter: &FailureFilter) -> sqlx::Result<i6
         .bind(filter.repo.as_deref())
         .bind(filter.phase.as_deref())
         .bind(filter.error_type.as_deref())
+        .bind(filter.category.as_deref())
         .fetch_one(pool)
         .await
 }
@@ -90,6 +109,16 @@ pub async fn facets(pool: &SqlitePool) -> sqlx::Result<(Vec<String>, Vec<String>
     .fetch_all(pool)
     .await?;
     Ok((repos, phases, error_types))
+}
+
+/// Failures per category, most frequent first (the category facet).
+pub async fn category_counts(pool: &SqlitePool) -> sqlx::Result<Vec<CategoryCount>> {
+    sqlx::query_as(
+        "SELECT failure_category AS category, COUNT(*) AS count FROM update_logs \
+         GROUP BY failure_category ORDER BY count DESC, category",
+    )
+    .fetch_all(pool)
+    .await
 }
 
 /// Failure logs recorded for a session.

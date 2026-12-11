@@ -9,6 +9,7 @@ mod config;
 mod cve;
 mod database;
 mod directory_diff;
+mod failure_category;
 mod git;
 mod github;
 mod gitlab;

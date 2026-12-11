@@ -10,6 +10,7 @@ pub mod config;
 pub mod cve;
 pub mod database;
 pub mod directory_diff;
+pub mod failure_category;
 pub mod git;
 pub mod github;
 pub mod gitlab;
