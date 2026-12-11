@@ -1,3 +1,4 @@
+mod attrs;
 mod branch_git;
 mod checker;
 pub(crate) mod claude_fix;

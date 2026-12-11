@@ -167,6 +167,10 @@ pub(super) struct RunGroups {
     /// The enumeration stopped early (stream error, failed `iets`): `known`
     /// is partial, so the stored groups must not be replaced from it.
     incomplete: std::sync::atomic::AtomicBool,
+    /// The enumeration was limited to named attrs (`run --attr`): `known`
+    /// is a subset by design, so stored groups of packages not evaluated
+    /// are kept, and parents are resolved against every tracked attr path.
+    partial: bool,
     /// Requests passed through as single jobs (a root checked before any
     /// child declared it): not to be proposed again by a group job.
     dispatched_alone: Mutex<HashSet<String>>,
@@ -184,6 +188,43 @@ impl RunGroups {
             previous_parents,
             ..Self::default()
         }
+    }
+
+    /// Limit the bookkeeping to an attr-limited run (see `partial`).
+    pub(super) fn set_partial(&mut self) {
+        self.partial = true;
+    }
+
+    /// Every attr path the enumeration produced so far.
+    pub(super) fn known(&self) -> HashSet<String> {
+        lock(&self.known).clone()
+    }
+
+    /// The stored update groups `named` (attr path components) belong to:
+    /// root → every stored member (the root included), for the named attrs
+    /// that are in a group.
+    pub(super) fn stored_groups_of(&self, named: &[Vec<String>]) -> BTreeMap<String, Vec<String>> {
+        let same = |attr: &str| {
+            super::attrs::parse_attr_path(attr).is_ok_and(|path| named.contains(&path))
+        };
+        let roots: HashSet<&str> = self
+            .previous_roots
+            .iter()
+            .filter(|(attr, root)| same(attr) || same(root))
+            .map(|(_, root)| root.as_str())
+            .collect();
+        let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (attr, root) in &self.previous_roots {
+            if roots.contains(root.as_str()) {
+                groups.entry(root.clone()).or_default().push(attr.clone());
+            }
+        }
+        for (root, members) in &mut groups {
+            if !members.contains(root) {
+                members.push(root.clone());
+            }
+        }
+        groups
     }
 
     pub(super) fn note_known(&self, attr: &str) {
@@ -237,7 +278,7 @@ impl RunGroups {
         repo: &str,
         held: Vec<UpdateRequest>,
     ) -> Vec<UpdateJob> {
-        let known = lock(&self.known).clone();
+        let mut known = lock(&self.known).clone();
         let declared = lock(&self.declared).clone();
         let incomplete = self.incomplete.load(std::sync::atomic::Ordering::Relaxed);
 
@@ -252,8 +293,16 @@ impl RunGroups {
             }
         }
         // Packages gone from the repo leave their groups (only known when
-        // the enumeration completed).
-        if !incomplete {
+        // the whole set was enumerated, completely).
+        if self.partial {
+            // Resolve parents (`a.b.p`, `a.p`, `p`) against every package,
+            // not just the few evaluated.
+            match db.attr_paths(repo).await {
+                Ok(tracked) => known.extend(tracked),
+                Err(e) => warn!("Failed to load tracked packages: {e:#}"),
+            }
+            known.extend(self.previous_roots.keys().cloned());
+        } else if !incomplete {
             parents.retain(|attr, _| known.is_empty() || known.contains(attr));
         }
         parents.extend(resolve_declarations(fresh, &known, "run"));
@@ -309,6 +358,100 @@ mod tests {
         groups.note_known("aws-crt-cpp");
         groups.finish(&db, "", Vec::new()).await;
         assert!(db.group_roots("").await.unwrap().is_empty());
+    }
+
+    /// `run --attr`: evaluating a few packages keeps the other stored
+    /// groups, and resolves new declarations against every tracked package.
+    #[tokio::test]
+    async fn attr_limited_run_keeps_stored_groups() {
+        let db = setup_db().await;
+        for attr in ["aws-c-io", "aws-crt-cpp", "hello", "scope.aws-c-s3"] {
+            db.upsert_package_info("", attr, "1.0", &PackageInfo::default())
+                .await
+                .unwrap();
+        }
+        let parents = BTreeMap::from([("aws-c-io".to_owned(), "aws-crt-cpp".to_owned())]);
+        db.replace_groups("", &parents, &resolve_roots(&parents))
+            .await
+            .unwrap();
+
+        let mut groups = RunGroups::load(&db, "").await;
+        groups.set_partial();
+        groups.note_known("hello");
+        groups.note_declaration("hello", None);
+        // A scoped child naming a top-level parent that wasn't evaluated.
+        groups.note_known("scope.aws-c-s3");
+        groups.note_declaration("scope.aws-c-s3", Some("aws-crt-cpp".to_owned()));
+        groups.finish(&db, "", Vec::new()).await;
+
+        let roots = db.group_roots("").await.unwrap();
+        assert_eq!(
+            roots.get("aws-c-io").map(String::as_str),
+            Some("aws-crt-cpp")
+        );
+        assert_eq!(
+            roots.get("scope.aws-c-s3").map(String::as_str),
+            Some("aws-crt-cpp")
+        );
+        assert_eq!(roots.get("hello"), None);
+    }
+
+    #[tokio::test]
+    async fn stored_groups_of_named_attrs() {
+        let db = setup_db().await;
+        for attr in [
+            "aws-c-io",
+            "aws-c-s3",
+            "aws-crt-cpp",
+            "\"389-ds-base\"",
+            "hello",
+        ] {
+            db.upsert_package_info("", attr, "1.0", &PackageInfo::default())
+                .await
+                .unwrap();
+        }
+        let parents = BTreeMap::from([
+            ("aws-c-io".to_owned(), "aws-crt-cpp".to_owned()),
+            ("aws-c-s3".to_owned(), "aws-crt-cpp".to_owned()),
+            ("\"389-ds-base\"".to_owned(), "ds-label".to_owned()),
+        ]);
+        db.replace_groups("", &parents, &resolve_roots(&parents))
+            .await
+            .unwrap();
+        let groups = RunGroups::load(&db, "").await;
+        let named = |attrs: &[&str]| -> Vec<Vec<String>> {
+            attrs
+                .iter()
+                .map(|a| crate::commands::run::attrs::parse_attr_path(a).unwrap())
+                .collect()
+        };
+        let aws = (
+            "aws-crt-cpp".to_owned(),
+            vec![
+                "aws-c-io".to_owned(),
+                "aws-c-s3".to_owned(),
+                "aws-crt-cpp".to_owned(),
+            ],
+        );
+        type Groups = BTreeMap<String, Vec<String>>;
+        let cases: Vec<(Vec<Vec<String>>, Groups)> = vec![
+            (named(&["hello"]), BTreeMap::new()),
+            (named(&["aws-c-io"]), BTreeMap::from([aws.clone()])),
+            // Naming the root brings its members.
+            (named(&["aws-crt-cpp"]), BTreeMap::from([aws])),
+            // Quoting doesn't matter; a label root is listed (and then
+            // skipped by the select when it is not a package).
+            (
+                named(&["389-ds-base"]),
+                BTreeMap::from([(
+                    "ds-label".to_owned(),
+                    vec!["\"389-ds-base\"".to_owned(), "ds-label".to_owned()],
+                )]),
+            ),
+        ];
+        for (named, expected) in cases {
+            assert_eq!(groups.stored_groups_of(&named), expected, "{named:?}");
+        }
     }
 
     #[tokio::test]

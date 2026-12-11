@@ -38,6 +38,11 @@ pub struct EvalJobsOptions {
     /// `--apply` function applied to every derivation. Its JSON result is
     /// returned in `NixEvalDrv::extra_value`.
     pub apply: Option<String>,
+    /// Keep iets's attr paths even with a `select`: the selected set keeps
+    /// the entry point's nesting (as `run --attr`'s does), so its paths are
+    /// already the ones a run without `select` reports. Otherwise dotted keys
+    /// of the selected set are split (see [`NixEvalItem::flatten_dotted_attrs`]).
+    pub preserve_attr_paths: bool,
 }
 
 /// Path of the stderr log for evaluating `file_path`.
@@ -181,7 +186,7 @@ pub fn run_eval_jobs_with_options(
 
             match serde_json::from_str::<NixEvalItem>(&line) {
                 Ok(mut item) => {
-                    if options.select.is_some() {
+                    if options.select.is_some() && !options.preserve_attr_paths {
                         item.flatten_dotted_attrs();
                     }
                     jobs += 1;
@@ -274,6 +279,7 @@ mod tests {
                     max_workers: Some(8),
                     select: Some("x: x.buildable".to_owned()),
                     apply: Some("d: d.name".to_owned()),
+                    preserve_attr_paths: false,
                 }
             ),
             [

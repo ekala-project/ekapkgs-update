@@ -60,6 +60,10 @@ pub struct RunConfig {
     /// Defaults to `file`; required when `select` is set.
     pub eval_file: Option<String>,
 
+    /// Limit the run to these attr paths (`--attr` / positional). Empty:
+    /// the whole set. Named attrs ignore every backoff.
+    pub attrs: Vec<String>,
+
     /// Path to SQLite database for tracking updates
     pub database_path: String,
 
@@ -114,6 +118,7 @@ impl RunConfig {
         file: String,
         select: Option<String>,
         eval_file: Option<String>,
+        attrs: Vec<String>,
         database_path: String,
         upstream: Option<String>,
         fork: String,
@@ -148,6 +153,7 @@ impl RunConfig {
             file,
             select,
             eval_file,
+            attrs,
             database_path,
             upstream,
             fork,
@@ -184,6 +190,7 @@ impl RunConfig {
             file,
             select,
             eval_file,
+            attrs,
             database_path,
             upstream,
             fork,
@@ -207,6 +214,18 @@ impl RunConfig {
             );
         }
         let eval_file = eval_file.unwrap_or_else(|| file.clone());
+        // `run --attr`: parsed before anything is set up, so a malformed
+        // attr path fails at once.
+        let mut selection = if attrs.is_empty() {
+            None
+        } else {
+            let selection = super::attrs::AttrSelection::parse(&attrs)?;
+            info!(
+                "Limiting the run to: {} (backoff ignored)",
+                selection.required().collect::<Vec<_>>().join(", ")
+            );
+            Some(selection)
+        };
 
         info!(
             "Running iets eval-jobs on: {}{}",
@@ -302,7 +321,31 @@ impl RunConfig {
         // `grouping::RunGroups`); the rest pass straight through.
         let (tx, mut checker_rx) = mpsc::unbounded_channel::<super::types::UpdateRequest>();
         let (job_tx, rx) = mpsc::unbounded_channel::<UpdateJob>();
-        let groups = Arc::new(super::grouping::RunGroups::load(&db, "").await);
+        let mut groups = super::grouping::RunGroups::load(&db, "").await;
+        // Attr-limited: a named group member brings its stored group along,
+        // so the group is checked and updated as a whole.
+        let eval_select = match selection.as_mut() {
+            Some(selection) => {
+                groups.set_partial();
+                for (root, members) in groups.stored_groups_of(selection.required_paths()) {
+                    let added: Vec<String> = members
+                        .into_iter()
+                        .filter(|m| selection.add_optional(m))
+                        .collect();
+                    if !added.is_empty() {
+                        info!("group {}: also checking {}", root, added.join(", "));
+                    }
+                }
+                Some(selection.select_expr(select.as_deref()))
+            },
+            None => select.clone(),
+        };
+        // The selection keeps the entry point's nesting; a user select's
+        // dotted keys are still split, as in a full run.
+        let preserve_attr_paths = selection.is_some() && select.is_none();
+        let ignore_backoff = selection.is_some();
+        let groups = Arc::new(groups);
+        let checker_groups = Arc::clone(&groups);
         let grouper_groups = Arc::clone(&groups);
         let db_grouper = db.clone();
         let grouper_handle = tokio::spawn(async move {
@@ -345,11 +388,13 @@ impl RunConfig {
             let max_eval_workers = std::cmp::max(1, checker_concurrency);
             super::checker::release_checker_service_with_limits(
                 file_checker,
-                select,
+                eval_select,
+                preserve_attr_paths,
+                ignore_backoff,
                 eval_file_checker,
                 db_checker,
                 tx,
-                groups,
+                checker_groups,
                 skip_unstable,
                 skip_repology,
                 Some(max_checkers),
@@ -399,15 +444,29 @@ impl RunConfig {
         }
         let (checker_counts, stats) = result?;
         let (checked_count, skipped_count, error_count) = checker_counts;
+        // Attr-limited: only what was evaluated (named attrs and their
+        // groups); otherwise everything due in the repo.
+        let evaluated = groups.known();
+        let missing = selection
+            .as_ref()
+            .map(|s| s.missing(&evaluated))
+            .unwrap_or_default();
         let failed_count = stats.failed;
         let updated_count = stats.updated;
         let packages_attempted = stats.attempted();
 
         // Refresh known vulnerabilities of the packages this run checked
-        // (versions may have changed). Failures never fail the run.
-        if !skip_cve_scan {
+        // (versions may have changed): with `--attr` only the evaluated ones.
+        // Failures never fail the run.
+        let scan_attrs: Vec<String> = if selection.is_some() {
+            evaluated.iter().cloned().collect()
+        } else {
+            Vec::new()
+        };
+        if !skip_cve_scan && (selection.is_none() || !scan_attrs.is_empty()) {
             let options = crate::cve::scan::ScanOptions {
                 repo: Some(String::new()),
+                attrs: scan_attrs,
                 ..crate::cve::scan::ScanOptions::default()
             };
             tokio::select! {
@@ -484,6 +543,19 @@ impl RunConfig {
                 failed_count
             );
             info!("Location: ~/.cache/ekapkgs-update/failed/{}/", session_id);
+        }
+
+        if !missing.is_empty() {
+            anyhow::bail!(
+                "no derivation for {} in {}{} (not an attribute, failed to evaluate, or not a \
+                 package; see the log above)",
+                missing.join(", "),
+                file,
+                select
+                    .as_deref()
+                    .map(|s| format!(" (select: {s})"))
+                    .unwrap_or_default()
+            );
         }
 
         Ok(())
