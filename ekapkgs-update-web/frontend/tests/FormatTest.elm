@@ -50,6 +50,15 @@ suite =
             , ( "unknown", Format.badge "unknown" "neutral" )
             , ( "", Format.badge "unknown" "neutral" )
             ]
+        , cases "categoryBadge"
+            Format.categoryBadge
+            [ ( "patch", Format.badge "patch" "serious" )
+            , ( "missing_dependency", Format.badge "missing dependency" "serious" )
+            , ( "source_not_found", Format.badge "source not found" "info" )
+            , ( "dependency_failed", Format.badge "dependency failed" "warn" )
+            , ( "infrastructure", Format.badge "infrastructure" "neutral" )
+            , ( "other", Format.badge "other" "neutral" )
+            ]
         , cases "osvUrl"
             Format.osvUrl
             [ ( "CVE-2024-0001", "https://osv.dev/vulnerability/CVE-2024-0001" )

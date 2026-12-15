@@ -90,6 +90,13 @@ impl LlmClient {
         Self::from_config(&LlmConfig::default())
     }
 
+    /// The same client with another sampling temperature (`0.0` for
+    /// deterministic answers such as failure categories).
+    pub fn with_temperature(mut self, temperature: f32) -> Self {
+        self.temperature = temperature;
+        self
+    }
+
     /// Send a chat completion request and return the response.
     ///
     /// Retries up to [`MAX_RETRIES`] times on transient network errors with

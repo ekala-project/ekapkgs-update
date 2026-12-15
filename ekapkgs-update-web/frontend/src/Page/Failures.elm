@@ -17,6 +17,7 @@ type alias Facets =
     { repos : List String
     , phases : List String
     , errorTypes : List String
+    , categories : List ( Maybe String, Int )
     }
 
 
@@ -37,17 +38,25 @@ decoder =
         (D.field "page" D.int)
         (D.field "per_page" D.int)
         (D.field "facets"
-            (D.map3 Facets
+            (D.map4 Facets
                 (D.field "repos" (D.list D.string))
                 (D.field "phases" (D.list D.string))
                 (D.field "error_types" (D.list D.string))
+                (D.field "categories"
+                    (D.list
+                        (D.map2 Tuple.pair
+                            (D.field "category" (D.nullable D.string))
+                            (D.field "count" D.int)
+                        )
+                    )
+                )
             )
         )
 
 
 filterKeys : List String
 filterKeys =
-    [ "q", "repo", "phase", "error_type" ]
+    [ "q", "repo", "category", "phase", "error_type" ]
 
 
 view : Ctx -> Data -> Ctx.Page
@@ -65,6 +74,13 @@ view ctx data =
             , View.selectField ctx
                 { key = "repo", label = "Repository" }
                 (( "", "All repos" ) :: List.map (\r -> ( Format.repoLabel r, Format.repoLabel r )) data.facets.repos)
+            , View.selectField ctx
+                { key = "category", label = "Category" }
+                (( "", "Any category" )
+                    :: List.filterMap
+                        (\( c, n ) -> Maybe.map (\name -> ( name, Format.humanize name ++ " (" ++ Format.thousands n ++ ")" )) c)
+                        data.facets.categories
+                )
             , View.selectField ctx
                 { key = "phase", label = "Phase" }
                 (( "", "Any phase" ) :: List.map (\p -> ( p, Format.phaseShort p ++ " (" ++ Format.humanize p ++ ")" )) data.facets.phases)

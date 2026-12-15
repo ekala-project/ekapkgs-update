@@ -522,6 +522,12 @@ type alias Log =
     -- The last `LOG_TAIL_CHARS` (6,000) characters of the log.
     , logTail : String
     , logLen : Int
+
+    -- Failure category (`failure_category.rs`); Nothing until classified.
+    , failureCategory : Maybe String
+    , failurePhase : Maybe String
+    , failureDetail : Maybe String
+    , failureDependency : Maybe Bool
     }
 
 
@@ -540,6 +546,10 @@ log =
         |> mstr "error_type"
         |> str "log_tail"
         |> int "log_len"
+        |> mstr "failure_category"
+        |> mstr "failure_phase"
+        |> mstr "failure_detail"
+        |> nullable "failure_dependency" D.bool
 
 
 

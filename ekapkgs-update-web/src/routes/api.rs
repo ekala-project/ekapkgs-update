@@ -316,7 +316,7 @@ pub async fn session_phases(
     Ok(Json(json!(sess_q::phases(pool, &id).await?)))
 }
 
-/// `GET /api/failures?q=&repo=&phase=&error_type=&page=&limit=`
+/// `GET /api/failures?q=&repo=&phase=&error_type=&category=&page=&limit=`
 pub async fn failures(
     State(state): State<AppState>,
     Query(params): Query<Params>,
@@ -327,6 +327,7 @@ pub async fn failures(
         repo: param(&params, "repo").map(|r| repo_from_param(&r)),
         phase: param(&params, "phase"),
         error_type: param(&params, "error_type"),
+        category: param(&params, "category"),
     };
     let limit = limit(&params, FAILURES_PER_PAGE);
     let total = fail_q::count(pool, &filter).await?;
@@ -338,7 +339,12 @@ pub async fn failures(
         "total": total,
         "page": page,
         "per_page": limit,
-        "facets": { "repos": repos, "phases": phases, "error_types": error_types },
+        "facets": {
+            "repos": repos,
+            "phases": phases,
+            "error_types": error_types,
+            "categories": fail_q::category_counts(pool).await?,
+        },
     })))
 }
 

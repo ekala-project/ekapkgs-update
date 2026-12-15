@@ -47,6 +47,7 @@
 //! The connection pool remains alive as long as the `Database` struct is in scope.
 //! `Database` is `Clone`, so multiple handles can share the same underlying pool.
 
+mod failure_categories;
 mod groups;
 mod retention;
 mod sessions;
@@ -59,6 +60,7 @@ use std::str::FromStr;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
+pub use failure_categories::LogToClassify;
 pub use groups::GroupedPackage;
 #[allow(unused_imports)] // Some re-exports are only used by ekapkgs-update-web / tests
 pub use retention::{
@@ -286,7 +288,7 @@ impl Database {
         // Best effort: a failure here must not stop the CLI or the dashboard.
         match db.repair_derived_state().await {
             Ok(0) => {},
-            Ok(n) => info!("Repaired derived state of {} package row(s)", n),
+            Ok(n) => info!("Repaired derived state of {} row(s)", n),
             Err(e) => warn!("Failed to repair derived package state: {:#}", e),
         }
         let pool = db.pool;
