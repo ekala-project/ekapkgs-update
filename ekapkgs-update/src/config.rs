@@ -205,6 +205,11 @@ pub struct NixConfig {
     /// Default 150 (nix's own default is 25, too few for the failure
     /// classifier to see the error); `0` leaves nix's setting alone.
     pub log_lines: Option<u32>,
+
+    /// Minutes an update's `nix-build` may run before it is killed and the
+    /// update fails (`run`/`watch`/`update`; `--build-timeout` overrides it).
+    /// Default 360; `0` means no limit.
+    pub build_timeout_minutes: Option<u64>,
 }
 
 /// GitHub App credentials. Without them, `GITHUB_TOKEN` is used.

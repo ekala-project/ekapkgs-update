@@ -1,10 +1,13 @@
 use std::path::{Path, PathBuf};
+use std::process::{Output, Stdio};
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use anyhow::Context;
 use regex::Regex;
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
-use tracing::debug;
+use tracing::{debug, warn};
 
 /// Extra arguments appended to every `nix-build` invocation.
 /// Set once at process startup (e.g., `--builders 'external'`).
@@ -18,6 +21,94 @@ pub fn set_extra_nix_build_args(args: Vec<String>) {
 
 pub fn get_extra_nix_build_args() -> &'static [String] {
     EXTRA_NIX_BUILD_ARGS.get().map_or(&[], |v| v.as_slice())
+}
+
+/// Wall-clock limit of every update `nix-build` ([`nix_build_output`]).
+/// Set once at startup by `run`/`watch`/`update`; unset means no limit.
+static NIX_BUILD_TIMEOUT: OnceLock<Option<Duration>> = OnceLock::new();
+
+/// Initialize the build timeout. Calling more than once is a no-op.
+pub fn set_nix_build_timeout(limit: Option<Duration>) {
+    let _ = NIX_BUILD_TIMEOUT.set(limit);
+}
+
+fn nix_build_timeout() -> Option<Duration> {
+    NIX_BUILD_TIMEOUT.get().copied().flatten()
+}
+
+/// How long the pipes are still read after a timed-out build was killed
+/// (a local builder it forked may hold them open).
+const KILLED_BUILD_DRAIN: Duration = Duration::from_secs(5);
+
+/// Run a `nix-build` (or `nix build`) of the update workflow, limited to the
+/// build timeout. A build that hangs (a stuck substituter, remote builder or
+/// lock) would otherwise hold its update forever, and with it the `watch`
+/// cycle that waits for every dispatched update. On timeout nix-build is
+/// killed and the error carries the end of what it printed.
+pub async fn nix_build_output(cmd: &mut Command) -> anyhow::Result<Output> {
+    cmd.stdin(Stdio::null()).kill_on_drop(true);
+    let Some(limit) = nix_build_timeout() else {
+        return cmd.output().await.context("Failed to execute nix-build");
+    };
+    output_within(cmd, limit).await
+}
+
+/// [`nix_build_output`] with an explicit limit.
+async fn output_within(cmd: &mut Command, limit: Duration) -> anyhow::Result<Output> {
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("Failed to execute nix-build")?;
+    let stdout = read_pipe(child.stdout.take());
+    let stderr = read_pipe(child.stderr.take());
+    match tokio::time::timeout(limit, child.wait()).await {
+        Ok(status) => Ok(Output {
+            status: status.context("Failed to wait for nix-build")?,
+            stdout: stdout.await.unwrap_or_default(),
+            stderr: stderr.await.unwrap_or_default(),
+        }),
+        Err(_) => {
+            if let Err(e) = child.kill().await {
+                warn!("Failed to kill timed-out nix-build: {}", e);
+            }
+            stdout.abort();
+            let printed = match tokio::time::timeout(KILLED_BUILD_DRAIN, stderr).await {
+                Ok(Ok(bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
+                _ => String::new(),
+            };
+            anyhow::bail!("{}", timeout_message(limit, &printed))
+        },
+    }
+}
+
+/// Read a child's pipe to the end in the background.
+fn read_pipe<R>(pipe: Option<R>) -> tokio::task::JoinHandle<Vec<u8>>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut bytes).await;
+        }
+        bytes
+    })
+}
+
+/// The error of a timed-out build. "timed out after N seconds" is what the
+/// failure classifier recognizes as a timeout.
+fn timeout_message(limit: Duration, printed: &str) -> String {
+    let printed = crate::text::tail(printed.trim_end(), 8000);
+    let mut message = format!(
+        "nix-build timed out after {} seconds (build timeout) and was killed",
+        limit.as_secs()
+    );
+    if !printed.is_empty() {
+        message.push_str("; its last output:\n");
+        message.push_str(printed);
+    }
+    message
 }
 
 /// Build Nix expression and return stdout/stderr
@@ -59,7 +150,7 @@ pub async fn build_nix_expr_with(
     for arg in get_extra_nix_build_args() {
         cmd.arg(arg);
     }
-    let output = cmd.output().await?;
+    let output = nix_build_output(&mut cmd).await?;
 
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
@@ -95,7 +186,7 @@ pub async fn build_nix_expr_for_system(
     for arg in get_extra_nix_build_args() {
         cmd.arg(arg);
     }
-    let output = cmd.output().await?;
+    let output = nix_build_output(&mut cmd).await?;
 
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
@@ -126,12 +217,9 @@ pub async fn build_flake_package(
 
     debug!("Building flake package: {}", full_installable);
 
-    let output = Command::new("nix")
-        .arg("build")
-        .arg(&full_installable)
-        .arg("--no-link") // Don't create result symlink
-        .output()
-        .await?;
+    let mut cmd = Command::new("nix");
+    cmd.arg("build").arg(&full_installable).arg("--no-link"); // Don't create result symlink
+    let output = nix_build_output(&mut cmd).await?;
 
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
@@ -238,7 +326,7 @@ pub async fn build_and_get_outputs(
     for arg in get_extra_nix_build_args() {
         cmd.arg(arg);
     }
-    let output = cmd.output().await?;
+    let output = nix_build_output(&mut cmd).await?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -280,6 +368,64 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     use super::*;
+
+    fn sh(script: &str) -> Command {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg(script);
+        cmd
+    }
+
+    #[tokio::test]
+    async fn build_within_its_limit_returns_its_output() {
+        let output = output_within(
+            &mut sh("echo built; echo progress >&2; exit 3"),
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+        assert_eq!(output.status.code(), Some(3));
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "built\n");
+        assert_eq!(String::from_utf8_lossy(&output.stderr), "progress\n");
+    }
+
+    /// A hung build is killed at its limit; the error keeps what it printed
+    /// and is classified as a timeout.
+    #[tokio::test]
+    async fn hung_build_is_killed_at_its_limit() {
+        let started = std::time::Instant::now();
+        let error = output_within(
+            &mut sh("echo \"copying path '/nix/store/x' from 'https://cache'\" >&2; exec sleep 60"),
+            Duration::from_millis(300),
+        )
+        .await
+        .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(20));
+        let message = format!("{error:#}");
+        assert!(
+            message.starts_with("nix-build timed out after 0 seconds"),
+            "{message}"
+        );
+        assert!(message.contains("copying path '/nix/store/x'"), "{message}");
+
+        let category = crate::failure_category::classify(&crate::failure_category::FailureInput {
+            log: &message,
+            phase: Some("build"),
+            attr_path: "hello",
+            ..Default::default()
+        });
+        assert_eq!(
+            category.category,
+            crate::failure_category::FailureCategory::Timeout
+        );
+    }
+
+    #[test]
+    fn timeout_message_without_output() {
+        assert_eq!(
+            timeout_message(Duration::from_secs(600), "  \n"),
+            "nix-build timed out after 600 seconds (build timeout) and was killed"
+        );
+    }
 
     #[test]
     fn collect_out_links_names_outputs_out_first() {

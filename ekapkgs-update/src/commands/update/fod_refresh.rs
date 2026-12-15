@@ -632,13 +632,11 @@ fn store_basename(path: &str) -> &str {
 /// Realise a `.drv`, returning (success, stderr).
 async fn realise(drv: &str) -> anyhow::Result<(bool, String)> {
     debug!("Realising {}", drv);
-    let output = Command::new("nix-build")
-        .arg(format!("/nix/store/{drv}"))
+    let mut cmd = Command::new("nix-build");
+    cmd.arg(format!("/nix/store/{drv}"))
         .arg("--no-out-link")
-        .args(get_extra_nix_build_args())
-        .output()
-        .await
-        .context("Failed to execute nix-build")?;
+        .args(get_extra_nix_build_args());
+    let output = super::build::nix_build_output(&mut cmd).await?;
     Ok((
         output.status.success(),
         String::from_utf8_lossy(&output.stderr).into_owned(),
