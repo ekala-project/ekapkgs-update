@@ -29,6 +29,31 @@ use anyhow::Context;
 use tokio::process::Command;
 use tracing::debug;
 
+/// `nix-instantiate <entry> -A <attr>`: the attr's `.drv` path (without a
+/// `!<output>` suffix).
+pub async fn instantiate_attr(entry: &str, attr: &str) -> anyhow::Result<String> {
+    let entry = normalize_entry_point(entry);
+    let output = Command::new("nix-instantiate")
+        .arg(entry.as_ref())
+        .arg("-A")
+        .arg(attr)
+        .output()
+        .await
+        .context("run nix-instantiate")?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "nix-instantiate -A {attr} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|line| line.trim().split('!').next().unwrap_or_default())
+        .find(|line| line.ends_with(".drv"))
+        .map(str::to_owned)
+        .with_context(|| format!("nix-instantiate -A {attr} printed no .drv path"))
+}
+
 /// Normalize a Nix entry point path by prepending `./` if needed
 ///
 /// Ensures that relative paths are properly prefixed with `./` for use in Nix

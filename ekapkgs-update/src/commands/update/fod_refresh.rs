@@ -38,7 +38,7 @@ pub struct ClosureSnapshot {
 impl ClosureSnapshot {
     /// Instantiate `attr_path` and record the `.drv` files of its closure.
     pub async fn capture(eval_entry_point: &str, attr_path: &str) -> anyhow::Result<Self> {
-        let drv = instantiate(eval_entry_point, attr_path).await?;
+        let drv = crate::nix::instantiate_attr(eval_entry_point, attr_path).await?;
         Ok(Self {
             drvs: closure_drvs(&drv).await?,
         })
@@ -130,7 +130,7 @@ async fn changed_fods(
     attr_path: &str,
     before: &ClosureSnapshot,
 ) -> anyhow::Result<Vec<Fod>> {
-    let drv = instantiate(eval_entry_point, attr_path).await?;
+    let drv = crate::nix::instantiate_attr(eval_entry_point, attr_path).await?;
     let mut new: Vec<String> = closure_drvs(&drv)
         .await?
         .into_iter()
@@ -445,29 +445,6 @@ fn nix32_encode(bytes: &[u8]) -> String {
             char::from(ALPHABET[usize::from((low | high) & 0x1f)])
         })
         .collect()
-}
-
-/// `nix-instantiate <entry> -A <attr>`, returning the `.drv` path.
-async fn instantiate(eval_entry_point: &str, attr_path: &str) -> anyhow::Result<String> {
-    let output = Command::new("nix-instantiate")
-        .arg(eval_entry_point)
-        .arg("-A")
-        .arg(attr_path)
-        .output()
-        .await
-        .context("Failed to execute nix-instantiate")?;
-    if !output.status.success() {
-        anyhow::bail!(
-            "nix-instantiate -A {attr_path} failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .map(str::trim)
-        .find(|l| l.ends_with(".drv"))
-        .map(str::to_owned)
-        .with_context(|| format!("nix-instantiate -A {attr_path} printed no .drv path"))
 }
 
 /// Basenames of the `.drv` files in the closure of `drv`.
