@@ -1281,6 +1281,19 @@ impl<'a> Dispatcher<'a> {
         {
             stats.session_id = Some(session_id.clone());
             drop(tx);
+            // The sweep is done: record its totals now, not only once every
+            // update has finished, so a running session (or one cancelled
+            // while it waits) shows what the cycle observed.
+            if let Err(e) = self
+                .db
+                .set_session_progress(&session_id, packages_observed, backoff)
+                .await
+            {
+                warn!(
+                    "Failed to record the totals of session {}: {:#}",
+                    session_id, e
+                );
+            }
             let joined = tokio::select! {
                 biased;
                 () = stopped(stop) => {
@@ -2066,6 +2079,9 @@ mod tests {
         assert_eq!(row.dispatched, 3);
         let session = db.get_session(&session_id).await.unwrap().unwrap();
         assert_eq!(session.status, SessionStatus::Cancelled);
+        // The sweep's totals were recorded before the cycle waited for its
+        // updates, so the cancelled session keeps them.
+        assert_eq!(session.packages_evaluated, 3);
         assert_eq!(session_counts(&db).await, [(2, 0)]);
         for attr in ["g1", "g2", "h1"] {
             let record = db.get_update_record("r", attr).await.unwrap().unwrap();

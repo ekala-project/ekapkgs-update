@@ -189,6 +189,11 @@ pub enum Commands {
         /// Set to 0 to force all builds to run on remote builders.
         #[arg(long)]
         max_jobs: Option<usize>,
+        /// Give up on a nix-build of an update after this many minutes (0 = no
+        /// limit; default: `[nix] build_timeout_minutes`, else 360). A hung build
+        /// would otherwise hold its update, and a watch cycle, forever.
+        #[arg(long)]
+        build_timeout: Option<u64>,
         /// Strategy for committing updates: 'worktrees' (default) uses isolated worktrees
         /// and optionally creates PRs; 'branch' commits each update directly to the current
         /// branch with concurrent builds.
@@ -301,6 +306,11 @@ pub enum Commands {
         /// Set to 0 to force all builds to run on remote builders.
         #[arg(long)]
         max_jobs: Option<usize>,
+        /// Give up on a nix-build of an update after this many minutes (0 = no
+        /// limit; default: `[nix] build_timeout_minutes`, else 360). A hung build
+        /// would otherwise hold its update, and a watch cycle, forever.
+        #[arg(long)]
+        build_timeout: Option<u64>,
     },
     /// Prune maintainers from all .nix files in a directory
     PruneMaintainers {
@@ -843,6 +853,11 @@ pub enum Commands {
         /// Max local nix build jobs (passed as --max-jobs to nix-build)
         #[arg(long)]
         max_jobs: Option<usize>,
+        /// Give up on a nix-build of an update after this many minutes (0 = no
+        /// limit; default: `[nix] build_timeout_minutes`, else 360). A hung build
+        /// would otherwise hold its update, and a watch cycle, forever.
+        #[arg(long)]
+        build_timeout: Option<u64>,
         /// On build/test failure, invoke Claude Code CLI to attempt a fix
         #[arg(long)]
         claude_fix: bool,
@@ -1017,6 +1032,21 @@ fn apply_nix_build_args(builders: Option<String>, max_jobs: Option<usize>, confi
     }
 }
 
+/// Minutes an update's nix-build may take when not configured (as `review`).
+const DEFAULT_BUILD_TIMEOUT_MINUTES: u64 = 360;
+
+/// Set the update builds' timeout: `--build-timeout`, else `[nix]
+/// build_timeout_minutes`, else [`DEFAULT_BUILD_TIMEOUT_MINUTES`].
+fn apply_build_timeout(flag: Option<u64>, config: &ConfigFile) {
+    commands::update::set_nix_build_timeout(build_timeout(flag, config.nix.build_timeout_minutes));
+}
+
+/// `0` minutes means no limit.
+fn build_timeout(flag: Option<u64>, configured: Option<u64>) -> Option<std::time::Duration> {
+    let minutes = flag.or(configured).unwrap_or(DEFAULT_BUILD_TIMEOUT_MINUTES);
+    (minutes > 0).then(|| std::time::Duration::from_secs(minutes * 60))
+}
+
 /// Lines of a failed build's log nix prints when not configured: enough for
 /// the failure classifier (and the stored logs) to see the error.
 const DEFAULT_LOG_LINES: u32 = 150;
@@ -1163,6 +1193,7 @@ impl Commands {
                 preserve_failures,
                 builders,
                 max_jobs,
+                build_timeout,
                 commit_strategy,
                 audit,
                 no_security,
@@ -1173,6 +1204,7 @@ impl Commands {
                 claude_fix_timeout,
             } => {
                 apply_nix_build_args(builders, max_jobs, &config_file);
+                apply_build_timeout(build_timeout, &config_file);
                 crate::github::existing_prs::set_pr_author(pr_author);
                 let mut run_config = commands::run::RunConfig::from_args(
                     file,
@@ -1231,8 +1263,10 @@ impl Commands {
                 skip_directory_diff,
                 builders,
                 max_jobs,
+                build_timeout,
             } => {
                 apply_nix_build_args(builders, max_jobs, &config_file);
+                apply_build_timeout(build_timeout, &config_file);
                 crate::github::existing_prs::set_pr_author(pr_author);
                 commands::update::UpdateParams::from_args(
                     file,
@@ -1608,6 +1642,7 @@ impl Commands {
                 preserve_failures,
                 builders,
                 max_jobs,
+                build_timeout,
                 claude_fix,
                 claude_fix_max_turns,
                 claude_fix_timeout,
@@ -1623,6 +1658,7 @@ impl Commands {
                 security_min_severity,
             } => {
                 apply_nix_build_args(builders, max_jobs, &config_file);
+                apply_build_timeout(build_timeout, &config_file);
                 crate::github::existing_prs::set_pr_author(pr_author);
                 let mut watch_config = commands::watch::WatchConfig::from_args(
                     file,
@@ -1696,6 +1732,24 @@ mod tests {
                 log_lines_args(configured, nix_config),
                 expected,
                 "{configured:?} {nix_config:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_timeout_flag_then_config_then_default() {
+        let minutes = |m: u64| Some(std::time::Duration::from_secs(m * 60));
+        for (flag, configured, expected) in [
+            (None, None, minutes(360)),
+            (None, Some(90), minutes(90)),
+            (Some(30), Some(90), minutes(30)),
+            (Some(0), Some(90), None),
+            (None, Some(0), None),
+        ] {
+            assert_eq!(
+                build_timeout(flag, configured),
+                expected,
+                "{flag:?} {configured:?}"
             );
         }
     }
