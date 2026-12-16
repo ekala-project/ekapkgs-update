@@ -11,12 +11,14 @@
 //!
 //! Submodules handle more specialized tasks:
 //!
+//! - [`command`]: Nix subprocesses under the process-wide timeout
 //! - [`flake`]: Flake-based package building and evaluation
 //! - [`nix_eval_jobs`]: The nix-eval-jobs JSON format `iets eval-jobs` emits
 //! - [`eval_cache`]: Caching of evaluation results keyed by git commit
 //! - [`rebuild_count`]: Derivation impact analysis (how many packages rebuild)
 //! - [`run_eval`]: Streaming `iets eval-jobs` invocation and output parsing
 
+pub mod command;
 pub mod eval_cache;
 pub mod flake;
 pub mod nix_eval_jobs;
@@ -33,13 +35,14 @@ use tracing::debug;
 /// `!<output>` suffix).
 pub async fn instantiate_attr(entry: &str, attr: &str) -> anyhow::Result<String> {
     let entry = normalize_entry_point(entry);
-    let output = Command::new("nix-instantiate")
-        .arg(entry.as_ref())
-        .arg("-A")
-        .arg(attr)
-        .output()
-        .await
-        .context("run nix-instantiate")?;
+    let output = command::nix_output(
+        Command::new("nix-instantiate")
+            .arg(entry.as_ref())
+            .arg("-A")
+            .arg(attr),
+        "nix-instantiate",
+    )
+    .await?;
     if !output.status.success() {
         anyhow::bail!(
             "nix-instantiate -A {attr} failed: {}",
@@ -112,14 +115,15 @@ pub fn normalize_entry_point(entry_point: &str) -> Cow<'_, str> {
 pub async fn eval_nix_expr(expr: impl AsRef<str>) -> anyhow::Result<String> {
     let expr = expr.as_ref();
 
-    let output = Command::new("nix-instantiate")
-        .arg("--eval")
-        .arg("-E")
-        .arg(expr)
-        .arg("--raw")
-        .output()
-        .await
-        .context("Failed to execute nix-instantiate")?;
+    let output = command::nix_output(
+        Command::new("nix-instantiate")
+            .arg("--eval")
+            .arg("-E")
+            .arg(expr)
+            .arg("--raw"),
+        "nix-instantiate",
+    )
+    .await?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -144,16 +148,17 @@ pub async fn eval_nix_expr_for_system(
 ) -> anyhow::Result<String> {
     let expr = expr.as_ref();
 
-    let output = Command::new("nix-instantiate")
-        .arg("--eval")
-        .arg("-E")
-        .arg(expr)
-        .arg("--raw")
-        .arg("--system")
-        .arg(system)
-        .output()
-        .await
-        .context("Failed to execute nix-instantiate")?;
+    let output = command::nix_output(
+        Command::new("nix-instantiate")
+            .arg("--eval")
+            .arg("-E")
+            .arg(expr)
+            .arg("--raw")
+            .arg("--system")
+            .arg(system),
+        "nix-instantiate",
+    )
+    .await?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -170,14 +175,15 @@ pub async fn eval_nix_expr_for_system(
 
 /// Evaluate a Nix expression that returns a boolean, using `--json` for reliable parsing.
 async fn eval_nix_bool(expr: &str) -> anyhow::Result<bool> {
-    let output = Command::new("nix-instantiate")
-        .arg("--eval")
-        .arg("--json")
-        .arg("-E")
-        .arg(expr)
-        .output()
-        .await
-        .context("Failed to execute nix-instantiate")?;
+    let output = command::nix_output(
+        Command::new("nix-instantiate")
+            .arg("--eval")
+            .arg("--json")
+            .arg("-E")
+            .arg(expr),
+        "nix-instantiate",
+    )
+    .await?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);

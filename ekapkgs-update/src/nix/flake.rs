@@ -93,13 +93,12 @@ pub async fn eval_flake_attr(installable: &str, field: &str) -> anyhow::Result<S
 
     debug!("Evaluating flake attribute: {}", attr_path);
 
-    let output = Command::new("nix")
-        .arg("eval")
-        .arg(&attr_path)
-        .arg("--raw")
-        .output()
-        .await
-        .with_context(|| format!("Failed to execute nix eval for '{}'", attr_path))?;
+    let output = super::command::nix_output(
+        Command::new("nix").arg("eval").arg(&attr_path).arg("--raw"),
+        "nix eval",
+    )
+    .await
+    .with_context(|| format!("nix eval of '{attr_path}'"))?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);

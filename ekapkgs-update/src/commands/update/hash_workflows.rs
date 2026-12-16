@@ -905,11 +905,11 @@ pub async fn update_platform_hashes(
 /// Uses `nix store prefetch-file --json <url>` to download the file and
 /// compute its hash without requiring a full build.
 pub(super) async fn prefetch_url_hash(url: &str) -> anyhow::Result<String> {
-    let output = tokio::process::Command::new("nix")
-        .args(["store", "prefetch-file", "--json", url])
-        .output()
-        .await
-        .context("Failed to execute nix store prefetch-file")?;
+    let output = crate::nix::command::nix_output(
+        tokio::process::Command::new("nix").args(["store", "prefetch-file", "--json", url]),
+        "nix store prefetch-file",
+    )
+    .await?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);

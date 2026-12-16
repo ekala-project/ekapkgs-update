@@ -255,6 +255,8 @@ pub struct UpdateLog {
     pub session_id: Option<String>,
     pub phase: Option<String>,
     pub error_type: Option<String>,
+    /// `FailureCategory::as_str()`; NULL until the row was classified.
+    pub failure_category: Option<String>,
 }
 
 impl UpdateLog {

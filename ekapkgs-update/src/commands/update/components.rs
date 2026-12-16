@@ -456,11 +456,11 @@ fn rewrite_ref(
 
 /// `nix-instantiate --eval --strict --json`, deserialized.
 async fn eval_json<T: serde::de::DeserializeOwned>(expr: &str) -> anyhow::Result<T> {
-    let output = Command::new("nix-instantiate")
-        .args(["--eval", "--strict", "--json", "-E", expr])
-        .output()
-        .await
-        .context("Failed to execute nix-instantiate")?;
+    let output = crate::nix::command::nix_output(
+        Command::new("nix-instantiate").args(["--eval", "--strict", "--json", "-E", expr]),
+        "nix-instantiate",
+    )
+    .await?;
     if !output.status.success() {
         anyhow::bail!(
             "nix-instantiate evaluation failed: {}",

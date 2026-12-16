@@ -240,14 +240,15 @@ async fn instantiate_for_system(
     attr_path: &str,
     system: &str,
 ) -> anyhow::Result<String> {
-    let output = tokio::process::Command::new("nix-instantiate")
-        .args(["--system", system])
-        .arg(eval_entry_point)
-        .arg("-A")
-        .arg(attr_path)
-        .output()
-        .await
-        .context("Failed to execute nix-instantiate")?;
+    let output = crate::nix::command::nix_output(
+        tokio::process::Command::new("nix-instantiate")
+            .args(["--system", system])
+            .arg(eval_entry_point)
+            .arg("-A")
+            .arg(attr_path),
+        "nix-instantiate",
+    )
+    .await?;
     if !output.status.success() {
         anyhow::bail!(
             "nix-instantiate --system {system} -A {attr_path} failed: {}",

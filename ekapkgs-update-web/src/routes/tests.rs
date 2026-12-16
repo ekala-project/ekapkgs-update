@@ -39,33 +39,33 @@ INSERT INTO update_sessions (id, mode, status, started_at, completed_at, updated
 
 INSERT INTO updates (repo_name, attr_path, status, current_version, latest_upstream_version,
     proposed_version, baseline_version, failed_version, failure_count, last_error,
-    last_session_id, last_checked, last_attempted, next_attempt, pr_url, pr_number,
+    last_failure_category, last_session_id, last_checked, last_attempted, next_attempt, pr_url, pr_number,
     rebuild_count, pname, description, homepage, upstream_type, upstream_key,
     upstream_instance, semver_strategy) VALUES
-  ('', 'hello', 'up_to_date', '2.12', '2.12', NULL, NULL, NULL, 0, NULL,
+  ('', 'hello', 'up_to_date', '2.12', '2.12', NULL, NULL, NULL, 0, NULL, NULL,
     'a1b2c3d4-0000-4000-8000-000000000001', AGO(60), AGO(60), NULL, NULL, NULL,
     3, 'hello', 'A program that produces a familiar, friendly greeting',
     'https://www.gnu.org/software/hello/', 'directory', 'hello', NULL, NULL),
-  ('', 'ripgrep', 'proposed', '14.0.0', '14.1.0', '14.1.0', NULL, NULL, 0, NULL,
+  ('', 'ripgrep', 'proposed', '14.0.0', '14.1.0', '14.1.0', NULL, NULL, 0, NULL, NULL,
     'a1b2c3d4-0000-4000-8000-000000000001', AGO(70), AGO(70), NULL,
     'https://github.com/example/pkgs/pull/42', 42, 12, 'ripgrep', 'Fast line-oriented search',
     'https://github.com/BurntSushi/ripgrep', 'github', 'BurntSushi/ripgrep', NULL, 'latest'),
   -- 2.32.0 failed to build; the earlier 2.31.1 PR is still open.
   ('', 'python3Packages.requests', 'failed', '2.31.0', '2.32.0', '2.31.1', NULL, '2.32.0', 2,
-    'BuildError: hash mismatch', 'a1b2c3d4-0000-4000-8000-000000000001', AGO(70), AGO(70),
+    'BuildError: hash mismatch', 'hash_mismatch', 'a1b2c3d4-0000-4000-8000-000000000001', AGO(70), AGO(70),
     AGO(-2880), 'https://github.com/example/pkgs/pull/41', 41, 250, 'requests', 'HTTP for humans', NULL, 'pypi', 'requests',
     NULL, NULL),
-  ('', 'fd', 'outdated', '9.0.0', '10.0.0', NULL, '10.0.0', NULL, 0, NULL, NULL,
+  ('', 'fd', 'outdated', '9.0.0', '10.0.0', NULL, '10.0.0', NULL, 0, NULL, NULL, NULL,
     AGO(400), NULL, NULL, NULL, NULL, 1, 'fd', NULL, NULL, 'github', 'sharkdp/fd', NULL, NULL),
-  ('', 'jq', 'upstream_error', '1.7', NULL, NULL, NULL, NULL, 0, 'HTTP 404 Not Found', NULL,
-    AGO(30), NULL, NULL, NULL, NULL, NULL, 'jq', 'Lightweight <b>JSON</b> processor', NULL,
+  ('', 'jq', 'upstream_error', '1.7', NULL, NULL, NULL, NULL, 0, 'HTTP 404 Not Found',
+    'upstream_api', NULL, AGO(30), NULL, NULL, NULL, NULL, NULL, 'jq', 'Lightweight <b>JSON</b> processor', NULL,
     'github', 'jqlang/jq', NULL, NULL),
-  ('', 'newpkg', 'pending', NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL,
+  ('', 'newpkg', 'pending', NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL,
     NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
-  ('extra', 'hello', 'outdated', '2.10', '2.12', NULL, NULL, NULL, 0, NULL, NULL,
+  ('extra', 'hello', 'outdated', '2.10', '2.12', NULL, NULL, NULL, 0, NULL, NULL, NULL,
     AGO(90), NULL, NULL, NULL, NULL, 2, 'hello', NULL, NULL, 'directory', 'hello', NULL, NULL),
   -- Merged proposal: the PR is kept as history but is no longer open.
-  ('extra', 'curl', 'up_to_date', '8.10.0', '8.10.0', NULL, NULL, NULL, 0, NULL,
+  ('extra', 'curl', 'up_to_date', '8.10.0', '8.10.0', NULL, NULL, NULL, 0, NULL, NULL,
     'd4e5f6a7-0000-4000-8000-000000000004', AGO(190), AGO(190), NULL,
     'https://github.com/example/extra/pull/7', 7, 900, 'curl', 'Command line URL tool',
     'https://curl.se', 'github', 'curl/curl', NULL, NULL);
@@ -436,6 +436,10 @@ async fn api_packages_filters_and_sorts() {
     let failed = api(&app, "/api/packages?status=failed").await;
     assert_eq!(failed["total"], 1);
     assert_eq!(attrs(&failed, "packages"), ["python3Packages.requests"]);
+    assert_eq!(
+        failed["packages"][0]["last_failure_category"],
+        "hash_mismatch"
+    );
     // Facet counts follow the filter; the overall total does not.
     assert_eq!(failed["all_total"], 8);
 

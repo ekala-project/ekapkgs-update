@@ -22,6 +22,7 @@ use tracing::{debug, info, warn};
 
 use super::get_extra_nix_build_args;
 use crate::hash_discovery;
+use crate::nix::command::nix_output;
 
 /// The fake hash written while discovering the real one.
 const FAKE_HASH: &str = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
@@ -449,11 +450,11 @@ fn nix32_encode(bytes: &[u8]) -> String {
 
 /// Basenames of the `.drv` files in the closure of `drv`.
 pub(super) async fn closure_drvs(drv: &str) -> anyhow::Result<HashSet<String>> {
-    let output = Command::new("nix-store")
-        .args(["--query", "--requisites", drv])
-        .output()
-        .await
-        .context("Failed to execute nix-store --query")?;
+    let output = nix_output(
+        Command::new("nix-store").args(["--query", "--requisites", drv]),
+        "nix-store --query",
+    )
+    .await?;
     if !output.status.success() {
         anyhow::bail!(
             "nix-store --query --requisites {drv} failed: {}",
@@ -469,17 +470,18 @@ pub(super) async fn closure_drvs(drv: &str) -> anyhow::Result<HashSet<String>> {
 
 /// The fixed-output derivations among `drvs` (basenames).
 pub(super) async fn show_fods(drvs: &[String]) -> anyhow::Result<Vec<Fod>> {
-    let output = Command::new("nix")
-        .args([
-            "--extra-experimental-features",
-            "nix-command",
-            "derivation",
-            "show",
-        ])
-        .args(drvs.iter().map(|d| format!("/nix/store/{d}")))
-        .output()
-        .await
-        .context("Failed to execute nix derivation show")?;
+    let output = nix_output(
+        Command::new("nix")
+            .args([
+                "--extra-experimental-features",
+                "nix-command",
+                "derivation",
+                "show",
+            ])
+            .args(drvs.iter().map(|d| format!("/nix/store/{d}"))),
+        "nix derivation show",
+    )
+    .await?;
     if !output.status.success() {
         anyhow::bail!(
             "nix derivation show failed: {}",

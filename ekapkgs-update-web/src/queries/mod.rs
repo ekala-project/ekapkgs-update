@@ -32,7 +32,7 @@ macro_rules! package_columns {
             "u.repo_name, u.attr_path, u.status, u.current_version, \
              u.latest_upstream_version, u.proposed_version, u.baseline_version, \
              u.failed_version, COALESCE(u.failure_count, 0) AS failure_count, u.last_error, \
-             u.last_session_id, u.last_checked, u.last_attempted, u.next_attempt, u.pr_url, \
+             u.last_failure_category, u.last_session_id, u.last_checked, u.last_attempted, u.next_attempt, u.pr_url, \
              u.pr_number, u.rebuild_count, COALESCE(u.cve_resolved_count, 0) AS \
              cve_resolved_count, COALESCE(u.cve_introduced_count, 0) AS cve_introduced_count, \
              u.pname, u.description, u.homepage, u.upstream_type, u.upstream_key, \

@@ -1120,11 +1120,20 @@ pub fn llm_messages(attr_path: &str, window: &str) -> Vec<ChatMessage> {
 
 /// Validate an LLM answer: a JSON object whose `category` is in the enum
 /// and whose `evidence` is a verbatim substring of `window`. Anything else
-/// is rejected (the deterministic result is kept).
+/// is rejected (the deterministic result is kept). The answer's last JSON
+/// object with a `category` counts, so prose or a reasoning model's
+/// `<think>` text with braces around it doesn't hide it.
 pub fn validate_llm_answer(answer: &str, window: &str) -> Option<(FailureCategory, String)> {
-    let start = answer.find('{')?;
-    let end = answer.rfind('}')?;
-    let value: serde_json::Value = serde_json::from_str(answer.get(start..=end)?).ok()?;
+    let value = answer
+        .match_indices('{')
+        .rev()
+        .filter_map(|(start, _)| {
+            serde_json::Deserializer::from_str(&answer[start..])
+                .into_iter::<serde_json::Value>()
+                .next()?
+                .ok()
+        })
+        .find(|value| value.get("category").is_some())?;
     let category = FailureCategory::parse(value.get("category")?.as_str()?.trim())?;
     let evidence = value.get("evidence")?.as_str()?.trim();
     (evidence.len() >= 4 && window.contains(evidence))
