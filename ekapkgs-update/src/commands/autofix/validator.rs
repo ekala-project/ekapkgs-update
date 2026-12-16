@@ -6,11 +6,11 @@
 
 use std::path::Path;
 
-use anyhow::Context;
 use tokio::process::Command;
 use tracing::{debug, info, warn};
 
 use crate::commands::apply::apply_json_operations;
+use crate::nix::command::{is_timeout, nix_output};
 
 /// Result of applying and validating a fix.
 #[derive(Debug)]
@@ -70,19 +70,22 @@ pub async fn apply_and_validate(
     debug!("{}: Changes applied, running syntax check", attr_path);
 
     // Syntax check via nix-instantiate
-    let eval_result = Command::new("nix-instantiate")
-        .args(["--eval", "--strict", "-E"])
-        .arg(format!(
-            "let pkgs = import {} {{ }}; in pkgs.{attr_path}",
-            nix_string_literal(&entry_point.to_string_lossy())
-        ))
-        .current_dir(worktree_path)
-        .output()
-        .await
-        .context("Failed to run nix-instantiate")?;
-
-    if !eval_result.status.success() {
-        let stderr = String::from_utf8_lossy(&eval_result.stderr).to_string();
+    // Both checks are limited to the nix timeout: a hung command would stall
+    // the serial queue. A timeout fails the fix like any failed check.
+    let eval_result = checked(
+        nix_output(
+            Command::new("nix-instantiate")
+                .args(["--eval", "--strict", "-E"])
+                .arg(format!(
+                    "let pkgs = import {} {{ }}; in pkgs.{attr_path}",
+                    nix_string_literal(&entry_point.to_string_lossy())
+                ))
+                .current_dir(worktree_path),
+            "nix-instantiate",
+        )
+        .await,
+    )?;
+    if let Err(stderr) = eval_result {
         warn!("{}: Syntax check failed: {}", attr_path, stderr);
         revert_worktree(worktree_path).await;
         return Ok(ValidationResult::EvalFailed { stderr });
@@ -102,19 +105,28 @@ pub async fn apply_and_validate(
         build_cmd.arg(arg);
     }
 
-    let build_result = build_cmd
-        .output()
-        .await
-        .context("Failed to run nix-build")?;
+    match checked(nix_output(&mut build_cmd, "nix-build").await)? {
+        Ok(()) => {
+            info!("{}: Build succeeded with LLM fix", attr_path);
+            Ok(ValidationResult::BuildSuccess)
+        },
+        Err(stderr) => {
+            warn!("{}: Build failed after applying fix", attr_path);
+            revert_worktree(worktree_path).await;
+            Ok(ValidationResult::BuildFailed { stderr })
+        },
+    }
+}
 
-    if build_result.status.success() {
-        info!("{}: Build succeeded with LLM fix", attr_path);
-        Ok(ValidationResult::BuildSuccess)
-    } else {
-        let stderr = String::from_utf8_lossy(&build_result.stderr).to_string();
-        warn!("{}: Build failed after applying fix", attr_path);
-        revert_worktree(worktree_path).await;
-        Ok(ValidationResult::BuildFailed { stderr })
+/// The outcome of a validation command: `Ok(Ok(()))` when it passed,
+/// `Ok(Err(stderr))` when it failed or timed out (the timeout error stands in
+/// for its stderr), `Err` when it could not be run at all.
+fn checked(output: anyhow::Result<std::process::Output>) -> anyhow::Result<Result<(), String>> {
+    match output {
+        Ok(output) if output.status.success() => Ok(Ok(())),
+        Ok(output) => Ok(Err(String::from_utf8_lossy(&output.stderr).into_owned())),
+        Err(e) if is_timeout(&e) => Ok(Err(format!("{e:#}"))),
+        Err(e) => Err(e),
     }
 }
 

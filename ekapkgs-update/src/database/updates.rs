@@ -23,7 +23,8 @@ use crate::vcs_sources::compare_version_components;
 
 /// Columns selected for [`UpdateLog`] rows.
 const LOG_COLUMNS: &str = "drv_path, attr_path, timestamp, status, error_log, old_version, \
-                           new_version, repo_name, session_id, phase, error_type";
+                           new_version, repo_name, session_id, phase, error_type, \
+                           failure_category";
 
 /// `a >= b` using the same comparison as release selection
 /// ([`compare_version_components`]): numeric components, prereleases below

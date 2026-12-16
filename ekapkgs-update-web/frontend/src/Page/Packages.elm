@@ -1,4 +1,4 @@
-module Page.Packages exposing (Data, decoder, view)
+module Page.Packages exposing (Data, decoder, failureCategory, view)
 
 {-| `/packages`: every tracked package, filterable and sortable.
 -}
@@ -219,6 +219,26 @@ sortLink ctx data key label =
         [ text label ]
 
 
+{-| The category of a failed package's last failure. It is kept after the
+package moves on, so it is only shown while the package is failing.
+-}
+failureCategory : Api.Package -> Maybe String
+failureCategory p =
+    if p.status == "failed" then
+        p.lastFailureCategory
+            |> Maybe.andThen
+                (\c ->
+                    if c == "" then
+                        Nothing
+
+                    else
+                        Just c
+                )
+
+    else
+        Nothing
+
+
 row : Ctx -> Bool -> Api.Package -> Html msg
 row ctx showRepo p =
     let
@@ -253,7 +273,14 @@ row ctx showRepo p =
                     )
               , td []
                     (View.badge (Format.packageBadge p.status p.isBacklog)
-                        :: (case p.lastError of
+                        :: (case failureCategory p of
+                                Just category ->
+                                    [ text " ", span [ title "Category of the last failure" ] [ View.badge (Format.categoryBadge category) ] ]
+
+                                Nothing ->
+                                    []
+                           )
+                        ++ (case p.lastError of
                                 Just err ->
                                     if err /= "" then
                                         [ div [ class "small muted clip", title err ] [ text (Format.truncate 160 err) ] ]

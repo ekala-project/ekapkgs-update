@@ -706,6 +706,12 @@ fn validates_llm_answers() {
             r#"{"category": "compile", "evidence": "missing semicolon"}"#,
             None,
         ),
+        // Reasoning with braces before the answer.
+        (
+            "<think>The log says {expected ';'}, so {compile}.</think>\n\
+             {\"category\": \"compile\", \"evidence\": \"expected ';'\"}",
+            Some((FailureCategory::Compile, "expected ';'")),
+        ),
         // Too short to be evidence.
         (r#"{"category": "compile", "evidence": "e"}"#, None),
         // Not JSON.

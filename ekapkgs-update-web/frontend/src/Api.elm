@@ -163,6 +163,7 @@ type alias Package =
     , failedVersion : Maybe String
     , failureCount : Int
     , lastError : Maybe String
+    , lastFailureCategory : Maybe String
     , lastSessionId : Maybe String
     , lastChecked : Maybe String
     , lastAttempted : Maybe String
@@ -200,6 +201,7 @@ package =
         |> mstr "failed_version"
         |> int "failure_count"
         |> mstr "last_error"
+        |> mstr "last_failure_category"
         |> mstr "last_session_id"
         |> mstr "last_checked"
         |> mstr "last_attempted"

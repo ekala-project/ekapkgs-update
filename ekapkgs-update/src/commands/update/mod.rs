@@ -20,10 +20,7 @@ use std::collections::HashSet;
 use std::path::Path;
 
 // Externally-consumed re-exports (cli.rs, commands::pr_enhancements, integration tests).
-pub use build::{
-    build_and_get_outputs, get_extra_nix_build_args, set_extra_nix_build_args,
-    set_nix_build_timeout,
-};
+pub use build::{build_and_get_outputs, get_extra_nix_build_args, set_extra_nix_build_args};
 pub use components::ComponentUpdate;
 pub use pr::components_commit_lines;
 // Sibling-only re-exports kept narrow with `pub(super)` so child modules can

@@ -194,3 +194,146 @@ fn percent(n: usize, total: usize) -> f64 {
         n as f64 * 100.0 / total as f64
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use axum::Json;
+    use axum::extract::State;
+    use axum::http::StatusCode;
+    use axum::routing::post;
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    type Requests = Arc<Mutex<Vec<Value>>>;
+
+    /// A minimal OpenAI-compatible server on 127.0.0.1 answering every chat
+    /// completion with `status` and `answer`; returns its base URL and the
+    /// request bodies it received.
+    async fn serve(status: StatusCode, answer: &'static str) -> (String, Requests) {
+        let requests = Requests::default();
+        let app = axum::Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(
+                    move |State(requests): State<Requests>, Json(body): Json<Value>| async move {
+                        requests.lock().unwrap().push(body);
+                        let response = json!({
+                            "id": "chatcmpl-1",
+                            "object": "chat.completion",
+                            "model": "test-model",
+                            "choices": [{
+                                "index": 0,
+                                "message": { "role": "assistant", "content": answer },
+                                "finish_reason": "stop"
+                            }],
+                            "usage": { "prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2 }
+                        });
+                        (status, Json(response))
+                    },
+                ),
+            )
+            .with_state(requests.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{addr}"), requests)
+    }
+
+    fn row() -> LogToClassify {
+        LogToClassify {
+            id: 1,
+            repo_name: String::new(),
+            attr_path: "hello".to_owned(),
+            drv_path: "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-hello-2.12.drv".to_owned(),
+            new_version: Some("2.13".to_owned()),
+            phase: Some("build".to_owned()),
+            error_type: None,
+            error_log: "Running phase: buildPhase\nhello.c:12:5: error: expected ';' before '}' \
+                        token\nmake: *** [Makefile:10: hello.o] Error 1\n"
+                .to_owned(),
+            pname: Some("hello".to_owned()),
+            failure_category: None,
+            failure_category_source: None,
+        }
+    }
+
+    /// The `--llm` round trip over HTTP: the request the server receives,
+    /// and which answers replace the deterministic category.
+    #[tokio::test]
+    async fn ask_llm_round_trip() {
+        let evidence = "hello.c:12:5: error: expected ';' before '}' token";
+        type Case = (
+            StatusCode,
+            &'static str,
+            Option<(FailureCategory, &'static str)>,
+        );
+        let cases: &[Case] = &[
+            (
+                StatusCode::OK,
+                r#"{"category": "compile", "evidence": "hello.c:12:5: error: expected ';' before '}' token"}"#,
+                Some((FailureCategory::Compile, evidence)),
+            ),
+            (
+                StatusCode::OK,
+                "<think>A {compile} error.</think>\n```json\n{\"category\": \"compile\", \
+                 \"evidence\": \"error: expected ';'\"}\n```",
+                Some((FailureCategory::Compile, "error: expected ';'")),
+            ),
+            // Evidence not in the log.
+            (
+                StatusCode::OK,
+                r#"{"category": "link", "evidence": "undefined reference to `main'"}"#,
+                None,
+            ),
+            (StatusCode::OK, "I am not sure.", None),
+            // A client error is not retried and keeps the deterministic result.
+            (StatusCode::BAD_REQUEST, "", None),
+        ];
+        let row = row();
+        let deterministic = row.classify();
+        for &(status, answer, expected) in cases {
+            let (base_url, requests) = serve(status, answer).await;
+            let llm = LlmClient::from_config(&LlmConfig {
+                base_url: Some(base_url),
+                model: Some("test-model".to_owned()),
+                ..LlmConfig::default()
+            })
+            .unwrap()
+            .with_temperature(0.0);
+
+            let got = ask_llm(&llm, &row, &deterministic).await;
+            assert_eq!(
+                got.as_ref()
+                    .map(|c| (c.category, c.detail.as_deref().unwrap_or_default())),
+                expected,
+                "{answer}"
+            );
+            if let Some(c) = &got {
+                assert_eq!(c.source, CategorySource::Llm);
+            }
+
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), 1, "{answer}");
+            let body = &requests[0];
+            assert_eq!(body["model"], "test-model");
+            assert_eq!(body["temperature"], 0.0);
+            assert!(body["max_tokens"].as_u64().is_some_and(|n| n > 0), "{body}");
+            let messages = body["messages"].as_array().unwrap();
+            assert_eq!(messages.len(), 2);
+            assert_eq!(messages[0]["role"], "system");
+            assert!(
+                messages[0]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("- compile: ")
+            );
+            assert_eq!(messages[1]["role"], "user");
+            let user = messages[1]["content"].as_str().unwrap();
+            assert!(user.starts_with("Package: hello\n"), "{user}");
+            assert!(user.contains(evidence), "{user}");
+        }
+    }
+}

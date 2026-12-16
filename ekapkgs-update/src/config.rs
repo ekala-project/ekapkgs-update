@@ -206,9 +206,10 @@ pub struct NixConfig {
     /// classifier to see the error); `0` leaves nix's setting alone.
     pub log_lines: Option<u32>,
 
-    /// Minutes an update's `nix-build` may run before it is killed and the
-    /// update fails (`run`/`watch`/`update`; `--build-timeout` overrides it).
-    /// Default 360; `0` means no limit.
+    /// Minutes a nix command may run before it is killed and fails: builds,
+    /// URL prefetches and the update workflow's evaluations (`run`/`watch`/
+    /// `update`, `autofix run`, `apply --validate`; `--build-timeout`
+    /// overrides it). Default 360; `0` means no limit.
     pub build_timeout_minutes: Option<u64>,
 }
 

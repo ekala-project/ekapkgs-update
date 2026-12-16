@@ -5,6 +5,7 @@ use regex::Regex;
 use tracing::{debug, info, warn};
 use walkdir::WalkDir;
 
+use super::hash_workflows::prefetch_url_hash;
 use crate::nix::{
     eval_nix_expr, eval_nix_expr_for_system, get_variants_list, normalize_entry_point,
 };
@@ -1161,32 +1162,6 @@ async fn discover_hash_for_variant(
         warn!("Could not extract hash from build error: {}", stderr);
         Ok(None)
     }
-}
-
-/// Prefetch a URL and return its SRI hash
-///
-/// Uses `nix store prefetch-file --json <url>` to download the file and
-/// compute its hash without requiring a full build.
-async fn prefetch_url_hash(url: &str) -> anyhow::Result<String> {
-    let output = tokio::process::Command::new("nix")
-        .args(["store", "prefetch-file", "--json", url])
-        .output()
-        .await
-        .context("Failed to execute nix store prefetch-file")?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("nix store prefetch-file failed: {}", stderr.trim());
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let json: serde_json::Value =
-        serde_json::from_str(stdout.trim()).context("Failed to parse prefetch-file JSON output")?;
-
-    json["hash"]
-        .as_str()
-        .map(String::from)
-        .ok_or_else(|| anyhow::anyhow!("No hash field in prefetch-file output"))
 }
 
 /// Find version and hash in sibling files for mkManyVariants pattern

@@ -8,6 +8,8 @@ use tokio::process::Command;
 use tracing::{info, warn};
 
 use crate::commands::run::preservation::{find_preserved, list_preserved_failures};
+use crate::commands::update::get_extra_nix_build_args;
+use crate::nix::command::{is_timeout, nix_output};
 
 /// Apply LLM-generated fix to preserved worktree
 pub async fn apply(
@@ -91,10 +93,11 @@ pub async fn apply(
         println!("\nValidating changes...");
 
         info!("Running nix-instantiate to check syntax...");
-        let instantiate_result = Command::new("nix-instantiate")
-            .args(["--eval", "--strict", "-A", &attr_path])
-            .output()
-            .await;
+        let instantiate_result = nix_output(
+            Command::new("nix-instantiate").args(["--eval", "--strict", "-A", &attr_path]),
+            "nix-instantiate",
+        )
+        .await;
 
         match instantiate_result {
             Ok(output) if output.status.success() => {
@@ -106,6 +109,7 @@ pub async fn apply(
                 println!("✗ Validation failed:\n{}", stderr);
                 bail!("Validation failed - see errors above");
             },
+            Err(e) if is_timeout(&e) => bail!("Validation failed: {e:#}"),
             Err(e) => {
                 warn!("Failed to run nix-instantiate: {}", e);
                 println!("⚠ Could not validate (nix-instantiate not available)");
@@ -115,10 +119,15 @@ pub async fn apply(
         // Try to build
         info!("Attempting to build package...");
         println!("\nAttempting to build {}...", attr_path);
-        let build_result = Command::new("nix-build")
-            .args(["-A", &attr_path])
-            .output()
-            .await;
+        // The extra nix-build args (`--builders`, `--max-jobs`, `--option
+        // log-lines`) and the nix timeout apply as in the update workflow.
+        let build_result = nix_output(
+            Command::new("nix-build")
+                .args(["-A", &attr_path])
+                .args(get_extra_nix_build_args()),
+            "nix-build",
+        )
+        .await;
 
         match build_result {
             Ok(output) if output.status.success() => {
@@ -130,6 +139,7 @@ pub async fn apply(
                 println!("✗ Build failed:\n{}", stderr);
                 bail!("Build validation failed");
             },
+            Err(e) if is_timeout(&e) => bail!("Build validation failed: {e:#}"),
             Err(e) => {
                 warn!("Failed to run nix-build: {}", e);
                 println!("⚠ Could not build (nix-build not available)");

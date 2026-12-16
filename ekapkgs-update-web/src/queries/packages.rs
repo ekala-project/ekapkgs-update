@@ -21,6 +21,9 @@ pub struct PackageRow {
     pub failed_version: Option<String>,
     pub failure_count: i64,
     pub last_error: Option<String>,
+    /// `FailureCategory::as_str()` of the last failure (kept, like
+    /// `last_error`, after the package moved on).
+    pub last_failure_category: Option<String>,
     pub last_session_id: Option<String>,
     pub last_checked: Option<String>,
     pub last_attempted: Option<String>,

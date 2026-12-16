@@ -189,8 +189,9 @@ pub enum Commands {
         /// Set to 0 to force all builds to run on remote builders.
         #[arg(long)]
         max_jobs: Option<usize>,
-        /// Give up on a nix-build of an update after this many minutes (0 = no
-        /// limit; default: `[nix] build_timeout_minutes`, else 360). A hung build
+        /// Give up on a nix command of an update (build, URL prefetch,
+        /// evaluation) after this many minutes (0 = no limit; default: `[nix]
+        /// build_timeout_minutes`, else 360). A hung command
         /// would otherwise hold its update, and a watch cycle, forever.
         #[arg(long)]
         build_timeout: Option<u64>,
@@ -306,8 +307,9 @@ pub enum Commands {
         /// Set to 0 to force all builds to run on remote builders.
         #[arg(long)]
         max_jobs: Option<usize>,
-        /// Give up on a nix-build of an update after this many minutes (0 = no
-        /// limit; default: `[nix] build_timeout_minutes`, else 360). A hung build
+        /// Give up on a nix command of an update (build, URL prefetch,
+        /// evaluation) after this many minutes (0 = no limit; default: `[nix]
+        /// build_timeout_minutes`, else 360). A hung command
         /// would otherwise hold its update, and a watch cycle, forever.
         #[arg(long)]
         build_timeout: Option<u64>,
@@ -633,6 +635,17 @@ pub enum Commands {
         /// implemented yet (errors).
         #[arg(long)]
         resume: bool,
+        /// Nix builders for --validate (passed as --builders to nix-build)
+        #[arg(long)]
+        builders: Option<String>,
+        /// Max local nix build jobs for --validate (passed as --max-jobs to
+        /// nix-build)
+        #[arg(long)]
+        max_jobs: Option<usize>,
+        /// Give up on --validate's nix commands after this many minutes (0 =
+        /// no limit; default: `[nix] build_timeout_minutes`, else 360)
+        #[arg(long)]
+        build_timeout: Option<u64>,
     },
     /// Migrate a package from nixpkgs to ekapkgs paradigms
     Migrate {
@@ -853,8 +866,9 @@ pub enum Commands {
         /// Max local nix build jobs (passed as --max-jobs to nix-build)
         #[arg(long)]
         max_jobs: Option<usize>,
-        /// Give up on a nix-build of an update after this many minutes (0 = no
-        /// limit; default: `[nix] build_timeout_minutes`, else 360). A hung build
+        /// Give up on a nix command of an update (build, URL prefetch,
+        /// evaluation) after this many minutes (0 = no limit; default: `[nix]
+        /// build_timeout_minutes`, else 360). A hung command
         /// would otherwise hold its update, and a watch cycle, forever.
         #[arg(long)]
         build_timeout: Option<u64>,
@@ -935,6 +949,11 @@ pub enum AutofixCommand {
         /// Max local nix build jobs (passed as --max-jobs to nix-build)
         #[arg(long)]
         max_jobs: Option<usize>,
+        /// Give up on a validation nix-build (or eval) after this many
+        /// minutes (0 = no limit; default: `[nix] build_timeout_minutes`,
+        /// else 360)
+        #[arg(long)]
+        build_timeout: Option<u64>,
     },
     /// Show autofix queue status
     Status {
@@ -1035,10 +1054,10 @@ fn apply_nix_build_args(builders: Option<String>, max_jobs: Option<usize>, confi
 /// Minutes an update's nix-build may take when not configured (as `review`).
 const DEFAULT_BUILD_TIMEOUT_MINUTES: u64 = 360;
 
-/// Set the update builds' timeout: `--build-timeout`, else `[nix]
+/// Set the timeout of nix builds, prefetches and update evaluations: `--build-timeout`, else `[nix]
 /// build_timeout_minutes`, else [`DEFAULT_BUILD_TIMEOUT_MINUTES`].
 fn apply_build_timeout(flag: Option<u64>, config: &ConfigFile) {
-    commands::update::set_nix_build_timeout(build_timeout(flag, config.nix.build_timeout_minutes));
+    crate::nix::command::set_nix_timeout(build_timeout(flag, config.nix.build_timeout_minutes));
 }
 
 /// `0` minutes means no limit.
@@ -1462,7 +1481,12 @@ impl Commands {
                 changes_json,
                 validate,
                 resume,
+                builders,
+                max_jobs,
+                build_timeout,
             } => {
+                apply_nix_build_args(builders, max_jobs, &config_file);
+                apply_build_timeout(build_timeout, &config_file);
                 commands::apply::apply(attr_path, repo, patch, changes_json, validate, resume).await
             },
             Commands::Migrate { file, target } => commands::migrate::migrate(file, target).await,
@@ -1485,8 +1509,10 @@ impl Commands {
                     error_types,
                     builders,
                     max_jobs,
+                    build_timeout,
                 } => {
                     apply_nix_build_args(builders, max_jobs, &config_file);
+                    apply_build_timeout(build_timeout, &config_file);
 
                     let repo_entry_points = config_file
                         .repos
