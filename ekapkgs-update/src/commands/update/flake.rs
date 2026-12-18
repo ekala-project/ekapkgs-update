@@ -269,7 +269,7 @@ async fn update_source_hash_flake(
     update_flake_file_attr(file_path, "version", Some(old_version), new_version).await?;
 
     // Step 2: Set invalid hash to trigger discovery
-    let invalid_hash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    let invalid_hash = crate::hash_discovery::PLACEHOLDER_HASH;
 
     // Try to find current hash attribute name (hash, sha256, outputHash)
     let hash_attr_candidates = ["hash", "sha256", "outputHash"];
@@ -321,7 +321,7 @@ async fn update_source_hash_flake(
 async fn update_cargo_hash_flake(installable: &str, file_path: &str) -> anyhow::Result<()> {
     use crate::hash_discovery::extract_hash;
 
-    let invalid_hash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    let invalid_hash = crate::hash_discovery::PLACEHOLDER_HASH;
 
     // Try to get current cargoHash
     let current_hash = eval_flake_attr(installable, "cargoDeps.outputHash")
@@ -360,7 +360,7 @@ async fn update_cargo_hash_flake(installable: &str, file_path: &str) -> anyhow::
 async fn update_vendor_hash_flake(installable: &str, file_path: &str) -> anyhow::Result<()> {
     use crate::hash_discovery::extract_hash;
 
-    let invalid_hash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    let invalid_hash = crate::hash_discovery::PLACEHOLDER_HASH;
 
     // Try vendorHash first, fall back to vendorSha256
     let hash_attr_candidates = ["vendorHash", "vendorSha256"];
@@ -404,7 +404,7 @@ async fn update_vendor_hash_flake(installable: &str, file_path: &str) -> anyhow:
 async fn update_npm_deps_hash_flake(installable: &str, file_path: &str) -> anyhow::Result<()> {
     use crate::hash_discovery::extract_hash;
 
-    let invalid_hash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    let invalid_hash = crate::hash_discovery::PLACEHOLDER_HASH;
 
     // Try to get current npmDepsHash
     let current_hash = eval_flake_attr(installable, "npmDepsHash").await.ok();
@@ -442,7 +442,7 @@ async fn update_npm_deps_hash_flake(installable: &str, file_path: &str) -> anyho
 async fn update_nuget_deps_hash_flake(installable: &str, file_path: &str) -> anyhow::Result<()> {
     use crate::hash_discovery::extract_hash;
 
-    let invalid_hash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    let invalid_hash = crate::hash_discovery::PLACEHOLDER_HASH;
 
     // Try to get current nugetDeps hash
     let current_hash = eval_flake_attr(installable, "nugetDeps").await.ok();
@@ -480,7 +480,7 @@ async fn update_nuget_deps_hash_flake(installable: &str, file_path: &str) -> any
 async fn update_composer_deps_hash_flake(installable: &str, file_path: &str) -> anyhow::Result<()> {
     use crate::hash_discovery::extract_hash;
 
-    let invalid_hash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    let invalid_hash = crate::hash_discovery::PLACEHOLDER_HASH;
 
     // Try to get current composerDepsHash
     let current_hash = eval_flake_attr(installable, "composerDepsHash").await.ok();

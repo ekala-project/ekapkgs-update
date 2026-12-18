@@ -7,7 +7,7 @@ use super::{ReleaseTag, build_nix_expr, build_nix_expr_with, update_hash_attr, u
 use crate::hash_discovery;
 
 /// The invalid hash written to provoke a hash mismatch.
-const FAKE_HASH: &str = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+use crate::hash_discovery::PLACEHOLDER_HASH as FAKE_HASH;
 use crate::package::PackageQuery;
 use crate::pypi::sdist::{
     SdistFix, Wheel, WheelFix, plan_sdist_fix, plan_wheel_fix, wheel_url_dist,

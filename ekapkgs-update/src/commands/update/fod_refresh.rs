@@ -24,8 +24,8 @@ use super::get_extra_nix_build_args;
 use crate::hash_discovery;
 use crate::nix::command::nix_output;
 
-/// The fake hash written while discovering the real one.
-const FAKE_HASH: &str = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+// The fake hash written while discovering the real one.
+use crate::hash_discovery::PLACEHOLDER_HASH as FAKE_HASH;
 
 /// Upper bound on refresh rounds (one FOD is refreshed per round).
 const MAX_ROUNDS: usize = 32;
@@ -311,7 +311,8 @@ async fn locate_hash(package_dir: &Path, hash: &str) -> anyhow::Result<HashSite>
 
     for (path, content) in super::file_update::package_files(package_dir).await? {
         let quoted: Vec<String> = forms.iter().map(|form| format!("\"{form}\"")).collect();
-        let placeholders = (hash == FAKE_HASH).then_some(FAKE_HASH_PLACEHOLDERS);
+        let placeholders =
+            (hash == hash_discovery::LIB_FAKE_HASH).then_some(FAKE_HASH_PLACEHOLDERS);
         let texts = quoted
             .iter()
             .map(String::as_str)
@@ -675,7 +676,11 @@ mod tests {
                 "13yig1xhvgghvxspxmdidss5lqiikpjr0ddm83jsi0k85j92sn62",
                 "c2582d922c6882a8e540b53590e59d31625ab46eb1d57e75dff0bd0d7b78d18f",
             ),
-            (FAKE_HASH, &"0".repeat(52), &"0".repeat(64)),
+            (
+                hash_discovery::LIB_FAKE_HASH,
+                &"0".repeat(52),
+                &"0".repeat(64),
+            ),
         ];
         for (sri, nix32, base16) in cases {
             assert_eq!(
@@ -835,7 +840,11 @@ mod tests {
         let original = "{\n  pnpmDeps = fetchPnpmDeps {\n    hash = lib.fakeHash;\n  };\n}\n";
         tokio::fs::write(&file, original).await.unwrap();
 
-        let site = locate_hash(dir.path(), FAKE_HASH).await.unwrap();
+        // The FOD carries lib.fakeHash's value, not our placeholder.
+        assert!(locate_hash(dir.path(), FAKE_HASH).await.is_err());
+        let site = locate_hash(dir.path(), hash_discovery::LIB_FAKE_HASH)
+            .await
+            .unwrap();
         assert_eq!(site.text, "lib.fakeHash");
         site.replace(FAKE_HASH).await.unwrap();
         assert!(
@@ -846,6 +855,23 @@ mod tests {
         );
         site.restore().await.unwrap();
         assert_eq!(tokio::fs::read_to_string(&file).await.unwrap(), original);
+    }
+
+    #[tokio::test]
+    async fn locate_a_leftover_placeholder_literal() {
+        // A preserved worktree may carry either placeholder as a literal:
+        // lib.fakeHash's value (written by older versions) or ours.
+        for leftover in [hash_discovery::LIB_FAKE_HASH, FAKE_HASH] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("default.nix");
+            let original = format!("{{ src = fetchurl {{ hash = \"{leftover}\"; }}; }}\n");
+            tokio::fs::write(&file, &original).await.unwrap();
+            let site = locate_hash(dir.path(), leftover).await.unwrap();
+            assert_eq!(site.text, format!("\"{leftover}\""));
+            site.replace(FAKE_HASH).await.unwrap();
+            site.restore().await.unwrap();
+            assert_eq!(tokio::fs::read_to_string(&file).await.unwrap(), original);
+        }
     }
 
     #[tokio::test]
