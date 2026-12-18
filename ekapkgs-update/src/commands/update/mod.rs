@@ -50,7 +50,7 @@ pub(super) use variants::{
 };
 
 use crate::package::{PackageMetadata, PackageQuery};
-use crate::vcs_sources::UpstreamSource;
+use crate::vcs_sources::{RateLimited, UpstreamSource};
 
 /// [`update_from_file_path`] was given an explicit target version that the
 /// package already has (or exceeds), so there is nothing to update.
@@ -137,7 +137,8 @@ pub async fn update_from_file_path(
             .clone_from(&version_config.version_regex);
     }
 
-    // Step 3: Fetch best compatible release
+    // Step 3: Fetch best compatible release. A rate limit is marked with the
+    // platform so the caller skips the package instead of failing it.
     let best_release = tracker
         .run(
             UpdatePhase::VersionSelection,
@@ -148,7 +149,8 @@ pub async fn update_from_file_path(
                 version_config.explicit_version.as_deref(),
             ),
         )
-        .await?;
+        .await
+        .map_err(|e| RateLimited::mark(e, upstream_source.api_platform()))?;
 
     // With a `version-regex` the release was selected by the version it
     // captures (`v(.*)-release`), so that is the version written, not the tag
