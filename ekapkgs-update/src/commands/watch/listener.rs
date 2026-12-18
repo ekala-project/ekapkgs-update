@@ -40,9 +40,8 @@ use tokio::time::MissedTickBehavior;
 use tracing::{debug, info, warn};
 
 use super::feeds::{
-    ApiGate, ApiSkipped, PolledSource, api_platform, failure_health, poll_source,
-    release_flagged_prerelease, releases_usable, update_version_for_entry,
-    upstream_source_from_index,
+    ApiGate, ApiSkipped, PolledSource, failure_health, poll_source, release_flagged_prerelease,
+    releases_usable, update_version_for_entry, upstream_source_from_index,
 };
 use super::prs;
 use super::refresh::{self, index_config, index_repo_locked};
@@ -824,7 +823,7 @@ async fn observe(
         };
         let flagged = match checked.get(&tag) {
             Some(&flagged) => flagged,
-            None if gate.is_rate_limited(&api_platform(source)) => {
+            None if gate.is_rate_limited(&source.api_platform()) => {
                 return Err(PrereleaseCheckDeferred);
             },
             None => {
@@ -835,7 +834,7 @@ async fn observe(
                 let flagged = match release_flagged_prerelease(source, &release).await {
                     Ok(flagged) => flagged,
                     Err(e) => {
-                        if gate.note_error(&api_platform(source), &e) {
+                        if gate.note_error(&source.api_platform(), &e) {
                             return Err(PrereleaseCheckDeferred);
                         }
                         debug!(

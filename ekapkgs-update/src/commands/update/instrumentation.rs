@@ -17,6 +17,7 @@ use tracing::{debug, warn};
 use super::errors::UpdateError;
 use super::types::UpdatePhase;
 use crate::database::Database;
+use crate::vcs_sources::RateLimited;
 
 struct TrackerInner {
     db: Database,
@@ -112,7 +113,8 @@ impl PhaseTracker {
         }
     }
 
-    /// Run `fut` as `phase`, recording success or a classified failure.
+    /// Run `fut` as `phase`, recording success, a classified failure, or a
+    /// skipped phase when an upstream API rate limit stopped it.
     /// The future's result is returned unchanged.
     pub async fn run<T, F>(&self, phase: UpdatePhase, fut: F) -> anyhow::Result<T>
     where
@@ -123,6 +125,12 @@ impl PhaseTracker {
             Ok(value) => {
                 handle.success().await;
                 Ok(value)
+            },
+            // Throttled by the upstream API: not a failure of the package
+            // (the caller skips it).
+            Err(e) if RateLimited::platform(&e).is_some() => {
+                handle.skipped().await;
+                Err(e)
             },
             Err(e) => {
                 let attr_path = self.inner.as_ref().map_or("", |i| i.attr_path.as_str());

@@ -17,7 +17,7 @@ use crate::database::{Database, FailedUpdate};
 use crate::git::{PrConfig, cleanup_worktree, create_worktree};
 use crate::nix::{eval_nix_expr, normalize_entry_point};
 use crate::package::PackageMetadata;
-use crate::vcs_sources::SemverStrategy;
+use crate::vcs_sources::{RateLimited, SemverStrategy};
 
 /// Derive the repository root from the Nix evaluation entry point.
 ///
@@ -309,6 +309,21 @@ impl<'a> Attempt<'a> {
         UpdateResult::Skipped(format!("already at version {}", already.current))
     }
 
+    /// `Skipped` when the workflow was stopped by an upstream API rate limit
+    /// ([`RateLimited`]): not the package's fault, so nothing is recorded (no
+    /// failure, no backoff, the `updates` row untouched) and the next poll or
+    /// run retries it. `None` for any other error.
+    pub(super) fn skip_if_rate_limited(&self, error: &anyhow::Error) -> Option<UpdateResult> {
+        let platform = RateLimited::platform(error)?;
+        warn!(
+            "{}: {platform} API rate limited, skipping the update to {} (retried later): {error:#}",
+            self.req.attr_path, self.req.new_version
+        );
+        Some(UpdateResult::Skipped(format!(
+            "{platform} API rate limited"
+        )))
+    }
+
     /// Fail the attempt before the update workflow ran (e.g. the package's
     /// file could not be located).
     pub(super) async fn fail_setup(
@@ -517,11 +532,27 @@ pub(super) async fn perform_update(
         )
         .await;
 
+    // Throttled by the upstream API: skipped, not a failure.
+    if let Some(skipped) = update_result
+        .as_ref()
+        .err()
+        .and_then(|e| attempt.skip_if_rate_limited(e))
+    {
+        if let Err(cleanup_err) = cleanup_worktree(&repo_dir, &worktree_path).await {
+            warn!(
+                "{}: Failed to clean up worktree: {}",
+                attr_path, cleanup_err
+            );
+        }
+        return Ok(skipped);
+    }
+
     // A failed update that Claude Code fixes continues like one that built
     // (tests, rebuild limit, interactive confirmation, PR).
     let update_result = 'outcome: {
         match update_result {
-            Err(e) => {
+            // `AlreadyAtVersion` is not a failure (handled below).
+            Err(e) if e.downcast_ref::<AlreadyAtVersion>().is_none() => {
                 // Update failed - record the failure log
                 let error_message = format!("{e:#}");
                 warn!("{}: Update failed: {}", attr_path, error_message);
@@ -1271,6 +1302,15 @@ pub(super) async fn perform_direct_update(
             // Nothing was edited; the snapshot has nothing of ours to revert.
             let already = e.downcast_ref::<AlreadyAtVersion>().expect("checked");
             Ok(attempt.already_at_version(already).await)
+        },
+        Err(e) if RateLimited::platform(&e).is_some() => {
+            // Throttled by the upstream API: skipped, not a failure. Revert
+            // whatever the workflow edited before it was stopped.
+            {
+                let _lock = git_mutex.lock().await;
+                snapshot.revert(attr_path, &pkg_dir).await;
+            }
+            Ok(attempt.skip_if_rate_limited(&e).expect("checked"))
         },
         Err(e) => {
             let error_message = format!("{e:#}");
@@ -2267,6 +2307,81 @@ mod tests {
         assert_eq!(record.current_version.as_deref(), Some("1.3"));
         assert_eq!(record.failure_count, 0);
         assert_eq!(record.failed_version, None);
+    }
+
+    /// An update stopped by an upstream API rate limit (marked with its
+    /// platform by the workflow, or a bare throttled status) is skipped:
+    /// the phase is recorded as skipped and the `updates` row is untouched
+    /// (no failure, no backoff). Other errors are left to the failure path.
+    #[tokio::test]
+    async fn rate_limited_update_is_skipped_without_recording() {
+        use reqwest::StatusCode;
+
+        use crate::vcs_sources::HttpStatusError;
+
+        let status =
+            |request, status| -> anyhow::Error { HttpStatusError::new(request, status).into() };
+        // (error, expected skip reason)
+        let cases = [
+            (
+                RateLimited::mark(
+                    status("GitLab tags API request", StatusCode::TOO_MANY_REQUESTS),
+                    "gitlab:gitlab.com".to_owned(),
+                ),
+                Some("gitlab:gitlab.com API rate limited"),
+            ),
+            (
+                status("GitHub tags API request", StatusCode::TOO_MANY_REQUESTS)
+                    .context("fetching releases"),
+                Some("GitHub tags API request API rate limited"),
+            ),
+            (
+                RateLimited::mark(
+                    status("GitHub tags API request", StatusCode::FORBIDDEN),
+                    "github".to_owned(),
+                ),
+                None,
+            ),
+            (
+                anyhow::anyhow!("GitLab tags API request failed with status: 429"),
+                None,
+            ),
+        ];
+        for (err, expected) in cases {
+            let db = setup_db().await;
+            let session = db.create_session(SessionMode::Run, None).await.unwrap();
+            db.record_update_available("", "hello", "1.2", "1.3")
+                .await
+                .unwrap();
+            let before = db.get_update_record("", "hello").await.unwrap().unwrap();
+            let req = request();
+            let attempt = Attempt::new(&db, &session, &req);
+
+            let message = format!("{err:#}");
+            let err = attempt
+                .tracker
+                .run(UpdatePhase::VersionSelection, async { Err::<(), _>(err) })
+                .await
+                .unwrap_err();
+            let result = attempt.skip_if_rate_limited(&err);
+            match (expected, &result) {
+                (Some(reason), Some(UpdateResult::Skipped(r))) => assert_eq!(r, reason),
+                (None, None) => continue,
+                _ => panic!("{message}: {result:?}"),
+            }
+
+            let phases = db.get_phases_by_attr(None, "hello").await.unwrap();
+            assert_eq!(phases.len(), 1, "{message}");
+            assert_eq!(phases[0].status, "skipped", "{message}");
+            assert!(attempt.tracker.last_failure().is_none(), "{message}");
+            let after = db.get_update_record("", "hello").await.unwrap().unwrap();
+            assert_eq!(after.status, before.status, "{message}");
+            assert_eq!(after.status, UpdateStatus::Outdated, "{message}");
+            assert_eq!(after.failure_count, 0, "{message}");
+            assert_eq!(after.failed_version, None, "{message}");
+            assert_eq!(after.next_attempt, before.next_attempt, "{message}");
+            assert_eq!(after.last_attempted, before.last_attempted, "{message}");
+        }
     }
 
     #[test]

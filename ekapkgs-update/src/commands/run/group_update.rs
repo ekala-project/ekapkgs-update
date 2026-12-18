@@ -12,7 +12,9 @@
 //! committed). Groups are all-or-nothing: when a member's update or the
 //! verification fails, nothing is proposed (branch mode also drops the
 //! group's commits). The member that failed records its own error; the
-//! others record "group <root> failed" and back off.
+//! others record "group <root> failed" and back off. A member stopped by an
+//! upstream API rate limit is no failure: the group is dropped the same way,
+//! but every member is skipped (nothing recorded) and retried later.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -41,7 +43,7 @@ use crate::database::Database;
 use crate::git::{PrConfig, cleanup_worktree, create_worktree};
 use crate::nix::normalize_entry_point;
 use crate::package::PackageMetadata;
-use crate::vcs_sources::SemverStrategy;
+use crate::vcs_sources::{RateLimited, SemverStrategy};
 
 /// One finished member: its result and attr path (as reported by the
 /// updater service).
@@ -75,6 +77,9 @@ struct GroupFailure {
     attr_path: String,
     error: UpdateError,
     error_log: String,
+    /// The member was stopped by this platform's API rate limit: not the
+    /// group's fault, so its members are skipped rather than failed.
+    rate_limited: Option<String>,
 }
 
 impl GroupFailure {
@@ -83,6 +88,21 @@ impl GroupFailure {
             attr_path: attr_path.to_owned(),
             error,
             error_log,
+            rate_limited: None,
+        })
+    }
+
+    /// `attr_path`'s update was stopped by `platform`'s API rate limit.
+    fn rate_limited(attr_path: &str, platform: String, error_log: String) -> Box<Self> {
+        Box::new(Self {
+            attr_path: attr_path.to_owned(),
+            error: UpdateError::InfrastructureError {
+                phase: UpdatePhase::VersionSelection,
+                component: "rate_limit".to_owned(),
+                details: error_log.clone(),
+            },
+            error_log,
+            rate_limited: Some(platform),
         })
     }
 }
@@ -459,13 +479,28 @@ fn member_failure(root: &str, failure: &GroupFailure, member: &str) -> (UpdateEr
 }
 
 /// Record a failed group for every member without a result yet (failure
-/// log, `failed`, failure backoff).
+/// log, `failed`, failure backoff). A group stopped by an upstream API rate
+/// limit is skipped instead: nothing is recorded, so it is retried later.
 async fn record_group_failure(
     group: &GroupRequest,
     attempts: &[Attempt<'_>],
     results: &mut [Option<UpdateResult>],
     failure: &GroupFailure,
 ) {
+    if let Some(platform) = &failure.rate_limited {
+        warn!(
+            "group {}: {} stopped by the {platform} API rate limit; skipping the group \
+             (retried later): {}",
+            group.root, failure.attr_path, failure.error_log
+        );
+        for result in results.iter_mut().filter(|r| r.is_none()) {
+            *result = Some(UpdateResult::Skipped(format!(
+                "group {}: {platform} API rate limited",
+                group.root
+            )));
+        }
+        return;
+    }
     warn!(
         "group {}: {} failed ({}): {}",
         group.root,
@@ -579,8 +614,9 @@ async fn branch_group_update(
     if let Some(failure) = failure {
         let undone = {
             let _lock = git_mutex.lock().await;
-            // Before the undo, which drops what is preserved.
-            if opts.preserve_failures {
+            // Before the undo, which drops what is preserved. A rate limit
+            // leaves nothing to inspect.
+            if opts.preserve_failures && failure.rate_limited.is_none() {
                 let attr = preserved_member(group, &failure);
                 let ctx = FailureContext {
                     session_id: opts.session_id,
@@ -738,7 +774,7 @@ async fn preserve(
     diff_base: &str,
     worktree_entry: &Path,
 ) -> bool {
-    if !opts.preserve_failures {
+    if !opts.preserve_failures || failure.rate_limited.is_some() {
         return false;
     }
     let attr = preserved_member(group, failure);
@@ -899,6 +935,13 @@ impl GroupSteps for NixSteps {
                 if let Some(already) = e.downcast_ref::<AlreadyAtVersion>() {
                     return Ok(MemberEdit::AlreadyAtVersion(already.clone()));
                 }
+                if let Some(platform) = RateLimited::platform(&e) {
+                    return Err(GroupFailure::rate_limited(
+                        attr_path,
+                        platform,
+                        format!("{e:#}"),
+                    ));
+                }
                 let message = format!("{e:#}");
                 warn!("{}: Update failed: {}", attr_path, message);
                 let error = attempt.failure(&message);
@@ -1020,6 +1063,7 @@ impl Verified {
                 exit_code: 1,
             },
             attr_path,
+            rate_limited: None,
         }))
     }
 }
@@ -1092,6 +1136,7 @@ async fn verify_group(
                 attr_path: (*attr).to_owned(),
                 error,
                 error_log: format!("{attr} failed to build with the updated group:\n\n{stderr}"),
+                rate_limited: None,
             }));
         }
         handle.success().await;
@@ -1751,6 +1796,7 @@ mod tests {
                 suspected_cause: None,
             },
             error_log: "build log".to_owned(),
+            rate_limited: None,
         };
         // (member, component of its error (None: the failure itself), log)
         let cases = [
@@ -1923,6 +1969,9 @@ rec {
         failing_build: Option<&'static str>,
         /// Member already at its target version.
         already: Option<&'static str>,
+        /// Member stopped by an upstream API rate limit (after editing its
+        /// file).
+        rate_limited: Option<&'static str>,
         /// Where failures are preserved (`None`: it cannot be determined).
         failed_root: Option<PathBuf>,
     }
@@ -1956,6 +2005,13 @@ rec {
             }
             let dir = workspace.path.join("pkgs").join(&req.attr_path);
             std::fs::write(dir.join("default.nix"), &req.new_version).unwrap();
+            if self.rate_limited == Some(req.attr_path.as_str()) {
+                return Err(GroupFailure::rate_limited(
+                    &req.attr_path,
+                    "gitlab:gitlab.com".to_owned(),
+                    "GitLab tags API request failed with status: 429".to_owned(),
+                ));
+            }
             if self.failing_member == Some(req.attr_path.as_str()) {
                 let log = format!("{} does not build", req.attr_path);
                 return Err(GroupFailure::of(&req.attr_path, build_error(&log), log));
@@ -2258,6 +2314,47 @@ rec {
                 }
             }
         }
+    }
+
+    /// A member stopped by an upstream API rate limit (after another was
+    /// committed) drops the group like a failure, but nothing is recorded or
+    /// preserved: every member is skipped and its `updates` row untouched,
+    /// so the next poll or run retries the group.
+    #[tokio::test]
+    async fn branch_group_rate_limit_skips_without_recording() {
+        let failed = tempfile::tempdir().unwrap();
+        let failed_root = failed.path().join("failed");
+        let run = run_branch_group_with(
+            FakeSteps {
+                order: vec!["b", "a"],
+                rate_limited: Some("a"),
+                failed_root: Some(failed_root.clone()),
+                ..FakeSteps::default()
+            },
+            true,
+            |_| {},
+        )
+        .await;
+
+        assert!(run.commits.is_empty(), "{:?}", run.commits);
+        assert_eq!(run.status, "?? notes.txt");
+        assert_eq!(run.files, ["1", "1", "1"]);
+        assert!(!failed_root.exists(), "nothing preserved");
+        for (result, attr) in &run.outputs {
+            assert!(
+                matches!(result, Ok(UpdateResult::Skipped(r)) if r.contains("gitlab:gitlab.com API rate limited")),
+                "{attr}: {result:?}"
+            );
+            assert!(
+                run.db.get_update_record("", attr).await.unwrap().is_none(),
+                "{attr}: updates row written"
+            );
+        }
+        let logs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM update_logs")
+            .fetch_one(run.db.pool())
+            .await
+            .unwrap();
+        assert_eq!(logs, 0);
     }
 
     /// `(subject, files)` of the commits in `range`, oldest first.

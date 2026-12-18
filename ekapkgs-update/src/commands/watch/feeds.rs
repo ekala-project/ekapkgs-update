@@ -79,7 +79,7 @@ pub struct PolledSource {
 /// Shared by a poll cycle's sources: once a platform's API throttled us
 /// (429, or a 403 with rate-limit headers: [`HttpStatusError::is_rate_limited`]),
 /// the rest of the cycle makes no more API requests to that platform
-/// ([`api_platform`]: GitHub, each GitLab instance, PyPI, ...). Other
+/// ([`UpstreamSource::api_platform`]: GitHub, each GitLab instance, PyPI, ...). Other
 /// platforms are unaffected, and feeds (not rate limited the same way) are
 /// still read.
 #[derive(Debug, Default)]
@@ -105,15 +105,6 @@ impl ApiGate {
             warn!("{platform} API rate limited ({err:#}); no more {platform} API polls this cycle");
         }
         limited
-    }
-}
-
-/// The rate-limit domain of a source's API: its type, plus the instance for
-/// GitLab (gitlab.com and gitlab.gnome.org throttle independently).
-pub fn api_platform(source: &UpstreamSource) -> String {
-    match source {
-        UpstreamSource::GitLab { instance, .. } => format!("gitlab:{instance}"),
-        other => other.source_type().to_owned(),
     }
 }
 
@@ -147,7 +138,7 @@ pub async fn poll_source(
     let label = format!("{}/{}", source.source_type(), source.source_key());
     poll_with(
         &label,
-        &api_platform(source),
+        &source.api_platform(),
         source.feed_urls(),
         |url| async move {
             let (releases, final_url) = poll_feed(&url).await?;

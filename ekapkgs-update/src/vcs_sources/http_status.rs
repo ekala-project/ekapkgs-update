@@ -69,6 +69,47 @@ impl fmt::Display for HttpStatusError {
 
 impl std::error::Error for HttpStatusError {}
 
+/// Marks an error as a platform's API rate limit, naming the platform
+/// ([`super::UpstreamSource::api_platform`]): added as context by callers
+/// that know which upstream a rate-limited [`HttpStatusError`] came from.
+///
+/// Being throttled is not the package's fault: the update workflow's caller
+/// skips the package instead of recording a failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RateLimited {
+    pub platform: String,
+}
+
+impl RateLimited {
+    /// `err`, marked as `platform`'s rate limit when its chain holds a
+    /// rate-limited [`HttpStatusError`]; otherwise unchanged.
+    pub fn mark(err: anyhow::Error, platform: String) -> anyhow::Error {
+        if HttpStatusError::find(&err).is_some_and(HttpStatusError::is_rate_limited) {
+            err.context(Self { platform })
+        } else {
+            err
+        }
+    }
+
+    /// The platform whose API rate limit `err` ran into: the marked platform
+    /// ([`Self::mark`]), else the request of a rate-limited
+    /// [`HttpStatusError`] in its chain (e.g. `GitHub tags API request`).
+    pub fn platform(err: &anyhow::Error) -> Option<String> {
+        if let Some(marked) = err.downcast_ref::<Self>() {
+            return Some(marked.platform.clone());
+        }
+        HttpStatusError::find(err)
+            .filter(|e| e.is_rate_limited())
+            .map(|e| e.request.to_owned())
+    }
+}
+
+impl fmt::Display for RateLimited {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} API rate limited", self.platform)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use anyhow::Context;
@@ -123,5 +164,47 @@ mod tests {
             let err = HttpStatusError::from_response("req", &response(status, headers));
             assert_eq!(err.is_rate_limited(), limited, "{status} {headers:?}");
         }
+    }
+
+    #[test]
+    fn rate_limit_platform_survives_context() {
+        let status = |status| -> anyhow::Error {
+            HttpStatusError::new("GitLab tags API request", status).into()
+        };
+        let platform = || "gitlab:gitlab.com".to_owned();
+        for (err, expected) in [
+            // Marked: the platform, through further context.
+            (
+                RateLimited::mark(status(StatusCode::TOO_MANY_REQUESTS), platform())
+                    .context("version selection"),
+                Some("gitlab:gitlab.com"),
+            ),
+            // Unmarked: the request that was throttled.
+            (
+                status(StatusCode::TOO_MANY_REQUESTS).context("fetching tags"),
+                Some("GitLab tags API request"),
+            ),
+            // Not throttled: marking leaves it alone.
+            (
+                RateLimited::mark(status(StatusCode::NOT_FOUND), platform()),
+                None,
+            ),
+            (
+                RateLimited::mark(status(StatusCode::FORBIDDEN), platform()),
+                None,
+            ),
+            (
+                RateLimited::mark(anyhow::anyhow!("429 in a build log"), platform()),
+                None,
+            ),
+        ] {
+            assert_eq!(RateLimited::platform(&err).as_deref(), expected, "{err:#}");
+        }
+        let marked = RateLimited::mark(status(StatusCode::TOO_MANY_REQUESTS), platform());
+        assert_eq!(
+            format!("{marked:#}"),
+            "gitlab:gitlab.com API rate limited: GitLab tags API request failed with status: \
+             429 Too Many Requests"
+        );
     }
 }

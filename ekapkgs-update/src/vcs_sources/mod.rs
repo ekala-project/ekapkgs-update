@@ -13,7 +13,7 @@ use tracing::{debug, info, trace, warn};
 mod http_status;
 mod version_order;
 
-pub use http_status::HttpStatusError;
+pub use http_status::{HttpStatusError, RateLimited};
 pub use version_order::compare_version_components;
 
 use crate::github::{fetch_github_releases, fetch_github_tags, parse_github_url};
@@ -649,6 +649,14 @@ impl UpstreamSource {
         let tags = match self.fetch_tag_releases().await {
             Ok(Some(tags)) => tags,
             Ok(None) => return Err(err),
+            // A throttled tag lookup says nothing about the version: report
+            // the rate limit, not a missing version (a package failure).
+            Err(tag_err)
+                if HttpStatusError::find(&tag_err)
+                    .is_some_and(HttpStatusError::is_rate_limited) =>
+            {
+                return Err(tag_err);
+            },
             Err(tag_err) => {
                 debug!("Tag lookup for explicit version {target} failed: {tag_err:#}");
                 return Err(err);
@@ -742,6 +750,15 @@ impl UpstreamSource {
             Self::PyPI { .. } => "pypi",
             Self::DirectoryListing { .. } => "directory",
             Self::Script { .. } => "script",
+        }
+    }
+
+    /// The rate-limit domain of the source's API: its type, plus the instance
+    /// for GitLab (gitlab.com and gitlab.gnome.org throttle independently).
+    pub fn api_platform(&self) -> String {
+        match self {
+            Self::GitLab { instance, .. } => format!("gitlab:{instance}"),
+            other => other.source_type().to_owned(),
         }
     }
 
