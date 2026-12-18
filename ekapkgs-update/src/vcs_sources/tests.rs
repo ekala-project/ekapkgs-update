@@ -1018,11 +1018,108 @@ fn test_resolved_version_and_tag_prefixes() {
             is_prerelease: false,
         };
         assert_eq!(
-            release.resolved_version(regex).unwrap(),
+            release.resolved_version(regex, "").unwrap(),
             expected,
             "{tag} / {regex:?}"
         );
     }
+}
+
+/// Tags whose name ends in digits glued to letters, followed by an
+/// underscore-separated version: the glued digits are the version's major
+/// only when the package's version has that many numbers (and not the count
+/// without them).
+#[test]
+fn test_version_like_name_digits_before_underscore_version() {
+    // (tag, current version, version for that package)
+    let cases = [
+        // libnl spells 3.12.0 as `libnl3_12_0`.
+        ("libnl3_12_0", "3.11.0", "3.12.0"),
+        ("libnl3_2_25", "3.11.0", "3.2.25"),
+        // Too few numbers to be a 3.x.y version either way: unchanged.
+        ("libnl3_0", "3.11.0", "0"),
+        // Hypothetical GTK 2 tag: `gtk2_24_33` is 2.24.33.
+        ("gtk2_24_33", "2.24.32", "2.24.33"),
+        // `SDL2` is the name: 2.30.0 has three numbers, like `2_30_0`.
+        ("SDL2_2_30_0", "2.28.5", "2.30.0"),
+        // HDF5's tags: dotted or suffixed versions are never extended.
+        ("hdf5_1.14.6", "1.14.5", "1.14.6"),
+        ("hdf5_2.1.0", "1.14.6", "2.1.0"),
+        ("hdf5_1_10_9-base", "1.10.8", "1.10.9-base"),
+        // Ambiguous with the package's own count: the name keeps its digits.
+        ("hdf5_1_14_3", "1.14.2", "1.14.3"),
+        // Digits not glued to a name, or not behind `_`: unchanged.
+        ("curl-8_5_0", "8.4.0", "8.5.0"),
+        ("R_2_6_0", "2.5.0", "2.6.0"),
+        ("OpenSSL_1_1_1w", "1.1.1v", "1.1.1w"),
+        ("icu4c-74_2", "74.1", "74.2"),
+        ("libpng16", "1.6.43", "16"),
+        ("e2fsprogs-v1.47.0", "1.46.5", "1.47.0"),
+        ("python3.12-3.12.1", "3.12.0", "3.12.1"),
+        ("x264-r3108", "3107", "3108"),
+        ("v8-12.0.1", "12.0.0", "12.0.1"),
+    ];
+    for (tag, current, expected) in cases {
+        let release = Release {
+            tag_name: tag.to_owned(),
+            is_prerelease: false,
+        };
+        assert_eq!(
+            release.version_like(current),
+            expected,
+            "{tag} at {current}"
+        );
+        assert_eq!(
+            release.resolved_version(None, current).unwrap(),
+            expected,
+            "{tag} at {current}"
+        );
+    }
+
+    // Without a current version the glued digits stay the name's.
+    let libnl = Release {
+        tag_name: "libnl3_12_0".to_owned(),
+        is_prerelease: false,
+    };
+    assert_eq!(libnl.version(), "12.0");
+}
+
+/// The whole selection reads libnl's tags as 3.x.y: the target, its
+/// strategy check and the explicit lookup of that target.
+#[test]
+fn test_libnl_tags_select_the_dotted_version() {
+    let tags = |names: &[&str]| -> Vec<Release> {
+        names
+            .iter()
+            .map(|name| Release {
+                tag_name: (*name).to_owned(),
+                is_prerelease: false,
+            })
+            .collect()
+    };
+    let names = [
+        "libnl3_2_25",
+        "libnl3_10_0",
+        "libnl3_12_0",
+        "libnl3_11_0",
+        "libnl3_0",
+    ];
+    for strategy in [SemverStrategy::Latest, SemverStrategy::Minor] {
+        let policy = VersionPolicy {
+            strategy,
+            ..VersionPolicy::default()
+        };
+        let (release, version) = policy
+            .best_release(tags(&names), "3.11.0")
+            .unwrap_or_else(|| panic!("{strategy}: no release"));
+        assert_eq!(release.tag_name, "libnl3_12_0", "{strategy}");
+        assert_eq!(version, "3.12.0", "{strategy}");
+    }
+    let found = find_explicit_release(tags(&names), "3.12.0", None).expect("explicit target");
+    assert_eq!(found.tag_name, "libnl3_12_0");
+    // Up to date at the newest tag: nothing newer.
+    let policy = VersionPolicy::default();
+    assert!(policy.best_release(tags(&names), "3.12.0").is_none());
 }
 
 #[tokio::test]

@@ -129,7 +129,7 @@ pub async fn update_single_variant(
     // Normalize version from release tag (removes "v" prefix, etc., or
     // applies `version-regex`)
     let new_version = release
-        .resolved_version(policy.version_regex.as_deref())
+        .resolved_version(policy.version_regex.as_deref(), &metadata.version)
         .unwrap_or_else(|_| extract_version_from_tag(&release.tag_name).to_owned());
     let new_version = new_version.as_str();
 
