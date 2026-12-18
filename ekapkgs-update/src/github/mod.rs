@@ -309,6 +309,37 @@ pub async fn fetch_github_release_by_tag(
     Ok(Some(release))
 }
 
+/// Whether the repository has published any release, prereleases included
+/// (`GET /repos/{o}/{r}/releases?per_page=1`; drafts are only listed to
+/// collaborators). `false` for projects that only push tags.
+pub async fn has_published_releases(
+    owner: &str,
+    repo: &str,
+    token: Option<&str>,
+) -> anyhow::Result<bool> {
+    let mut url = reqwest::Url::parse("https://api.github.com/repos")?;
+    url.path_segments_mut()
+        .map_err(|()| anyhow::anyhow!("GitHub API URL cannot have path segments"))?
+        .extend([owner, repo, "releases"]);
+    url.query_pairs_mut().append_pair("per_page", "1");
+
+    let client = crate::http::client();
+    let response = github_request_builder(&client, reqwest::Method::GET, url.as_str(), token)
+        .send()
+        .await
+        .with_context(|| format!("GET {url}"))?;
+    if !response.status().is_success() {
+        return Err(
+            HttpStatusError::from_response("GitHub releases API request", &response).into(),
+        );
+    }
+    let releases: Vec<serde_json::Value> = response
+        .json()
+        .await
+        .with_context(|| format!("decode JSON from {url}"))?;
+    Ok(!releases.is_empty())
+}
+
 /// Create a pull request on GitHub
 ///
 /// # Arguments
