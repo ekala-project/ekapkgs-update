@@ -149,6 +149,11 @@ fn is_plain_tag_text(text: &str) -> bool {
 /// - `tag = "v${finalAttrs.version}";` → `tag = "release-${finalAttrs.version}";`
 /// - `tag = version;` → `tag = "v${version}";`
 /// - `rev = "v2.2.0";` → `rev = "2.2.0";`
+/// - `rev = "GRIG-${lib.replaceStrings [ "." ] [ "_" ] finalAttrs.version}";`
+///   with tag `0.10.0` → `rev = "${finalAttrs.version}";` (the version
+///   written with other separators: `replaceStrings [ "." ] [ "<sep>" ]` of
+///   `version`/`finalAttrs.version`; its own separator is tried first, then
+///   `.`, `_` and `-`)
 /// - `tag = "v0.1.44-20260424091429";` (a literal still naming
 ///   `old_version`) → `tag = "v0.1.46.1794744340";`
 ///
@@ -167,9 +172,13 @@ pub fn align_ref_with_tag(
     new_version: &str,
 ) -> Result<String> {
     static BINDING: OnceLock<Regex> = OnceLock::new();
+    // A string may interpolate expressions containing strings of their own
+    // (`"GRIG-${lib.replaceStrings [ "." ] [ "_" ] version}"`).
     let binding = BINDING.get_or_init(|| {
-        Regex::new(r#"(?m)^([ \t]*(?:rev|tag)\s*=\s*)("[^"]*"|[A-Za-z_][\w.]*)(\s*;)"#)
-            .expect("valid regex")
+        Regex::new(
+            r#"(?m)^([ \t]*(?:rev|tag)\s*=\s*)("(?:[^"\\$]|\\.|\$\{[^}]*\}|\$)*"|[A-Za-z_][\w.]*)(\s*;)"#,
+        )
+        .expect("valid regex")
     });
 
     if git_ref_count(content) != 1 {
@@ -185,9 +194,9 @@ pub fn align_ref_with_tag(
     // A literal that still names the old version is stale whatever its text
     // around the version looks like, so it is replaced by the tag outright.
     let mut stale_literal = false;
-    // (literal prefix, version reference if interpolated, literal suffix)
-    let (prefix, version_ref, suffix) = match value.strip_prefix('"') {
-        None if is_version_ref(value) => ("", Some(value), ""),
+    // (literal prefix, version expression if interpolated, literal suffix)
+    let (prefix, version_expr, suffix) = match value.strip_prefix('"') {
+        None if is_version_ref(value) => ("", Some(VersionExpr::plain(value)), ""),
         None => {
             return Err(RewriteError::attr_not_found(
                 "ref alignment (not derived from the version)",
@@ -199,12 +208,12 @@ pub fn align_ref_with_tag(
                 let (reference, after) = rest.split_once('}').ok_or_else(|| {
                     RewriteError::attr_not_found("ref alignment (unterminated interpolation)")
                 })?;
-                if !is_version_ref(reference.trim()) || after.contains("${") {
-                    return Err(RewriteError::attr_not_found(
-                        "ref alignment (not derived from the version)",
-                    ));
-                }
-                (before, Some(reference.trim()), after)
+                let expr = VersionExpr::parse(reference.trim())
+                    .filter(|_| !after.contains("${"))
+                    .ok_or_else(|| {
+                        RewriteError::attr_not_found("ref alignment (not derived from the version)")
+                    })?;
+                (before, Some(expr), after)
             } else if is_likely_commit_sha(inner) {
                 return Err(RewriteError::attr_not_found("ref alignment (commit SHA)"));
             } else {
@@ -224,14 +233,26 @@ pub fn align_ref_with_tag(
         },
     };
 
-    let current = format!("{prefix}{new_version}{suffix}");
+    let rendered = version_expr
+        .as_ref()
+        .map_or_else(|| new_version.to_owned(), |expr| expr.render(new_version));
+    let current = format!("{prefix}{rendered}{suffix}");
     if !stale_literal
         && (current == tag_name || current.strip_prefix("refs/tags/") == Some(tag_name))
     {
         return Ok(content.to_owned());
     }
 
-    let (tag_prefix, tag_suffix) = split_tag(tag_name, new_version)
+    // The separators the version may be written with in the tag: the ref's
+    // own first (a prefix change keeps its expression), then plain dots.
+    let separators = version_expr
+        .as_ref()
+        .map_or_else(|| vec!["."], VersionExpr::separators);
+    let (sep, tag_prefix, tag_suffix) = separators
+        .into_iter()
+        .find_map(|sep| {
+            split_tag(tag_name, &new_version.replace('.', sep)).map(|(p, s)| (sep, p, s))
+        })
         .ok_or_else(|| RewriteError::attr_not_found("ref alignment (version not in tag)"))?;
     if !is_plain_tag_text(tag_prefix) || !is_plain_tag_text(tag_suffix) {
         return Err(RewriteError::attr_not_found(
@@ -243,8 +264,11 @@ pub fn align_ref_with_tag(
     } else {
         ""
     };
-    let new_value = match version_ref {
-        Some(reference) => format!("\"{refs}{tag_prefix}${{{reference}}}{tag_suffix}\""),
+    let new_value = match version_expr {
+        Some(expr) => format!(
+            "\"{refs}{tag_prefix}${{{}}}{tag_suffix}\"",
+            expr.with_separator(sep)
+        ),
         None => format!("\"{refs}{tag_name}\""),
     };
 
@@ -266,4 +290,83 @@ pub fn align_ref_with_tag(
 
 fn is_version_ref(expr: &str) -> bool {
     matches!(expr, "version" | "finalAttrs.version")
+}
+
+/// The expression a ref interpolates the version with: the version itself
+/// (`version`, `finalAttrs.version`), or the version with its dots replaced
+/// (`lib.replaceStrings [ "." ] [ "_" ] finalAttrs.version`, also
+/// `builtins.replaceStrings` or a bare `replaceStrings`).
+struct VersionExpr<'a> {
+    /// The expression as written in the file.
+    text: &'a str,
+    /// `version` or `finalAttrs.version`.
+    reference: &'a str,
+    /// The `replaceStrings` function as written and the separator it puts in
+    /// place of `.`.
+    replace: Option<(&'a str, &'a str)>,
+}
+
+impl<'a> VersionExpr<'a> {
+    fn plain(reference: &'a str) -> Self {
+        Self {
+            text: reference,
+            reference,
+            replace: None,
+        }
+    }
+
+    fn parse(expr: &'a str) -> Option<Self> {
+        static REPLACE: OnceLock<Regex> = OnceLock::new();
+        let replace = REPLACE.get_or_init(|| {
+            Regex::new(
+                r#"^((?:lib\.|builtins\.)?replaceStrings)\s*\[\s*"\."\s*\]\s*\[\s*"([^"\\$]*)"\s*\]\s*(?:(version|finalAttrs\.version)|\(\s*(version|finalAttrs\.version)\s*\))$"#,
+            )
+            .expect("valid regex")
+        });
+        if is_version_ref(expr) {
+            return Some(Self::plain(expr));
+        }
+        let caps = replace.captures(expr)?;
+        let reference = caps.get(3).or_else(|| caps.get(4))?.as_str();
+        Some(Self {
+            text: expr,
+            reference,
+            replace: Some((caps.get(1)?.as_str(), caps.get(2)?.as_str())),
+        })
+    }
+
+    /// What the expression evaluates to for `version`.
+    fn render(&self, version: &str) -> String {
+        match self.replace {
+            Some((_, sep)) => version.replace('.', sep),
+            None => version.to_owned(),
+        }
+    }
+
+    /// Separators the expression can be rewritten to, its own first.
+    fn separators(&self) -> Vec<&'a str> {
+        match self.replace {
+            Some((_, own)) => {
+                let mut seps = vec![own];
+                for sep in [".", "_", "-"] {
+                    if !seps.contains(&sep) {
+                        seps.push(sep);
+                    }
+                }
+                seps
+            },
+            None => vec!["."],
+        }
+    }
+
+    /// The expression writing the version with `sep` in place of `.`.
+    fn with_separator(&self, sep: &str) -> String {
+        match self.replace {
+            Some((_, own)) if own == sep => self.text.to_owned(),
+            Some((function, _)) if sep != "." => {
+                format!("{function} [ \".\" ] [ \"{sep}\" ] {}", self.reference)
+            },
+            _ => self.reference.to_owned(),
+        }
+    }
 }

@@ -303,6 +303,146 @@ fn test_align_ref_with_tag_refuses() {
     }
 }
 
+/// grig 0.9.1 tagged `GRIG-0_9_1`; 0.10.0 is tagged plain `0.10.0`.
+fn grig_package(ref_line: &str) -> String {
+    format!(
+        "{{ lib, stdenv, fetchFromGitHub }}:\nstdenv.mkDerivation (finalAttrs: {{\n  pname = \"grig\";\n  \
+         version = \"0.10.0\";\n\n  src = fetchFromGitHub {{\n    owner = \"fillods\";\n    \
+         repo = \"grig\";\n    {ref_line}\n    hash = \"sha256-x\";\n  }};\n}})\n"
+    )
+}
+
+#[test]
+fn test_align_ref_with_tag_replace_strings() {
+    let cases = [
+        // grig: new release drops the GRIG- prefix and the underscores
+        (
+            r#"rev = "GRIG-${lib.replaceStrings [ "." ] [ "_" ] finalAttrs.version}";"#,
+            "0.10.0",
+            r#"rev = "${finalAttrs.version}";"#,
+        ),
+        (
+            r#"tag = "GRIG-${builtins.replaceStrings [ "." ] [ "_" ] version}";"#,
+            "0.10.0",
+            r#"tag = "${version}";"#,
+        ),
+        // parenthesized argument, bare replaceStrings
+        (
+            r#"rev = "GRIG-${replaceStrings ["."] ["_"] (finalAttrs.version)}";"#,
+            "v0.10.0",
+            r#"rev = "v${finalAttrs.version}";"#,
+        ),
+        // prefix changes, separator kept: the expression is kept as written
+        (
+            r#"rev = "GRIG-${lib.replaceStrings ["."] ["_"] version}";"#,
+            "grig_0_10_0",
+            r#"rev = "grig_${lib.replaceStrings ["."] ["_"] version}";"#,
+        ),
+        // dash separator with a v prefix
+        (
+            r#"tag = "v${lib.replaceStrings [ "." ] [ "-" ] version}";"#,
+            "v0.10.0",
+            r#"tag = "v${version}";"#,
+        ),
+        (
+            r#"tag = "v${lib.replaceStrings [ "." ] [ "-" ] version}";"#,
+            "release-0-10-0",
+            r#"tag = "release-${lib.replaceStrings [ "." ] [ "-" ] version}";"#,
+        ),
+        // separator changes: same function, new separator
+        (
+            r#"tag = "v${lib.replaceStrings [ "." ] [ "-" ] version}";"#,
+            "v0_10_0",
+            r#"tag = "v${lib.replaceStrings [ "." ] [ "_" ] version}";"#,
+        ),
+        // refs/tags/ is kept
+        (
+            r#"rev = "refs/tags/GRIG-${lib.replaceStrings [ "." ] [ "_" ] version}";"#,
+            "0.10.0",
+            r#"rev = "refs/tags/${version}";"#,
+        ),
+        // already right: unchanged (libnl-style)
+        (
+            r#"rev = "GRIG-${lib.replaceStrings [ "." ] [ "_" ] finalAttrs.version}";"#,
+            "GRIG-0_10_0",
+            r#"rev = "GRIG-${lib.replaceStrings [ "." ] [ "_" ] finalAttrs.version}";"#,
+        ),
+        (
+            r#"tag = "v${lib.replaceStrings [ "." ] [ "-" ] version}";"#,
+            "v0-10-0",
+            r#"tag = "v${lib.replaceStrings [ "." ] [ "-" ] version}";"#,
+        ),
+        (
+            r#"rev = "refs/tags/GRIG-${lib.replaceStrings [ "." ] [ "_" ] version}";"#,
+            "GRIG-0_10_0",
+            r#"rev = "refs/tags/GRIG-${lib.replaceStrings [ "." ] [ "_" ] version}";"#,
+        ),
+    ];
+    for (ref_line, tag, expected) in cases {
+        let content = grig_package(ref_line);
+        assert!(is_single_ref_from(&content, "grig"), "{ref_line}");
+        let aligned = align_ref_with_tag(&content, tag, "0.9.1", "0.10.0")
+            .unwrap_or_else(|e| panic!("{ref_line} / {tag}: {e}"));
+        assert_eq!(aligned, grig_package(expected), "{ref_line} / {tag}");
+    }
+}
+
+#[test]
+fn test_align_ref_with_tag_libnl_unchanged() {
+    let content =
+        github_package(r#"rev = "libnl${lib.replaceStrings [ "." ] [ "_" ] finalAttrs.version}";"#);
+    let aligned = align_ref_with_tag(&content, "libnl3_12_0", "3.11.0", "3.12.0").unwrap();
+    assert_eq!(aligned, content);
+}
+
+#[test]
+fn test_align_ref_with_tag_replace_strings_refuses() {
+    let cases = [
+        // replaces something other than the dots
+        (
+            r#"rev = "GRIG-${lib.replaceStrings [ "-" ] [ "_" ] version}";"#,
+            "0.10.0",
+        ),
+        // another value
+        (
+            r#"rev = "GRIG-${lib.replaceStrings [ "." ] [ "_" ] finalAttrs.pname}";"#,
+            "0.10.0",
+        ),
+        // another transform
+        (
+            r#"rev = "GRIG-${lib.versions.majorMinor version}";"#,
+            "0.10.0",
+        ),
+        // second interpolation
+        (
+            r#"rev = "${lib.replaceStrings [ "." ] [ "_" ] version}-${pname}";"#,
+            "0.10.0",
+        ),
+        // version not in the tag in any separator
+        (
+            r#"rev = "GRIG-${lib.replaceStrings [ "." ] [ "_" ] version}";"#,
+            "GRIG-0+10+0",
+        ),
+    ];
+    for (ref_line, tag) in cases {
+        let content = grig_package(ref_line);
+        let err = align_ref_with_tag(&content, tag, "0.9.1", "0.10.0").expect_err(ref_line);
+        assert!(err.is_not_found(), "{ref_line} / {tag}: {err}");
+    }
+}
+
+#[test]
+fn test_align_ref_with_tag_replace_strings_several_refs() {
+    let content = grig_package(
+        "rev = \"GRIG-${lib.replaceStrings [ \".\" ] [ \"_\" ] version}\";\n    \
+         passthru.data = fetchFromGitHub { owner = \"fillods\"; repo = \"grig-data\";\n    \
+         rev = \"c934a2a15a6df020446ac3dfa07e3acf72b63a8f\"; };",
+    );
+    assert!(!is_single_ref_from(&content, "grig"));
+    let err = align_ref_with_tag(&content, "0.10.0", "0.9.1", "0.10.0").unwrap_err();
+    assert!(err.is_not_found());
+}
+
 /// opencv4: the main source uses `tag = version`; the first `rev` pins a
 /// third-party data repository.
 const OPENCV_LIKE: &str = r#"{ stdenv, fetchFromGitHub }:
