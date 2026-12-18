@@ -64,9 +64,11 @@ fn is_stale_run_session(
 pub enum SessionStatus {
     /// Session is currently running
     Running,
-    /// Session completed successfully
+    /// The service went through everything. Updates may have failed:
+    /// `packages_failed` counts them.
     Completed,
-    /// Session failed
+    /// The service itself broke: a panicked checker / updater task, a
+    /// failed or empty evaluation. Not "some update failed".
     Failed,
     /// Session was cancelled
     Cancelled,
