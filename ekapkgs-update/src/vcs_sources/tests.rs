@@ -904,7 +904,7 @@ fn test_find_best_release_order() {
         Option<&'a str>,
         &'a str,
     );
-    let cases: [Case<'_>; 9] = [
+    let cases: [Case<'_>; 10] = [
         (
             &["1.9", "1.10"],
             "1.8",
@@ -970,6 +970,14 @@ fn test_find_best_release_order() {
             None,
             "OpenSSL_1_1_1w",
         ),
+        // grig switched from `GRIG-0_9_1` to plain `0.10.0`.
+        (
+            &["GRIG-0_9_0", "0.10.0", "GRIG-0_9_1"],
+            "0.9.1",
+            SemverStrategy::Latest,
+            None,
+            "0.10.0",
+        ),
     ];
     for (names, current, strategy, regex, expected) in cases {
         let policy = VersionPolicy {
@@ -997,6 +1005,8 @@ fn test_resolved_version_and_tag_prefixes() {
         ("v2-1.0", None, "1.0"),
         ("x264-r3108", None, "3108"),
         ("curl-8_5_0", None, "8.5.0"),
+        ("GRIG-0_9_1", None, "0.9.1"),
+        ("0.10.0", None, "0.10.0"),
         ("R_2_6_0_RC1", None, "2.6.0_RC1"),
         ("2024_01_15.1", None, "2024_01_15.1"),
         ("1.2.3-rc1", None, "1.2.3-rc1"),
