@@ -6,7 +6,7 @@ use walkdir::WalkDir;
 
 use super::variants::{find_version_in_siblings, replace_standalone_version};
 use crate::commands::migrate::{convert_to_final_attrs_pattern_generic, fix_closing_brace};
-use crate::nix::is_many_variants_package;
+use crate::nix::{is_many_variants_package, variant_version_position};
 use crate::rewrite::{
     align_ref_with_tag, find_and_update_attr, is_single_ref_from, needs_final_attrs_conversion,
     try_fixup_stale_rev, try_update_rev_attr,
@@ -83,7 +83,21 @@ pub async fn update_nix_file(
                 );
 
                 if is_many_variants_package(eval_entry_point, attr_path).await? {
-                    // This is a mkManyVariants package - search sibling files
+                    // Where the variant binds its version (`llvm`'s
+                    // `variants.nix`, two directories above `meta.position`)
+                    if let Some((updated, variants_file)) = update_variant_args_version(
+                        eval_entry_point,
+                        attr_path,
+                        old_version,
+                        new_version,
+                    )
+                    .await?
+                    {
+                        info!("Using mkManyVariants file: {}", variants_file.display());
+                        return finish_variant_update(variants_file, updated, old_hash, new_hash)
+                            .await;
+                    }
+                    // Otherwise search sibling files
                     let file_path_str = file_path
                         .to_str()
                         .ok_or_else(|| anyhow::anyhow!("Invalid UTF-8 in path"))?;
@@ -233,6 +247,84 @@ pub async fn update_nix_file(
         .await
         .with_context(|| format!("write nix file {}", actual_file_path.display()))?;
     Ok(actual_file_path)
+}
+
+/// The file binding a mkManyVariants variant's version, with `old` replaced
+/// by `new`: the position of `version` in the package's `variantArgs`, when
+/// it binds `old` as a string literal on that line. `None` otherwise (no
+/// `variantArgs`, or a version computed there, like `llvm.git`'s
+/// `rev-version`).
+async fn update_variant_args_version(
+    eval_entry_point: &str,
+    attr_path: &str,
+    old: &str,
+    new: &str,
+) -> anyhow::Result<Option<(String, PathBuf)>> {
+    let Some((file, line, version)) = variant_version_position(eval_entry_point, attr_path).await
+    else {
+        return Ok(None);
+    };
+    if version != old {
+        debug!(
+            "{attr_path}: variantArgs.version is {version}, not the package's {old} ({}:{line})",
+            file.display()
+        );
+        return Ok(None);
+    }
+    let content = tokio::fs::read_to_string(&file)
+        .await
+        .with_context(|| format!("read variants file {}", file.display()))?;
+    match replace_version_on_line(&content, line, old, new) {
+        Some(updated) => Ok(Some((updated, file))),
+        None => {
+            debug!(
+                "{attr_path}: \"{old}\" is not a single string literal on line {line} of {}",
+                file.display()
+            );
+            Ok(None)
+        },
+    }
+}
+
+/// Write a mkManyVariants file whose version was replaced, replacing the
+/// source hash in it by value (it sits next to the version there).
+async fn finish_variant_update(
+    file: PathBuf,
+    content: String,
+    old_hash: Option<&str>,
+    new_hash: Option<&str>,
+) -> anyhow::Result<PathBuf> {
+    let content = match (old_hash, new_hash) {
+        (Some(old), Some(new)) => content.replace(old, new),
+        _ => content,
+    };
+    tokio::fs::write(&file, content)
+        .await
+        .with_context(|| format!("write nix file {}", file.display()))?;
+    Ok(file)
+}
+
+/// Replace the string literal `"<old>"` on 1-based `line` of `content` with
+/// `"<new>"`; `None` unless it appears there exactly once.
+fn replace_version_on_line(content: &str, line: usize, old: &str, new: &str) -> Option<String> {
+    let start: usize = content
+        .split_inclusive('\n')
+        .take(line.checked_sub(1)?)
+        .map(str::len)
+        .sum();
+    let text = content.get(start..)?.split_inclusive('\n').next()?;
+    let literal = format!("\"{old}\"");
+    let mut found = text.match_indices(&literal);
+    let (offset, _) = found.next()?;
+    if found.next().is_some() {
+        return None;
+    }
+    let at = start + offset;
+    Some(format!(
+        "{}\"{new}\"{}",
+        &content[..at],
+        &content[at + literal.len()..]
+    ))
 }
 
 /// Whether `hash` is the value of a `lib.fakeHash`/`lib.fakeSri`/
@@ -600,7 +692,9 @@ fn try_fixup_commit_sha_rev(content: &str, tag: ReleaseTag<'_>, new_version: &st
 mod tests {
     use std::path::PathBuf;
 
-    use super::{plan_unique_literal, replace_unique_literal, update_json_version};
+    use super::{
+        plan_unique_literal, replace_unique_literal, replace_version_on_line, update_json_version,
+    };
 
     #[test]
     fn package_files_include_subdirectories_of_a_package() {
@@ -675,6 +769,48 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&json).unwrap(),
             "{ \"hash\": \"sha256-new\" }\n"
+        );
+    }
+
+    #[test]
+    fn version_on_a_line() {
+        let variants = "{\n  v21 = {\n    version = \"21.1.8\";\n  };\n  v22 = {\n    version = \"22.1.4\";\n    officialRelease.sha256 = \"sha256-x\";\n  };\n}\n";
+        let cases: &[(usize, &str, Option<&str>)] = &[
+            (6, "22.1.4", Some("    version = \"22.1.8\";\n")),
+            (3, "21.1.8", Some("    version = \"22.1.8\";\n")),
+            // Not on that line
+            (3, "22.1.4", None),
+            (0, "22.1.4", None),
+            (99, "22.1.4", None),
+            // Only a whole string literal: `2.1` is in `22.1.4` but not `"2.1"`
+            (6, "2.1", None),
+        ];
+        for &(line, old, expected) in cases {
+            let got = replace_version_on_line(variants, line, old, "22.1.8");
+            match expected {
+                Some(text) => {
+                    let got = got.unwrap_or_else(|| panic!("line {line} {old}"));
+                    assert_eq!(
+                        got.lines()
+                            .nth(line - 1)
+                            .map(|l| format!("{l}\n"))
+                            .as_deref(),
+                        Some(text)
+                    );
+                    // Nothing else changes
+                    assert_eq!(
+                        got.replace("22.1.8", old),
+                        variants.replace("22.1.8", old),
+                        "{line} {old}"
+                    );
+                },
+                None => assert_eq!(got, None, "line {line} {old}"),
+            }
+        }
+        // Twice on the line
+        assert_eq!(
+            replace_version_on_line("{ version = \"1.0\"; v = \"1.0\"; }", 1, "1.0", "1.1"),
+            None
         );
     }
 
