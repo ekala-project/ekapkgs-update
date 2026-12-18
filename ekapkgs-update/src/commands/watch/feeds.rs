@@ -52,7 +52,8 @@ pub fn releases_usable(entries: &[UpstreamIndexEntry], releases: &[Release]) -> 
             if release.is_prerelease && !policy.include_prereleases {
                 return false;
             }
-            let Ok(version) = release.resolved_version(policy.version_regex.as_deref()) else {
+            let Ok(version) = release.resolved_version(policy.version_regex.as_deref(), current)
+            else {
                 return false;
             };
             if !policy.include_prereleases && release.looks_prerelease(&version) {

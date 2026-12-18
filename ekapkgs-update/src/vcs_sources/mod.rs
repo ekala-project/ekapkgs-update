@@ -38,18 +38,35 @@ impl Release {
         underscores_as_dots(extract_version_from_tag(&self.tag_name))
     }
 
-    /// Resolve this release's version string, optionally via a regex extractor.
+    /// This release's version as a package at `current_version` reads it
+    /// ([`extract_version_from_tag_like`]): libnl's `libnl3_12_0` is `3.12.0`
+    /// for a package at `3.11.0`, where [`Release::version`] alone says `12.0`.
+    pub fn version_like(&self, current_version: &str) -> Cow<'_, str> {
+        underscores_as_dots(extract_version_from_tag_like(
+            &self.tag_name,
+            current_version,
+        ))
+    }
+
+    /// Resolve this release's version for a package at `current_version`,
+    /// optionally via a regex extractor.
     ///
-    /// When `version_regex` is `None`, falls back to [`extract_version_from_tag`]
-    /// which strips common tag prefixes.
+    /// When `version_regex` is `None`, falls back to [`Release::version_like`],
+    /// which strips common tag prefixes. Pass the package's version wherever
+    /// it is known, so the version selected, compared and written is the same;
+    /// `""` reads the tag without context, like [`Release::version`].
     ///
     /// # Errors
     /// Returns an error if `version_regex` is `Some` and the regex either fails
     /// to compile or fails to match the tag.
-    pub fn resolved_version(&self, version_regex: Option<&str>) -> anyhow::Result<String> {
+    pub fn resolved_version(
+        &self,
+        version_regex: Option<&str>,
+        current_version: &str,
+    ) -> anyhow::Result<String> {
         match version_regex {
             Some(regex) => extract_version_with_regex(&self.tag_name, regex),
-            None => Ok(self.version().into_owned()),
+            None => Ok(self.version_like(current_version).into_owned()),
         }
     }
 
@@ -92,7 +109,8 @@ impl Release {
             return false;
         }
 
-        let version = match self.resolved_version(policy.version_regex.as_deref()) {
+        let version = match self.resolved_version(policy.version_regex.as_deref(), current_version)
+        {
             Ok(v) => v,
             Err(e) => {
                 debug!(
@@ -221,7 +239,7 @@ impl VersionPolicy {
     ) -> Option<(Release, String)> {
         let release = find_best_release(releases, current_version, self, None, None).ok()?;
         let version = release
-            .resolved_version(self.version_regex.as_deref())
+            .resolved_version(self.version_regex.as_deref(), current_version)
             .ok()?;
         Some((release, version))
     }
@@ -848,7 +866,9 @@ where
 /// Find the release whose tag name or resolved version is `target_version`.
 ///
 /// A tag `version_regex` doesn't match (e.g. an unrelated `vscode-v0.2.0` tag
-/// next to the project's own) is not a match.
+/// next to the project's own) is not a match. The version is read as for a
+/// package at `target_version` ([`Release::resolved_version`]), so a
+/// target selected that way (`3.12.0` from `libnl3_12_0`) is found.
 pub fn find_explicit_release(
     releases: Vec<Release>,
     target_version: &str,
@@ -857,7 +877,7 @@ pub fn find_explicit_release(
     releases.into_iter().find(|release| {
         release.tag_name == target_version
             || release
-                .resolved_version(version_regex)
+                .resolved_version(version_regex, target_version)
                 .is_ok_and(|version| version == target_version)
     })
 }
@@ -907,8 +927,8 @@ pub fn find_best_release(
     // the captured version (tags it doesn't match sort by their prefix-stripped
     // version; they are rejected by the filter anyway).
     let sort_key = |r: &Release| {
-        r.resolved_version(policy.version_regex.as_deref())
-            .unwrap_or_else(|_| r.version().into_owned())
+        r.resolved_version(policy.version_regex.as_deref(), current_version)
+            .unwrap_or_else(|_| r.version_like(current_version).into_owned())
     };
     let mut releases: Vec<(String, Release)> =
         releases.into_iter().map(|r| (sort_key(&r), r)).collect();
@@ -967,13 +987,84 @@ fn version_cmp_desc(a: &str, b: &str) -> std::cmp::Ordering {
 /// ```
 pub fn extract_version_from_tag(tag: &str) -> &str {
     let version = version_start(tag).map_or(tag, |pos| &tag[pos..]);
+    truncate_unstable(version)
+}
 
-    // Truncate '-unstable' suffix if present
-    if let Some(unstable_pos) = version.find("-unstable") {
-        &version[..unstable_pos]
+/// Truncate a '-unstable' suffix if present.
+fn truncate_unstable(version: &str) -> &str {
+    version
+        .find("-unstable")
+        .map_or(version, |unstable_pos| &version[..unstable_pos])
+}
+
+/// [`extract_version_from_tag`] for a package at `current_version`.
+///
+/// An underscore-separated tag whose name ends in digits (`libnl3_12_0`,
+/// `gtk2_24_33`, `SDL2_2_30_0`) is ambiguous: the digits glued to the name
+/// may be the name's (`SDL2`, `hdf5`) or the version's major (libnl's tags
+/// spell `3.12.0` as `libnl3_12_0`). Without context they are the name's
+/// (`12_0`). When the package's version has as many numbers as the version
+/// including them, and not as many as the one without, they are the
+/// version's:
+///
+/// ```
+/// use ekapkgs_update::vcs_sources::extract_version_from_tag_like;
+///
+/// assert_eq!(extract_version_from_tag_like("libnl3_12_0", "3.11.0"), "3_12_0");
+/// assert_eq!(extract_version_from_tag_like("gtk2_24_33", "2.24.32"), "2_24_33");
+/// assert_eq!(extract_version_from_tag_like("SDL2_2_30_0", "2.28.5"), "2_30_0");
+/// assert_eq!(extract_version_from_tag_like("lz4-1.9.4", "1.9.3"), "1.9.4");
+/// ```
+///
+/// Only tags whose version (after the name's digits) is digits and
+/// underscores alone qualify, so dotted (`hdf5_1.14.6`) and suffixed
+/// (`hdf5_1_10_9-base`) versions are read as [`extract_version_from_tag`]
+/// reads them.
+pub fn extract_version_from_tag_like<'a>(tag: &'a str, current_version: &str) -> &'a str {
+    let version = extract_version_from_tag(tag);
+    let Some(glued) = glued_version_start(tag) else {
+        return version;
+    };
+    let glued_version = truncate_unstable(&tag[glued..]);
+    let wanted = number_count(current_version);
+    if number_count(glued_version) == wanted && number_count(version) != wanted {
+        glued_version
     } else {
         version
     }
+}
+
+/// Number of digit runs in `version` (`3.11.0` and `3_12_0`: 3).
+fn number_count(version: &str) -> usize {
+    version
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|run| !run.is_empty())
+        .count()
+}
+
+/// Where the version would start if the digits glued to the end of the name
+/// in front of it belonged to it: `libnl3_12_0` → `3_12_0`. Only for a
+/// version of digits and underscores alone (see
+/// [`extract_version_from_tag_like`]) behind `_`, after digits that follow a
+/// letter.
+fn glued_version_start(tag: &str) -> Option<usize> {
+    let pos = version_start(tag)?;
+    let bytes = tag.as_bytes();
+    let version = &bytes[pos..];
+    if pos < 2
+        || bytes[pos - 1] != b'_'
+        || !version.first().is_some_and(u8::is_ascii_digit)
+        || !version.iter().all(|b| b.is_ascii_digit() || *b == b'_')
+    {
+        return None;
+    }
+    let digits = bytes[..pos - 1]
+        .iter()
+        .rev()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    let start = pos - 1 - digits;
+    (digits > 0 && start > 0 && bytes[start - 1].is_ascii_alphabetic()).then_some(start)
 }
 
 /// Where the version starts in `tag`.
