@@ -29,8 +29,8 @@ const PROGRESS_INTERVAL: usize = 250;
 /// `ignore_backoff` every enumerated package is checked, whatever its
 /// backoff (`run --attr`: the user named them).
 ///
-/// Returns `(checked, skipped_by_backoff, eval_errors)`. When `session_id`
-/// is set, progress is written to the session periodically.
+/// Returns what was checked ([`CheckerCounts`]). When `session_id` is set,
+/// progress is written to the session periodically.
 pub async fn release_checker_service_with_limits(
     file: String,
     select: Option<String>,
@@ -45,7 +45,7 @@ pub async fn release_checker_service_with_limits(
     max_checker_concurrency: Option<usize>,
     max_eval_workers: Option<usize>,
     session_id: Option<String>,
-) -> (usize, usize, usize) {
+) -> CheckerCounts {
     let file_desc = file.clone();
     let stream = nix::run_eval::run_eval_jobs_with_options(
         file,
@@ -70,6 +70,7 @@ pub async fn release_checker_service_with_limits(
     let mut error_count = 0;
     let mut skipped_count = 0;
     let mut checked_count = 0;
+    let mut stream_failed = false;
 
     // Consume the stream, checking each package for updates
     while let Some(result) = stream.next().await {
@@ -170,13 +171,47 @@ pub async fn release_checker_service_with_limits(
             Err(e) => {
                 warn!("Stream error: {}", e);
                 groups.note_incomplete();
+                stream_failed = true;
                 break;
             },
         }
     }
 
     info!("Release checker service complete");
-    (checked_count, skipped_count, error_count)
+    CheckerCounts {
+        checked: checked_count,
+        backoff: skipped_count,
+        eval_errors: error_count,
+        stream_failed,
+    }
+}
+
+/// What the release checker went through.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CheckerCounts {
+    /// Packages checked for a new release.
+    pub checked: usize,
+    /// Packages skipped because they are in their backoff period.
+    pub backoff: usize,
+    /// Attributes that failed to evaluate.
+    pub eval_errors: usize,
+    /// The `iets eval-jobs` stream failed: the evaluation is incomplete.
+    pub stream_failed: bool,
+}
+
+impl CheckerCounts {
+    /// Why the evaluation failed as a whole, if it did: its stream broke, or
+    /// it produced no package at all (checked or in backoff). Evaluation
+    /// errors of single attributes don't count.
+    pub fn eval_failure(&self) -> Option<&'static str> {
+        if self.stream_failed {
+            Some("the evaluation stream failed")
+        } else if self.checked + self.backoff == 0 {
+            Some("the evaluation produced no packages")
+        } else {
+            None
+        }
+    }
 }
 
 /// Check a single package for upstream updates

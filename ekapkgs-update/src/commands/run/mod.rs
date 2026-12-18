@@ -18,4 +18,6 @@ pub use config::{
     warn_if_branch_concurrency_ignored,
 };
 pub use grouping::{group_jobs, resolve_declarations};
+#[cfg(test)]
+pub(crate) use types::UpdateResult;
 pub use types::{UpdateJob, UpdateRequest};
