@@ -69,6 +69,8 @@ in
   position = try (str (drv.meta.position or null));
   hasVariants = try (drv ? variants);
   isPython = try (drv ? pythonModule);
+  # `src = ./stub`: built from files in the repository, nothing to fetch
+  localSrc = try (builtins.isPath src || builtins.isString src);
   skip = bool (opt "skip");
   semverStrategy = str (opt "semver-strategy");
   includePrereleases = bool (opt "include-prereleases");
@@ -94,6 +96,7 @@ struct IndexedAttrs {
     position: Option<String>,
     has_variants: Option<bool>,
     is_python: Option<bool>,
+    local_src: Option<bool>,
     skip: Option<bool>,
     semver_strategy: Option<String>,
     include_prereleases: Option<bool>,
@@ -431,8 +434,12 @@ fn index_entry_for(
     };
     // Guessing a PyPI project from the pname is only sound for Python
     // packages; otherwise e.g. `binutils` would track an unrelated PyPI project.
+    // A Python package built from a local `src` (corepkgs' `cmake` stub,
+    // whose version is the cmake package's) has no source to update either.
     let source = metadata
-        .resolve_upstream_source_with(attrs.is_python == Some(true))
+        .resolve_upstream_source_with(
+            attrs.is_python == Some(true) && attrs.local_src != Some(true),
+        )
         .map_err(|_| SkipReason::NoUpstream)?;
 
     let policy = version_policy(&drv.attr, &attrs).ok_or(SkipReason::Pinned)?;
@@ -459,8 +466,9 @@ fn version_policy(attr_path: &str, attrs: &IndexedAttrs) -> Option<VersionPolicy
         .semver_strategy
         .as_deref()
         .and_then(|s| s.parse::<SemverStrategy>().ok());
-    let strategy =
-        infer_update_strategy(explicit, attr_path).resolve(attrs.has_variants.unwrap_or(false))?;
+    let version = attrs.version.as_deref().unwrap_or_default();
+    let strategy = infer_update_strategy(explicit, attr_path, version)
+        .resolve(attrs.has_variants.unwrap_or(false))?;
     Some(VersionPolicy {
         strategy,
         include_prereleases: attrs.include_prereleases.unwrap_or(false),
@@ -656,23 +664,40 @@ mod tests {
     #[test]
     fn pname_pypi_fallback_only_for_python_packages() {
         let repo = Some(Path::new("/repos/corepkgs"));
-        let no_src = |is_python: bool| {
-            drv(
-                "binutils",
+        // (isPython, localSrc) → guessed upstream type
+        let cases: &[(bool, Option<bool>, Option<&str>)] = &[
+            (false, None, None),
+            (true, None, Some("pypi")),
+            (true, Some(false), Some("pypi")),
+            // `src = ./stub` (python313Packages.cmake)
+            (true, Some(true), None),
+            (false, Some(true), None),
+        ];
+        for &(is_python, local_src, expected) in cases {
+            let d = drv(
+                "cmake",
                 serde_json::json!({
-                    "version": "2.44",
-                    "pname": "binutils",
-                    "position": "/repos/corepkgs/pkgs/binutils/default.nix:1",
+                    "version": "3.31.10",
+                    "pname": "cmake",
+                    "position": "/repos/corepkgs/python/pkgs/cmake/default.nix:33",
                     "isPython": is_python,
+                    "localSrc": local_src,
                 }),
-            )
-        };
-        assert_eq!(
-            index_entry_for(&no_src(false), repo).unwrap_err(),
-            SkipReason::NoUpstream
-        );
-        let python = index_entry_for(&no_src(true), repo).unwrap().0;
-        assert_eq!(python.upstream_type, "pypi");
+            );
+            let got = index_entry_for(&d, repo);
+            match expected {
+                Some(kind) => assert_eq!(
+                    got.unwrap().0.upstream_type,
+                    kind,
+                    "{is_python} {local_src:?}"
+                ),
+                None => assert_eq!(
+                    got.unwrap_err(),
+                    SkipReason::NoUpstream,
+                    "{is_python} {local_src:?}"
+                ),
+            }
+        }
     }
 
     #[test]

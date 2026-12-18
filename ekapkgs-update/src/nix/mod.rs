@@ -24,6 +24,7 @@ pub mod rebuild_count;
 pub mod run_eval;
 
 use std::borrow::Cow;
+use std::path::PathBuf;
 
 use anyhow::Context;
 use tokio::process::Command;
@@ -188,13 +189,49 @@ async fn eval_nix_bool(expr: &str) -> anyhow::Result<bool> {
     Ok(result.trim() == "true")
 }
 
-/// Check if a package is a Python package (built with `buildPythonPackage`,
-/// which sets `pythonModule`). Evaluation failures count as `false`.
-pub async fn is_python_package(eval_entry_point: &str, attr_path: &str) -> bool {
+/// Whether a package's PyPI project may be guessed from its pname: it is a
+/// Python package (built with `buildPythonPackage`, which sets
+/// `pythonModule`) and its `src` is not a local path (`src = ./stub`: nothing
+/// is fetched, so there is no source to update). Evaluation failures count as
+/// `false`.
+pub async fn may_guess_pypi_project(eval_entry_point: &str, attr_path: &str) -> bool {
     let normalized_entry = normalize_entry_point(eval_entry_point);
-    let check_expr =
-        format!("let pkgs = import {normalized_entry} {{ }}; in pkgs.{attr_path} ? pythonModule");
+    let check_expr = format!(
+        "let pkgs = import {normalized_entry} {{ }}; p = pkgs.{attr_path}; \
+         src = p.src or null; in p ? pythonModule \
+         && !(builtins.isPath src || builtins.isString src)"
+    );
     eval_nix_bool(&check_expr).await.unwrap_or(false)
+}
+
+/// Where a mkManyVariants variant binds its `version`: the position of
+/// `version` in the package's `passthru.variantArgs` (set by corepkgs'
+/// `mkManyVariants`; `llvm`'s is in `pkgs-many/llvm/variants.nix`, far from
+/// `meta.position`), with the version bound there.
+///
+/// Returns `(file, line, version)`, or `None` when the package has no
+/// `variantArgs.version` or it can't be evaluated. The version can differ
+/// from the package's (`llvm.git`: `22.0.0-git` vs. its `rev-version`).
+pub async fn variant_version_position(
+    eval_entry_point: &str,
+    attr_path: &str,
+) -> Option<(PathBuf, usize, String)> {
+    let normalized_entry = normalize_entry_point(eval_entry_point);
+    let expr = format!(
+        "let pkgs = import {normalized_entry} {{ }}; a = pkgs.{attr_path}.variantArgs or {{ }}; \
+         pos = builtins.unsafeGetAttrPos \"version\" a; in \
+         if pos == null || !(builtins.isString (a.version or null)) then \"\" \
+         else \"${{pos.file}}\\n${{toString pos.line}}\\n${{a.version}}\""
+    );
+    let output = eval_nix_expr(&expr)
+        .await
+        .inspect_err(|e| debug!("{attr_path}: no variantArgs.version position: {e:#}"))
+        .ok()?;
+    let mut parts = output.lines();
+    let file = PathBuf::from(parts.next().filter(|f| !f.is_empty())?);
+    let line = parts.next()?.parse().ok()?;
+    let version = parts.next()?.to_owned();
+    Some((file, line, version))
 }
 
 /// Check if a package uses mkManyVariants pattern by evaluating '<pkg> ? variants'

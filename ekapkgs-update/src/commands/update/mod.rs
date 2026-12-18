@@ -184,23 +184,62 @@ pub async fn update_from_file_path(
     let (actual_file_location, component_updates): (std::path::PathBuf, Vec<ComponentUpdate>) =
         tracker
             .run(UpdatePhase::SourceHashUpdate, async {
-                let location = update_source_hash(
-                    &eval_entry_point,
-                    &attr_path,
-                    Path::new(&file_location),
-                    &metadata.version,
-                    new_version,
-                    metadata.output_hash.as_deref(),
-                    upstream_source.git_repo_name().map(|repo| ReleaseTag {
-                        name: &best_release.tag_name,
-                        repo,
-                    }),
-                    match &upstream_source {
-                        UpstreamSource::PyPI { pname } => Some(pname.as_str()),
-                        _ => None,
+                let release_tag = upstream_source.git_repo_name().map(|repo| ReleaseTag {
+                    name: &best_release.tag_name,
+                    repo,
+                });
+                let location = match (&metadata.output_hash, &closure_before) {
+                    // `src` is not a fixed-output derivation (llvm's
+                    // `runCommand` over its monorepo source): bump the
+                    // version, and refresh the FODs it is built from by value.
+                    (None, Some(before)) => {
+                        let location = update_nix_file(
+                            &eval_entry_point,
+                            &attr_path,
+                            Path::new(&file_location),
+                            &metadata.version,
+                            new_version,
+                            None,
+                            None,
+                            release_tag,
+                        )
+                        .await?;
+                        let refreshed = refresh_fods(
+                            &eval_entry_point,
+                            &attr_path,
+                            &location,
+                            before,
+                            &mut confirmed_hashes,
+                            fod_refresh::FodScope::Sources,
+                        )
+                        .await?;
+                        if refreshed.is_empty() {
+                            anyhow::bail!(
+                                "The source of {attr_path} did not change from {} to \
+                                 {new_version}: its src is not a fixed-output derivation, and \
+                                 no fixed-output derivation it is built from changed",
+                                metadata.version
+                            );
+                        }
+                        location
                     },
-                )
-                .await?;
+                    _ => {
+                        update_source_hash(
+                            &eval_entry_point,
+                            &attr_path,
+                            Path::new(&file_location),
+                            &metadata.version,
+                            new_version,
+                            metadata.output_hash.as_deref(),
+                            release_tag,
+                            match &upstream_source {
+                                UpstreamSource::PyPI { pname } => Some(pname.as_str()),
+                                _ => None,
+                            },
+                        )
+                        .await?
+                    },
+                };
 
                 if let Some(ref platforms) = metadata.platform_hashes {
                     info!(
@@ -488,7 +527,7 @@ async fn refresh_fods(
     before: &fod_refresh::ClosureSnapshot,
     confirmed: &mut HashSet<String>,
     scope: fod_refresh::FodScope,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Vec<String>> {
     let package_dir = file
         .parent()
         .ok_or_else(|| anyhow::anyhow!("{} has no parent directory", file.display()))?;
@@ -504,5 +543,5 @@ async fn refresh_fods(
     if !refreshed.is_empty() {
         info!("{attr_path}: refreshed hashes of {}", refreshed.join(", "));
     }
-    Ok(())
+    Ok(refreshed)
 }

@@ -105,6 +105,55 @@ pub fn infer_strategy_from_attr_path(attr_path: &str) -> Option<AttrPathStrategy
     }
 }
 
+/// Infer a semver strategy from a version glued to the end of the attr name
+/// (`readline70` at `7.0p5`, `python313` at `3.13.1`, `autoconf271` at
+/// `2.71`, `gcc14` at `14.3.0`).
+///
+/// Digits at the end of a name are only a version when they spell the
+/// package's own current version: the trailing digit run must equal its first
+/// one, two or more numeric components written together (`70` = `7` `0`).
+/// One component tracks that major (`Minor`), two that minor (`Patch`), more
+/// pin it. Names whose digits are part of the name (`libx11` at `1.8.13`,
+/// `lz4` at `1.10.0`, `mysql80` at `8.4.11`) spell nothing and give `None`.
+pub fn infer_strategy_from_glued_suffix(
+    attr_path: &str,
+    current_version: &str,
+) -> Option<AttrPathStrategy> {
+    let name = attr_path.rsplit('.').next().unwrap_or(attr_path);
+    let stem = name.trim_end_matches(|c: char| c.is_ascii_digit());
+    let suffix = &name[stem.len()..];
+    // All digits, or no digits at all
+    if stem.is_empty() || suffix.is_empty() {
+        return None;
+    }
+
+    let version = current_version
+        .strip_prefix(['v', 'V'])
+        .unwrap_or(current_version);
+    let mut spelled = String::new();
+    for (index, component) in version.split('.').enumerate() {
+        let digits = component
+            .find(|c: char| !c.is_ascii_digit())
+            .map_or(component, |end| &component[..end]);
+        if digits.is_empty() {
+            return None;
+        }
+        spelled.push_str(digits);
+        if spelled == suffix {
+            return Some(match index {
+                0 => AttrPathStrategy::Strategy(SemverStrategy::Minor),
+                1 => AttrPathStrategy::Strategy(SemverStrategy::Patch),
+                _ => AttrPathStrategy::Pinned,
+            });
+        }
+        // `7.0p5`: nothing numeric follows a component's suffix
+        if digits.len() != component.len() || !suffix.starts_with(&spelled) {
+            return None;
+        }
+    }
+    None
+}
+
 /// Outcome of deciding how far an automated update may move a package.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpdateStrategyInference {
@@ -140,10 +189,13 @@ impl UpdateStrategyInference {
 /// Precedence: explicit passthru strategy, then the variant name when the attr
 /// path selects a mkManyVariants variant (`cmake.v4` → Minor, `foo.v1_2` →
 /// Patch, `foo.v1_2_3` → pinned), then a numeric attr-path suffix
-/// (`libffi_3_3` → Patch).
+/// (`libffi_3_3` → Patch), then digits glued to the name that spell the
+/// current version (`readline70` at `7.0p5` → Patch, see
+/// [`infer_strategy_from_glued_suffix`]).
 pub fn infer_update_strategy(
     explicit: Option<SemverStrategy>,
     attr_path: &str,
+    current_version: &str,
 ) -> UpdateStrategyInference {
     if let Some(strategy) = explicit {
         return UpdateStrategyInference::Explicit(strategy);
@@ -161,7 +213,9 @@ pub fn infer_update_strategy(
         }
     }
 
-    match infer_strategy_from_attr_path(attr_path) {
+    match infer_strategy_from_attr_path(attr_path)
+        .or_else(|| infer_strategy_from_glued_suffix(attr_path, current_version))
+    {
         Some(AttrPathStrategy::Strategy(strategy)) => UpdateStrategyInference::Inferred(strategy),
         Some(AttrPathStrategy::Pinned) => UpdateStrategyInference::Pinned,
         None => UpdateStrategyInference::Unknown,
@@ -187,9 +241,10 @@ fn is_variant_name(segment: &str) -> bool {
 pub async fn effective_strategy(
     eval_entry_point: &str,
     attr_path: &str,
+    current_version: &str,
     explicit: Option<SemverStrategy>,
 ) -> Option<SemverStrategy> {
-    let inference = infer_update_strategy(explicit, attr_path);
+    let inference = infer_update_strategy(explicit, attr_path, current_version);
     let many_variants = inference == UpdateStrategyInference::Unknown
         && crate::nix::is_many_variants_package(eval_entry_point, attr_path)
             .await
@@ -322,6 +377,13 @@ mod tests {
                 "cmake.v4",
                 Explicit(SemverStrategy::Major),
             ),
+            (
+                Some(SemverStrategy::Latest),
+                "readline70",
+                Explicit(SemverStrategy::Latest),
+            ),
+            // Digits glued to the name that spell the current version.
+            (None, "readline70", Inferred(SemverStrategy::Patch)),
             // Variant attributes.
             (None, "cmake.v4", Inferred(SemverStrategy::Minor)),
             (
@@ -345,8 +407,14 @@ mod tests {
         ];
 
         for (explicit, attr_path, expected) in cases {
+            // Only `readline70` is named after its version
+            let version = if *attr_path == "readline70" {
+                "7.0p5"
+            } else {
+                "1.0.0"
+            };
             assert_eq!(
-                infer_update_strategy(*explicit, attr_path),
+                infer_update_strategy(*explicit, attr_path, version),
                 *expected,
                 "{attr_path} (explicit: {explicit:?})"
             );
@@ -547,6 +615,54 @@ mod tests {
             infer_strategy_from_attr_path("llvmPackages_19.libllvm"),
             None
         );
+    }
+
+    #[test]
+    fn glued_version_suffixes() {
+        use AttrPathStrategy::{Pinned, Strategy};
+        use SemverStrategy::{Minor, Patch};
+
+        let cases: &[(&str, &str, Option<AttrPathStrategy>)] = &[
+            // The digits spell the first components of the version.
+            ("readline70", "7.0p5", Some(Strategy(Patch))),
+            ("python313", "3.13.17", Some(Strategy(Patch))),
+            ("autoconf271", "2.71", Some(Strategy(Patch))),
+            ("perl540", "5.40.0", Some(Strategy(Patch))),
+            ("libpng12", "1.2.59", Some(Strategy(Patch))),
+            ("db48", "4.8.30", Some(Strategy(Patch))),
+            ("gcc14", "14.3.0", Some(Strategy(Minor))),
+            ("icu78", "78.3", Some(Strategy(Minor))),
+            ("gtk3", "3.24.51", Some(Strategy(Minor))),
+            ("jdk8", "8u504", Some(Strategy(Minor))),
+            ("python3", "v3.14.9", Some(Strategy(Minor))),
+            ("foo1234", "1.2.34", Some(Pinned)),
+            ("python313Packages.foo2", "2.1", Some(Strategy(Minor))),
+            // Digits that are part of the name.
+            ("libx11", "1.8.13", None),
+            ("lz4", "1.10.0", None),
+            ("mysql80", "8.4.11", None),
+            ("ncurses5", "6.6", None),
+            ("jdk21", "25.0.1", None),
+            ("x264", "0-unstable-2025-01-03", None),
+            ("re2", "2025-11-05", None),
+            ("ubootRaspberryPi2", "2025.10", None),
+            ("pcre2", "10.49", None),
+            ("libssh2", "1.11.1", None),
+            // A suffix past a component with letters is not spelled.
+            ("foo71", "7.0p1", None),
+            // No digits, or nothing but digits.
+            ("hello", "1.0", None),
+            ("python313Packages.cmake", "3.31.10", None),
+            ("7z", "7.0", None),
+            ("70", "7.0", None),
+        ];
+        for (attr_path, version, expected) in cases {
+            assert_eq!(
+                infer_strategy_from_glued_suffix(attr_path, version),
+                *expected,
+                "{attr_path} at {version}"
+            );
+        }
     }
 
     #[test]

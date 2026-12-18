@@ -231,12 +231,13 @@ async fn check_for_update(
     }
 
     // Determine upstream source. Guessing a PyPI project from the pname is
-    // only allowed for Python packages (checked lazily: it costs an eval).
+    // only allowed for Python packages with a fetched `src` (checked lazily:
+    // it costs an eval).
     let needs_pypi_guess = metadata.src_url.is_none()
         && metadata.github_repo.is_none()
         && metadata.update_script.is_none();
     let allow_pypi_fallback =
-        !needs_pypi_guess || crate::nix::is_python_package(eval_entry_point, attr_path).await;
+        !needs_pypi_guess || crate::nix::may_guess_pypi_project(eval_entry_point, attr_path).await;
     let upstream_source = match metadata.resolve_upstream_source_with(allow_pypi_fallback) {
         Ok(source) => source,
         Err(e) => {
@@ -251,6 +252,7 @@ async fn check_for_update(
     let Some(semver_strategy) = crate::variant_strategy::effective_strategy(
         eval_entry_point,
         attr_path,
+        current_version,
         metadata.semver_strategy,
     )
     .await
