@@ -1,5 +1,20 @@
 use regex::Regex;
 
+/// The hash written into a package while discovering the real one: the
+/// build must fail with `specified: <this> got: <real hash>`.
+///
+/// It is a valid SRI sha256 (the last digest byte is 1), and deliberately
+/// **not** `lib.fakeHash` (or `fakeSha256`/`fakeSha512`/`fakeSri`): corepkgs'
+/// `fetchurl` treats those values as "hash unknown" and then verifies TLS
+/// with `SSL_CERT_FILE = "${cacert}/…"`. `cacert`'s build closure contains
+/// bootstrap packages (libffi, zstd, expat, libcap_ng), so writing
+/// `lib.fakeHash` into one of them made evaluation recurse infinitely.
+pub const PLACEHOLDER_HASH: &str = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE=";
+
+/// The value of `lib.fakeHash` (and `lib.fakeSri`): a placeholder packages
+/// leave in on purpose, and what older versions of this tool wrote.
+pub const LIB_FAKE_HASH: &str = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
 /// Extract hash from Nix build error output
 ///
 /// Nix error format: "got: sha256-<hash>"
@@ -105,6 +120,26 @@ mod tests {
     }
 
     #[test]
+    fn placeholder_is_a_valid_sha256_but_no_lib_fake_hash() {
+        // nixpkgs/corepkgs lib.fakeHash, lib.fakeSri, lib.fakeSha256,
+        // lib.fakeSha512: fetchurl switches to TLS verification (and cacert)
+        // for these.
+        for fake in [LIB_FAKE_HASH, &"0".repeat(52), &"0".repeat(103)] {
+            assert_ne!(PLACEHOLDER_HASH, fake);
+            assert_ne!(PLACEHOLDER_HASH.strip_prefix("sha256-"), Some(fake));
+        }
+        // 32 bytes of base64: 43 characters and one `=`, the last character
+        // carrying no bits past the digest (Nix rejects the hash otherwise).
+        let b64 = PLACEHOLDER_HASH.strip_prefix("sha256-").unwrap();
+        assert_eq!(b64.len(), 44);
+        assert!(b64.ends_with('=') && !b64[..43].contains('='));
+        let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let last = alphabet.find(b64.chars().nth(42).unwrap()).unwrap();
+        assert_eq!(last & 0b11, 0);
+        assert!(looks_like_hash(PLACEHOLDER_HASH));
+    }
+
+    #[test]
     fn extract_hash_for_the_fake_hash_only() {
         // kapacitor: the stale libflux vendor FOD fails next to go-modules.
         let stderr = r#"
@@ -112,14 +147,11 @@ error: hash mismatch in fixed-output derivation '/nix/store/a-libflux-0.201.0-ve
          specified: sha256-kbI1uUDE8JyFFtwV5k0EeeNGCZFQLXLobW/MilHX2Sg=
             got:    sha256-hSQDiFvVsFrRccC1yFV2+bmRzch6VnwChrkTW93L1ws=
 error: hash mismatch in fixed-output derivation '/nix/store/b-kapacitor-1.8.9-go-modules.drv':
-         specified: sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+         specified: sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE=
             got:    sha256-goModulesHashxxxxxxxxxxxxxxxxxxxxxxxxxxxxx=
 "#;
         assert_eq!(
-            extract_hash_for(
-                stderr,
-                "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
-            ),
+            extract_hash_for(stderr, PLACEHOLDER_HASH),
             Some("sha256-goModulesHashxxxxxxxxxxxxxxxxxxxxxxxxxxxxx=".to_owned())
         );
         assert_eq!(extract_hash_for(stderr, "sha256-other"), None);

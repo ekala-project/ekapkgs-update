@@ -553,7 +553,7 @@ pub async fn add_new_variant(
     let ref_attr_path = format!("{attr_path}.variants.{reference_variant}");
     let ref_metadata = PackageMetadata::from_attr_path(file, &ref_attr_path).await?;
 
-    let placeholder_hash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    let placeholder_hash = crate::hash_discovery::PLACEHOLDER_HASH;
     let variant_attr_path = format!("{attr_path}.variants.{variant_name}");
 
     if let Some(ref platforms) = ref_metadata.platform_hashes {
@@ -698,7 +698,7 @@ async fn add_cloned_variant(
         .with_context(|| format!("read variants file {variants_file_path}"))?;
 
     let hash_attr = detect_hash_attr_name(&content);
-    let placeholder_hash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    let placeholder_hash = crate::hash_discovery::PLACEHOLDER_HASH;
 
     // Clone the source variant entry with the new name and version
     let content_with_variant = crate::rewrite::clone_variant_entry(
@@ -1112,7 +1112,7 @@ async fn discover_hash_for_variant(
         .with_context(|| format!("read variants file {variants_file_path}"))?;
 
     // Set a known invalid hash — try multiple attribute names
-    let invalid_hash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    let invalid_hash = crate::hash_discovery::PLACEHOLDER_HASH;
     let hash_attrs = ["src-hash", "hash", "sha256"];
     let mut temp_with_bad_hash = None;
     for attr_name in &hash_attrs {

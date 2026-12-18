@@ -371,7 +371,7 @@ pub fn clone_variant_entry(
     }
 
     // Replace the hash value with a placeholder
-    let placeholder = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    let placeholder = crate::hash_discovery::PLACEHOLDER_HASH;
     let hash_re = Regex::new(&format!(r#"{}(\s*=\s*)"[^"]*""#, regex::escape(hash_attr)))?;
     if let Some(m) = hash_re.find(&cloned) {
         let eq_part = hash_re

@@ -324,11 +324,13 @@ Config: [[repos]] (name, upstream, entrypoint, select, eval_entrypoint, fork, pa
 
 This is intentional, not a bug:
 
-1. Write an **invalid hash** (`sha256-AAAA...A`) into the .nix file
+1. Write an **invalid hash** (`hash_discovery::PLACEHOLDER_HASH`, `sha256-AAAA...AE=`) into the .nix file
 2. Run `nix-build` — it **must fail** with a hash mismatch
 3. Parse the **correct hash** from stderr (`got: sha256-<actual>`)
 4. Write the correct hash back
 5. Build again to verify
+
+The placeholder must not be `lib.fakeHash` (`sha256-AAAA...A=`), `fakeSha256`, `fakeSha512` or `fakeSri`: corepkgs' `fetchurl` treats those as an unknown hash and verifies TLS with `SSL_CERT_FILE = "${cacert}/…"`, and since `cacert`'s build closure contains bootstrap packages (libffi, zstd, expat, libcap_ng), writing `lib.fakeHash` into one of them made evaluation recurse infinitely. `hash_discovery::LIB_FAKE_HASH` is `lib.fakeHash`'s value: it recognises placeholders a package leaves in (`is_placeholder_hash`, the FOD refresh's `lib.fakeHash` sites) and literals left by older versions of the tool, which are replaced by value like any other hash.
 
 Applies to: source hash, cargoHash, vendorHash, npmDepsHash, nugetDepsHash (only when `nugetDeps` is a hash: a deps file or derivation is skipped with a warning, `package::nuget_deps_hash`), composerDepsHash. Each has an `update_*_if_needed` function in `hash_workflows.rs`; the dependency hashes share `discover_dependency_hash`, which writes the old hash back when no hash can be discovered (the fake hash is never left in a file; `fod_refresh` does the same). The discovered hash is the `got:` of the mismatch whose `specified:` is the fake hash (`hash_discovery::extract_hash_for`), and dependency builds run with `--keep-going`: another stale FOD failing first must not lend its hash. A dependency attribute not bound literally (`inherit (data) cargoHash;`) is replaced by value where it appears exactly once among the package's `.nix`/`.json` files.
 

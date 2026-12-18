@@ -236,10 +236,11 @@ pub async fn update_nix_file(
 }
 
 /// Whether `hash` is the value of a `lib.fakeHash`/`lib.fakeSri`/
-/// `lib.fakeSha256` placeholder an unfinished package leaves in.
+/// `lib.fakeSha256` placeholder an unfinished package leaves in. (Our own
+/// discovery placeholder is a different value and is always a literal.)
 fn is_placeholder_hash(hash: &str) -> bool {
     let hash = hash.strip_prefix("sha256:").unwrap_or(hash);
-    hash == "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    hash == crate::hash_discovery::LIB_FAKE_HASH
         || (hash.len() == 52 && hash.bytes().all(|b| b == b'0'))
 }
 
@@ -681,8 +682,9 @@ mod tests {
     #[test]
     fn hash_placeholders() {
         use super::{is_placeholder_hash, replace_hash_placeholder};
-        assert!(is_placeholder_hash(
-            "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+        assert!(is_placeholder_hash(crate::hash_discovery::LIB_FAKE_HASH));
+        assert!(!is_placeholder_hash(
+            crate::hash_discovery::PLACEHOLDER_HASH
         ));
         assert!(is_placeholder_hash(&"0".repeat(52)));
         assert!(!is_placeholder_hash("sha256-abc"));
