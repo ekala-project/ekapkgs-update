@@ -37,7 +37,7 @@ use crate::llm::types::ChatMessage;
 
 /// Version of the rules below, stored in `update_logs.failure_category_version`.
 /// Rows classified by an older version are reclassified at startup.
-pub const CLASSIFIER_VERSION: i64 = 1;
+pub const CLASSIFIER_VERSION: i64 = 2;
 
 /// What kind of problem a failure shows. Stored as [`Self::as_str`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -750,6 +750,69 @@ fn unmet_dependencies(block: &str) -> Option<(FailureCategory, Option<String>)> 
     Some((category, requirement))
 }
 
+/// A toolchain older than the source requires (`go.mod`'s `go`, Cargo's
+/// `rust-version`, `cmake_minimum_required`, meson's `meson_version`, pip's
+/// `requires-python`): `(tool, requirement, running version)` per message.
+/// The package set has to move first, so these are `dependency_version`,
+/// not `compile`/`configure`.
+static TOOLCHAIN_RULES: LazyLock<Vec<(&str, Regex)>> = LazyLock::new(|| {
+    [
+        // go: go.mod requires go >= 1.27.3 (running go 1.27.1; GOTOOLCHAIN=local)
+        (
+            "go",
+            r"\bgo: \S+ requires go (?P<req>>= ?[\w.-]+) \(running go (?P<have>[\w.-]+)",
+        ),
+        // cargo: package `foo v1.0.0` cannot be built because it requires
+        // rustc 1.90 or newer, while the currently active rustc version is 1.88.0
+        (
+            "rustc",
+            r"requires rustc (?P<req>[\w.-]+) or newer, while the currently active rustc version is (?P<have>[\w.-]+)",
+        ),
+        // cargo: rustc 1.88.0 is not supported by the following package:
+        //   foo@1.0.0 requires rustc 1.90
+        (
+            "rustc",
+            r"rustc (?P<have>[\w.-]+) is not supported by the following packages?:\s+\S+ requires rustc (?P<req>[\w.-]+)",
+        ),
+        // CMake 3.30 or higher is required.  You are running version 3.29.6
+        (
+            "cmake",
+            r"CMake (?P<req>[\d.]+) or higher is required\.\s+You are running version (?P<have>[\w.-]+)",
+        ),
+        // meson.build:1:0: ERROR: Meson version is 1.5.1 but project requires >= 1.6.0
+        (
+            "meson",
+            r"Meson version is (?P<have>[\w.-]+) but project requires (?P<req>[<>=!~]+ ?[\w.-]+)",
+        ),
+        // ERROR: Package 'foo' requires a different Python: 3.11.9 not in '>=3.12'
+        (
+            "python",
+            r"requires a different Python: (?P<have>[\w.+-]+) not in '(?P<req>[^']+)'",
+        ),
+    ]
+    .into_iter()
+    .map(|(tool, pattern)| (tool, re(pattern)))
+    .collect()
+});
+
+/// The first toolchain-too-old message in `block`, as a detail like
+/// `go >= 1.27.3 (have 1.27.1)`.
+fn toolchain_too_old(block: &str) -> Option<String> {
+    TOOLCHAIN_RULES.iter().find_map(|(tool, re)| {
+        let caps = re.captures(block)?;
+        let req = caps["req"].trim();
+        let req = if req.starts_with(|c: char| c.is_ascii_digit()) {
+            format!(">= {req}")
+        } else {
+            req.to_owned()
+        };
+        Some(clean_detail(&format!(
+            "{tool} {req} (have {})",
+            caps["have"].trim_end_matches('.')
+        )))
+    })
+}
+
 /// Category for the stdenv phase a build failed in.
 fn phase_category(phase: &str) -> Option<FailureCategory> {
     use FailureCategory::*;
@@ -879,7 +942,12 @@ pub fn classify(input: &FailureInput<'_>) -> Classification {
         };
         return ctx.done(category, Some(clean_detail(&caps[1])), CategorySource::Rule);
     }
-    if let Some(caps) = UNABLE_TO_DOWNLOAD.captures(&nix.text) {
+    // A substituter's `.narinfo` lookup failing is no build failure when a
+    // derivation then got built and failed: nix falls back to building.
+    if let Some(caps) = UNABLE_TO_DOWNLOAD
+        .captures_iter(&nix.text)
+        .find(|caps| !(has_block && caps[1].ends_with(".narinfo")))
+    {
         let category = if matches!(&caps[2], "404" | "410") {
             SourceNotFound
         } else {
@@ -978,6 +1046,9 @@ fn classify_block(block: &str, nix: &NixLog, ctx: &Ctx) -> Option<Classification
     }
     if let Some((category, detail)) = unmet_dependencies(block) {
         return Some(ctx.done(category, detail, CategorySource::Rule));
+    }
+    if let Some(detail) = toolchain_too_old(block) {
+        return Some(ctx.done(DependencyVersion, Some(detail), CategorySource::Rule));
     }
     for rule in BLOCK_RULES.iter() {
         let Some(caps) = rule.re.captures(block) else {

@@ -341,6 +341,108 @@ fn cases() -> Vec<Case> {
             DependencyVersion,
         )
         .detail("setuptools>=80"),
+        // ── Toolchain older than the new source requires ──
+        case(
+            "toolchain: go.mod go directive (vendor FOD)",
+            format!(
+                "Could not extract correct vendorHash from build error:\n{}",
+                build_log(
+                    "foo-1.1-go-modules",
+                    &[
+                        "Running phase: configurePhase",
+                        "Running phase: buildPhase",
+                        "go: go.mod requires go >= 1.27.3 (running go 1.27.1; GOTOOLCHAIN=local)",
+                    ]
+                )
+            ),
+            DependencyVersion,
+        )
+        .detail("go >= 1.27.3 (have 1.27.1)"),
+        case(
+            "toolchain: go after a failed narinfo lookup",
+            format!(
+                "error: unable to download 'https://cache.example/{HASH}.narinfo': HTTP error 502\n\
+                 building '/nix/store/{HASH}-foo-1.1-go-modules.drv'...\n{}",
+                build_log(
+                    "foo-1.1-go-modules",
+                    &[
+                        "Running phase: buildPhase",
+                        "go: go.mod requires go >= 1.27.5 (running go 1.26.8; GOTOOLCHAIN=local)",
+                    ]
+                )
+            ),
+            DependencyVersion,
+        )
+        .detail("go >= 1.27.5 (have 1.26.8)"),
+        case(
+            "toolchain: go module requirement",
+            own(&[
+                "Running phase: buildPhase",
+                "go: example.com/bar@v1.4.0 requires go >= 1.28 (running go 1.27.1; GOTOOLCHAIN=local)",
+            ]),
+            DependencyVersion,
+        )
+        .detail("go >= 1.28 (have 1.27.1)"),
+        case(
+            "toolchain: rustc too old",
+            own(&[
+                "Running phase: buildPhase",
+                "error: package `bar v2.0.0` cannot be built because it requires rustc 1.90 or newer, while the currently active rustc version is 1.88.0",
+                "Either upgrade to rustc 1.90 or newer, or use",
+                "cargo update bar@2.0.0 --precise ver",
+            ]),
+            DependencyVersion,
+        )
+        .detail("rustc >= 1.90 (have 1.88.0)"),
+        case(
+            "toolchain: rust-version (newer cargo)",
+            own(&[
+                "Running phase: buildPhase",
+                "error: rustc 1.88.0 is not supported by the following package:",
+                "  foo@1.1.0 requires rustc 1.91",
+            ]),
+            DependencyVersion,
+        )
+        .detail("rustc >= 1.91 (have 1.88.0)"),
+        case(
+            "toolchain: cmake_minimum_required",
+            own(&[
+                "Running phase: configurePhase",
+                "CMake Error at CMakeLists.txt:1 (cmake_minimum_required):",
+                "  CMake 3.30 or higher is required.  You are running version 3.29.6",
+                "-- Configuring incomplete, errors occurred!",
+            ]),
+            DependencyVersion,
+        )
+        .detail("cmake >= 3.30 (have 3.29.6)"),
+        case(
+            "configure: cmake too new is no toolchain-too-old",
+            own(&[
+                "Running phase: configurePhase",
+                "CMake Error at CMakeLists.txt:1 (cmake_minimum_required):",
+                "  Compatibility with CMake < 3.5 has been removed from CMake.",
+            ]),
+            Configure,
+        )
+        .detail("CMakeLists.txt:1"),
+        case(
+            "toolchain: meson_version",
+            own(&[
+                "Running phase: configurePhase",
+                "meson.build:1:0: ERROR: Meson version is 1.5.1 but project requires >= 1.6.0",
+            ]),
+            DependencyVersion,
+        )
+        .detail("meson >= 1.6.0 (have 1.5.1)"),
+        case(
+            "toolchain: requires-python",
+            own(&[
+                "Running phase: pipInstallPhase",
+                "ERROR: Package 'foo' requires a different Python: 3.11.9 not in '>=3.12'",
+            ]),
+            DependencyVersion,
+        )
+        .detail("python >=3.12 (have 3.11.9)"),
         case(
             "configure: cmake",
             own(&[
