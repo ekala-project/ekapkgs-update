@@ -40,8 +40,9 @@ use tokio::time::MissedTickBehavior;
 use tracing::{debug, info, warn};
 
 use super::feeds::{
-    ApiGate, ApiSkipped, PolledSource, failure_health, poll_source, release_flagged_prerelease,
-    releases_usable, update_version_for_entry, upstream_source_from_index,
+    ApiGate, ApiSkipped, FeedVerdict, PolledSource, ReleaseLookup, failure_health,
+    feed_release_verdict, lookup_feed_release, poll_source, releases_usable,
+    source_publishes_releases, update_version_for_entry, upstream_source_from_index,
 };
 use super::prs;
 use super::refresh::{self, index_config, index_repo_locked};
@@ -680,6 +681,7 @@ async fn poll_one_source(
         mut releases,
         moved_to,
         from_feed,
+        listed_at,
     } = match polled {
         Ok(polled) => polled,
         Err(e) if e.downcast_ref::<ApiSkipped>().is_some() => {
@@ -697,31 +699,21 @@ async fn poll_one_source(
     };
 
     if !releases.is_empty() {
-        // Releases a feed listed that the platform flags as prereleases
-        // (checked per dispatch candidate only), by tag.
-        let mut checked: HashMap<String, bool> = HashMap::new();
+        // What the platform says about the feed releases about to be
+        // dispatched (checked per dispatch candidate only).
+        let mut checks = FeedChecks {
+            from_feed,
+            listed_at,
+            ..FeedChecks::default()
+        };
         for entry in &entries {
-            match observe(
-                db,
-                &source,
-                entry,
-                &mut releases,
-                from_feed,
-                &mut checked,
-                gate,
-                now,
-            )
-            .await
-            {
+            match observe(db, &source, entry, &mut releases, &mut checks, gate, now).await {
                 Ok(Some(observation)) => outcome.observations.push(observation),
                 Ok(None) => {},
-                Err(PrereleaseCheckDeferred) => {
+                Err(deferred) => {
                     // Like an API-skipped source: nothing dispatched or
                     // recorded for the source, so it stays due.
-                    debug!(
-                        "{}/{}: prerelease check rate limited, poll deferred",
-                        kind, key
-                    );
+                    debug!("{}/{}: {}, poll deferred", kind, key, deferred);
                     outcome.observations.clear();
                     outcome.skipped = true;
                     return outcome;
@@ -758,10 +750,96 @@ async fn poll_one_source(
     outcome
 }
 
-/// A dispatch candidate's prerelease check could not run: its platform's
-/// API is rate limited ([`ApiGate`]). The source is polled again later.
+/// A dispatch candidate of a feed could not be dispatched yet: its release
+/// check could not run (the platform's API is rate limited, [`ApiGate`]), or
+/// its GitHub release is not published yet ([`FeedVerdict::Defer`]). The
+/// source is polled again later.
 #[derive(Debug)]
-struct PrereleaseCheckDeferred;
+enum ReleaseCheckDeferred {
+    RateLimited,
+    NotPublished(String),
+}
+
+impl std::fmt::Display for ReleaseCheckDeferred {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::RateLimited => f.write_str("release check rate limited"),
+            Self::NotPublished(tag) => write!(f, "release {tag} not published yet"),
+        }
+    }
+}
+
+/// A source's feed release checks within one poll ([`observe`]).
+#[derive(Debug, Default)]
+struct FeedChecks {
+    /// The releases came from a feed ([`PolledSource::from_feed`]).
+    from_feed: bool,
+    /// When the feed listed each tag ([`PolledSource::listed_at`]).
+    listed_at: HashMap<String, DateTime<Utc>>,
+    /// [`lookup_feed_release`] by tag; `None` when the lookup failed.
+    lookups: HashMap<String, Option<ReleaseLookup>>,
+    /// [`source_publishes_releases`], once asked.
+    publishes: Option<bool>,
+}
+
+impl FeedChecks {
+    /// Look `tag` up once per poll ([`lookup_feed_release`]).
+    async fn lookup(
+        &mut self,
+        source: &crate::vcs_sources::UpstreamSource,
+        tag: &str,
+        gate: &ApiGate,
+    ) -> Result<Option<ReleaseLookup>, ReleaseCheckDeferred> {
+        if let Some(&lookup) = self.lookups.get(tag) {
+            return Ok(lookup);
+        }
+        let platform = source.api_platform();
+        if gate.is_rate_limited(&platform) {
+            return Err(ReleaseCheckDeferred::RateLimited);
+        }
+        let lookup = match lookup_feed_release(source, tag).await {
+            Ok(lookup) => Some(lookup),
+            Err(e) if gate.note_error(&platform, &e) => {
+                return Err(ReleaseCheckDeferred::RateLimited);
+            },
+            Err(e) => {
+                debug!("release check of {tag} failed: {e:#}");
+                None
+            },
+        };
+        self.lookups.insert(tag.to_owned(), lookup);
+        Ok(lookup)
+    }
+
+    /// Whether the source publishes releases, asked once per poll
+    /// ([`source_publishes_releases`]). A failed check counts as no (the
+    /// tag is dispatched, as before the check existed).
+    async fn publishes(
+        &mut self,
+        source: &crate::vcs_sources::UpstreamSource,
+        gate: &ApiGate,
+    ) -> Result<bool, ReleaseCheckDeferred> {
+        if let Some(publishes) = self.publishes {
+            return Ok(publishes);
+        }
+        let platform = source.api_platform();
+        if gate.is_rate_limited(&platform) {
+            return Err(ReleaseCheckDeferred::RateLimited);
+        }
+        let publishes = match source_publishes_releases(source).await {
+            Ok(publishes) => publishes,
+            Err(e) if gate.note_error(&platform, &e) => {
+                return Err(ReleaseCheckDeferred::RateLimited);
+            },
+            Err(e) => {
+                debug!("release listing check failed: {e:#}");
+                false
+            },
+        };
+        self.publishes = Some(publishes);
+        Ok(publishes)
+    }
+}
 
 /// Observe one package: pick its target, decide, record the observation.
 ///
@@ -769,25 +847,30 @@ struct PrereleaseCheckDeferred;
 /// `updates` records ([`effective_current_version`]): a merged update is not
 /// dispatched again before the next re-index.
 ///
-/// Feeds carry no prerelease flags. When the decision is to dispatch a
-/// release from a feed and the package excludes prereleases, the platform is
-/// asked once whether that release is a prerelease (GitHub) or yanked (PyPI);
-/// if so it is marked as one in `releases` and the target is picked again.
-/// Only dispatch candidates are checked, so polling stays one feed request
-/// per source; when the check fails, the release is dispatched, except when
-/// the platform's API is rate limited: then the source is deferred
-/// ([`PrereleaseCheckDeferred`]) rather than dispatching an unchecked
-/// release.
+/// Feeds carry no prerelease flags, and GitHub's list tags before their
+/// release is published. When the decision is to dispatch a release from a
+/// feed, the platform is asked once per tag ([`lookup_feed_release`]) for
+/// GitHub sources, and for PyPI ones when the package excludes prereleases
+/// (yanked); [`feed_release_verdict`] decides. A release flagged as a
+/// prerelease (or yanked) is marked as one in `releases` and the target
+/// picked again; a GitHub tag whose release is not published yet defers the
+/// source ([`ReleaseCheckDeferred::NotPublished`]) unless the source only
+/// pushes tags or the tag is older than
+/// [`super::feeds::UNPUBLISHED_TAG_GRACE_HOURS`]. Only dispatch candidates
+/// are checked, so polling stays one feed request per source; when a check
+/// fails, the release is dispatched, except when the platform's API is rate
+/// limited: then the source is deferred
+/// ([`ReleaseCheckDeferred::RateLimited`]) rather than dispatching an
+/// unchecked release.
 async fn observe(
     db: &Database,
     source: &crate::vcs_sources::UpstreamSource,
     entry: &UpstreamIndexEntry,
     releases: &mut [Release],
-    from_feed: bool,
-    checked: &mut HashMap<String, bool>,
+    checks: &mut FeedChecks,
     gate: &ApiGate,
     now: DateTime<Utc>,
-) -> Result<Option<Observation>, PrereleaseCheckDeferred> {
+) -> Result<Option<Observation>, ReleaseCheckDeferred> {
     let Some(indexed) = entry.current_version.as_deref().filter(|v| !v.is_empty()) else {
         return Ok(None);
     };
@@ -809,10 +892,15 @@ async fn observe(
     let mut entry = entry.clone();
     entry.current_version = Some(current.clone());
 
+    // GitHub feeds list unpublished tags: always checked. Other feeds
+    // (PyPI) only lack the prerelease (yanked) flag.
+    let check = checks.from_feed
+        && (matches!(source, crate::vcs_sources::UpstreamSource::GitHub { .. })
+            || !entry.include_prereleases);
     let (latest, decision) = loop {
         let latest = best_for_package(releases, &entry, &current);
         let decision = dispatch_decision(&current, &latest, prev.as_ref(), now);
-        if decision != Decision::Dispatch || !from_feed || entry.include_prereleases {
+        if decision != Decision::Dispatch || !check {
             break (latest, decision);
         }
         let Some(tag) =
@@ -821,35 +909,24 @@ async fn observe(
         else {
             break (latest, decision);
         };
-        let flagged = match checked.get(&tag) {
-            Some(&flagged) => flagged,
-            None if gate.is_rate_limited(&source.api_platform()) => {
-                return Err(PrereleaseCheckDeferred);
+        let lookup = checks.lookup(source, &tag, gate).await?;
+        let listed_for = checks.listed_at.get(&tag).map(|at| now - *at);
+        let include = entry.include_prereleases;
+        let mut verdict = feed_release_verdict(lookup, include, listed_for, checks.publishes);
+        if verdict == FeedVerdict::AskSource {
+            let publishes = checks.publishes(source, gate).await?;
+            verdict = feed_release_verdict(lookup, include, listed_for, Some(publishes));
+        }
+        match verdict {
+            FeedVerdict::Dispatch | FeedVerdict::AskSource => break (latest, decision),
+            FeedVerdict::Defer => {
+                info!(
+                    "{}: release {} is not published yet; not dispatching it",
+                    entry.attr_path, tag
+                );
+                return Err(ReleaseCheckDeferred::NotPublished(tag));
             },
-            None => {
-                let release = Release {
-                    tag_name: tag.clone(),
-                    is_prerelease: false,
-                };
-                let flagged = match release_flagged_prerelease(source, &release).await {
-                    Ok(flagged) => flagged,
-                    Err(e) => {
-                        if gate.note_error(&source.api_platform(), &e) {
-                            return Err(PrereleaseCheckDeferred);
-                        }
-                        debug!(
-                            "{}: prerelease check of {} failed: {:#}",
-                            entry.attr_path, tag, e
-                        );
-                        false
-                    },
-                };
-                checked.insert(tag.clone(), flagged);
-                flagged
-            },
-        };
-        if !flagged {
-            break (latest, decision);
+            FeedVerdict::Prerelease => {},
         }
         info!(
             "{}: {} is flagged as a prerelease upstream; not dispatching it",

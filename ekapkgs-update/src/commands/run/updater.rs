@@ -211,6 +211,52 @@ impl<'a> Attempt<'a> {
         UpdateResult::Skipped(reason)
     }
 
+    /// A failed update whose target's GitHub release assets were not found
+    /// (404 on `releases/download/<tag>/`): the first time at this version it
+    /// is held back for a few hours as a skipped update instead of failing
+    /// with the 2-day backoff ([`super::release_assets`]). Returns the
+    /// [`UpdateResult::Skipped`] to report, or `None` for an ordinary
+    /// failure (including a second miss at the same version).
+    pub(super) async fn hold_unpublished_assets(&self, error_log: &str) -> Option<UpdateResult> {
+        use super::release_assets::{
+            ASSETS_REASON, ASSETS_RETRY_HOURS, AssetsDecision, hold_decision, missing_release_asset,
+        };
+        let (repo, attr_path, version) =
+            (self.req.repo(), &self.req.attr_path, &self.req.new_version);
+        let url = missing_release_asset(error_log, version)?;
+        let previous = self
+            .db
+            .skipped_hold(repo, attr_path)
+            .await
+            .unwrap_or_else(|e| {
+                warn!("{attr_path}: failed to read skipped update: {e:#}");
+                None
+            });
+        let previous = previous.as_ref().map(|(v, r)| (v.as_str(), r.as_str()));
+        if hold_decision(error_log, version, previous) != AssetsDecision::Hold {
+            return None;
+        }
+        let reason = format!("{ASSETS_REASON}: {url}");
+        info!(
+            "{attr_path}: {reason}; retrying {version} in {ASSETS_RETRY_HOURS}h instead of failing"
+        );
+        if let Err(e) = self
+            .db
+            .record_skipped_update_until(
+                repo,
+                attr_path,
+                version,
+                &reason,
+                Some(self.session_id),
+                chrono::Duration::hours(ASSETS_RETRY_HOURS),
+            )
+            .await
+        {
+            warn!("{attr_path}: Failed to record skipped update: {e:#}");
+        }
+        Some(UpdateResult::Skipped(reason))
+    }
+
     /// Record a failed attempt (failure log, `failed` status, backoff) and
     /// return the result to report.
     pub(super) async fn record_failure(
@@ -556,6 +602,15 @@ pub(super) async fn perform_update(
                 // Update failed - record the failure log
                 let error_message = format!("{e:#}");
                 warn!("{}: Update failed: {}", attr_path, error_message);
+                if let Some(held) = attempt.hold_unpublished_assets(&error_message).await {
+                    if let Err(cleanup_err) = cleanup_worktree(&repo_dir, &worktree_path).await {
+                        warn!(
+                            "{}: Failed to clean up worktree: {}",
+                            attr_path, cleanup_err
+                        );
+                    }
+                    return Ok(held);
+                }
                 let failure = attempt.failure(&error_message);
 
                 // Attempt Claude Code fix if enabled and error is plausibly fixable
@@ -1315,6 +1370,11 @@ pub(super) async fn perform_direct_update(
         Err(e) => {
             let error_message = format!("{e:#}");
             warn!("{}: Update failed: {}", attr_path, error_message);
+            if let Some(held) = attempt.hold_unpublished_assets(&error_message).await {
+                let _lock = git_mutex.lock().await;
+                snapshot.revert(attr_path, &pkg_dir).await;
+                return Ok(held);
+            }
             let failure = attempt.failure(&error_message);
 
             // Attempt Claude Code fix if enabled (files are still dirty)
@@ -2144,6 +2204,59 @@ mod tests {
             pr_config: None,
             fork: None,
         }
+    }
+
+    /// A 404 on the target's GitHub release asset holds the version back
+    /// for a few hours the first time (skipped, no failure); the second
+    /// miss at that version is left to the failure path.
+    #[tokio::test]
+    async fn missing_release_assets_are_held_back_once() {
+        let db = setup_db().await;
+        let session = db.create_session(SessionMode::Watch, None).await.unwrap();
+        db.record_update_available("", "hello", "1.2", "1.3")
+            .await
+            .unwrap();
+        let req = request();
+        let attempt = Attempt::new(&db, &session, &req);
+        let log = "trying https://github.com/o/hello/releases/download/v1.3/hello.tar.gz\n\
+                   curl: (22) The requested URL returned error: 404\n\
+                   error: cannot download hello.tar.gz from any mirror";
+
+        // Not a missing asset of the target: an ordinary failure.
+        assert!(
+            attempt
+                .hold_unpublished_assets("error: hash mismatch")
+                .await
+                .is_none()
+        );
+        assert!(
+            attempt
+                .hold_unpublished_assets(&log.replace("v1.3", "v1.1"))
+                .await
+                .is_none()
+        );
+
+        let Some(UpdateResult::Skipped(reason)) = attempt.hold_unpublished_assets(log).await else {
+            panic!("first miss is held back");
+        };
+        assert!(
+            reason.starts_with(
+                "release assets not published yet: \
+                 https://github.com/o/hello/releases/download/v1.3/"
+            ),
+            "{reason}"
+        );
+        let record = db.get_update_record("", "hello").await.unwrap().unwrap();
+        assert_eq!(record.status, UpdateStatus::Outdated);
+        assert_eq!(record.failure_count, 0);
+        assert_eq!(record.failed_version, None);
+        assert_eq!(record.skipped_version.as_deref(), Some("1.3"));
+        let now = chrono::Utc::now();
+        assert!(record.in_backoff(now + chrono::Duration::hours(3)));
+        assert!(!record.in_backoff(now + chrono::Duration::hours(5)));
+
+        // Held back once already at 1.3: a real failure now.
+        assert!(attempt.hold_unpublished_assets(log).await.is_none());
     }
 
     #[test]

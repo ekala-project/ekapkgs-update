@@ -10,9 +10,17 @@ use sqlx::SqlitePool;
 use tokio::sync::mpsc;
 
 use ekapkgs_update::commands::run::UpdateRequest;
-use ekapkgs_update::commands::watch::feeds::{parse_feed_bytes, upstream_source_from_index};
+use ekapkgs_update::commands::watch::feeds::{parse_feed_entries, upstream_source_from_index};
 use ekapkgs_update::database::Database;
-use ekapkgs_update::vcs_sources::UpstreamSource;
+use ekapkgs_update::vcs_sources::{Release, UpstreamSource};
+
+/// The releases of a feed, without when each entry was listed.
+fn parse_feed_bytes(data: &[u8]) -> anyhow::Result<Vec<Release>> {
+    Ok(parse_feed_entries(data)?
+        .into_iter()
+        .map(|(release, _)| release)
+        .collect())
+}
 
 /// Create an in-memory database with migrations applied.
 async fn setup_db() -> Database {
@@ -584,7 +592,7 @@ async fn index_roundtrip_gitlab_with_instance() {
 
 use ekapkgs_update::commands::watch::feeds::update_version_for_entry;
 use ekapkgs_update::database::NewUpstreamIndexEntry;
-use ekapkgs_update::vcs_sources::{Release, SemverStrategy, VersionPolicy};
+use ekapkgs_update::vcs_sources::{SemverStrategy, VersionPolicy};
 
 fn new_entry(
     attr_path: &str,

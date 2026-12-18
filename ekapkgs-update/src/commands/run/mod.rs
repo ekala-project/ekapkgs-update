@@ -6,6 +6,7 @@ mod config;
 mod group_update;
 mod grouping;
 pub mod preservation;
+mod release_assets;
 mod types;
 pub(crate) mod updater;
 

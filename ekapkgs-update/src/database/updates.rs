@@ -701,8 +701,30 @@ impl Database {
         reason: &str,
         session_id: Option<&str>,
     ) -> Result<()> {
+        self.record_skipped_update_until(
+            repo_name,
+            attr_path,
+            version,
+            reason,
+            session_id,
+            Duration::days(FIRST_BACKOFF_DAYS),
+        )
+        .await
+    }
+
+    /// [`Self::record_skipped_update`], holding the version back for `hold`
+    /// (release assets not published yet: a few hours).
+    pub async fn record_skipped_update_until(
+        &self,
+        repo_name: &str,
+        attr_path: &str,
+        version: &str,
+        reason: &str,
+        session_id: Option<&str>,
+        hold: Duration,
+    ) -> Result<()> {
         let now = Utc::now();
-        let next_attempt = now + Duration::days(FIRST_BACKOFF_DAYS);
+        let next_attempt = now + hold;
         sqlx::query(
             r#"
             INSERT INTO updates (repo_name, attr_path, status, latest_upstream_version,
@@ -729,6 +751,25 @@ impl Database {
         .await
         .context("Failed to record skipped update")?;
         Ok(())
+    }
+
+    /// The row's current hold of a skipped update: `skipped_version` and
+    /// `skipped_reason` ([`Self::record_skipped_update`]).
+    pub async fn skipped_hold(
+        &self,
+        repo_name: &str,
+        attr_path: &str,
+    ) -> Result<Option<(String, String)>> {
+        let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT skipped_version, skipped_reason FROM updates \
+             WHERE repo_name = ? AND attr_path = ?",
+        )
+        .bind(repo_name)
+        .bind(attr_path)
+        .fetch_optional(&self.pool)
+        .await
+        .with_context(|| format!("get skipped hold of {repo_name}:{attr_path}"))?;
+        Ok(row.and_then(|(version, reason)| Some((version?, reason.unwrap_or_default()))))
     }
 
     /// A proposed update's PR was closed without being merged: the proposal
@@ -1584,6 +1625,31 @@ mod tests {
         let curl = db.get_update_record("", "curl").await.unwrap().unwrap();
         assert_eq!(curl.skipped_version, None);
         assert_eq!(curl.status, UpdateStatus::Failed);
+        assert_eq!(db.skipped_hold("", "curl").await.unwrap(), None);
+    }
+
+    /// A short hold (release assets not published yet) ends after `hold`,
+    /// and the reason is readable for the next attempt's decision.
+    #[tokio::test]
+    async fn skipped_updates_can_be_held_back_briefly() {
+        let db = setup_db().await;
+        assert_eq!(db.skipped_hold("", "pkl").await.unwrap(), None);
+        db.record_skipped_update_until(
+            "",
+            "pkl",
+            "0.33.2",
+            "release assets not published yet: https://github.com/apple/pkl/releases/download/0.33.2/pkl",
+            None,
+            Duration::hours(4),
+        )
+        .await
+        .unwrap();
+        let pkl = db.get_update_record("", "pkl").await.unwrap().unwrap();
+        assert!(pkl.in_backoff(Utc::now() + Duration::hours(3)));
+        assert!(!pkl.in_backoff(Utc::now() + Duration::hours(5)));
+        let (version, reason) = db.skipped_hold("", "pkl").await.unwrap().unwrap();
+        assert_eq!(version, "0.33.2");
+        assert!(reason.starts_with("release assets not published yet"));
     }
 
     #[tokio::test]
