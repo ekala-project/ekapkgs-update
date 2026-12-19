@@ -6,10 +6,11 @@
 //!   platform clients via [`UpstreamSource::fetch_all_releases`]
 
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 
 use anyhow::Context;
+use chrono::{DateTime, Duration, Utc};
 use tracing::{debug, warn};
 
 use crate::database::{SourceHealth, UpstreamIndexEntry};
@@ -72,8 +73,22 @@ pub struct PolledSource {
     /// repository (a GitHub rename or transfer), as `owner/repo`.
     pub moved_to: Option<String>,
     /// The releases came from an RSS/Atom feed, which carries no prerelease
-    /// (GitHub) or yanked (PyPI) flags: see [`release_flagged_prerelease`].
+    /// (GitHub) or yanked (PyPI) flags, and lists GitHub tags before their
+    /// release is published: see [`lookup_feed_release`].
     pub from_feed: bool,
+    /// When the feed first listed each tag (the entry's earliest
+    /// `published`/`updated` time; for a bare GitHub tag, when it was
+    /// pushed). Empty for API polls.
+    pub listed_at: HashMap<String, DateTime<Utc>>,
+}
+
+/// One feed's answer: its releases, when each was listed, and the
+/// repository it redirected to (`owner/repo`, see [`relocation`]).
+#[derive(Debug, Default)]
+pub struct FeedPage {
+    pub releases: Vec<Release>,
+    pub listed_at: HashMap<String, DateTime<Utc>>,
+    pub relocated: Option<String>,
 }
 
 /// Shared by a poll cycle's sources: once a platform's API throttled us
@@ -141,8 +156,8 @@ pub async fn poll_source(
         &source.api_platform(),
         source.feed_urls(),
         |url| async move {
-            let (releases, final_url) = poll_feed(&url).await?;
-            Ok((releases, relocation(source, &final_url)))
+            let (entries, final_url) = poll_feed(&url).await?;
+            Ok(feed_page(entries, relocation(source, &final_url)))
         },
         || async {
             source
@@ -169,44 +184,46 @@ pub async fn poll_with<F, FFut, A, AFut>(
 ) -> anyhow::Result<PolledSource>
 where
     F: Fn(String) -> FFut,
-    FFut: Future<Output = anyhow::Result<(Vec<Release>, Option<String>)>>,
+    FFut: Future<Output = anyhow::Result<FeedPage>>,
     A: FnOnce() -> AFut,
     AFut: Future<Output = anyhow::Result<Vec<Release>>>,
 {
     let mut moved_to = None;
     // First feed that had entries, none of them usable.
-    let mut unusable: Option<Vec<Release>> = None;
+    let mut unusable: Option<FeedPage> = None;
     for feed_url in feed_urls {
         match feed(feed_url.clone()).await {
-            Ok((releases, relocated)) => {
+            Ok(page) => {
                 if moved_to.is_none() {
-                    moved_to = relocated;
+                    moved_to.clone_from(&page.relocated);
                 }
-                if releases.is_empty() {
+                if page.releases.is_empty() {
                     debug!("{label}: feed {feed_url} returned no entries");
-                } else if usable(&releases) {
+                } else if usable(&page.releases) {
                     return Ok(PolledSource {
-                        releases,
+                        releases: page.releases,
                         moved_to,
                         from_feed: true,
+                        listed_at: page.listed_at,
                     });
                 } else {
                     debug!("{label}: no entry of feed {feed_url} is usable");
-                    unusable.get_or_insert(releases);
+                    unusable.get_or_insert(page);
                 }
             },
             Err(e) => debug!("{label}: feed {feed_url} failed: {e:#}"),
         }
     }
 
-    let from_feed = |releases| PolledSource {
-        releases,
+    let from_feed = |page: FeedPage| PolledSource {
+        releases: page.releases,
         moved_to: moved_to.clone(),
         from_feed: true,
+        listed_at: page.listed_at,
     };
     if gate.is_rate_limited(platform) {
         return match unusable {
-            Some(releases) => Ok(from_feed(releases)),
+            Some(page) => Ok(from_feed(page)),
             None => Err(ApiSkipped.into()),
         };
     }
@@ -218,13 +235,14 @@ where
             releases,
             moved_to,
             from_feed: false,
+            listed_at: HashMap::new(),
         }),
         Err(e) => {
             gate.note_error(platform, &e);
             match unusable {
-                Some(releases) => {
+                Some(page) => {
                     debug!("{label}: API fallback failed, using the feed: {e:#}");
-                    Ok(from_feed(releases))
+                    Ok(from_feed(page))
                 },
                 None => Err(e),
             }
@@ -232,33 +250,145 @@ where
     }
 }
 
-/// Whether the platform flags a release the feed listed as a prerelease
-/// (GitHub's release `prerelease`) or withdrawn (a yanked PyPI version).
-/// Feeds carry neither flag. One API request; only asked for a release about
-/// to be dispatched. Other platforms' releases come from their APIs already.
-pub async fn release_flagged_prerelease(
+/// A [`FeedPage`] from parsed feed entries ([`parse_feed_entries`]).
+fn feed_page(
+    entries: Vec<(Release, Option<DateTime<Utc>>)>,
+    relocated: Option<String>,
+) -> FeedPage {
+    let mut listed_at: HashMap<String, DateTime<Utc>> = HashMap::new();
+    let releases = entries
+        .into_iter()
+        .map(|(release, at)| {
+            if let Some(at) = at {
+                listed_at
+                    .entry(release.tag_name.clone())
+                    .and_modify(|t| *t = (*t).min(at))
+                    .or_insert(at);
+            }
+            release
+        })
+        .collect();
+    FeedPage {
+        releases,
+        listed_at,
+        relocated,
+    }
+}
+
+/// What the platform says about a release a feed listed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReleaseLookup {
+    /// Published; `prerelease` when flagged as one (GitHub's release
+    /// `prerelease`) or withdrawn (a yanked PyPI version).
+    Published { prerelease: bool },
+    /// A GitHub tag without a published release (`releases/tags/<tag>` is
+    /// 404): a bare tag, or a release still being drafted (assets may be
+    /// missing).
+    NotPublished,
+}
+
+/// Ask the platform about a release a feed listed (`tag`). Feeds carry no
+/// prerelease or yanked flags, and GitHub's feeds list tags whose release is
+/// not published yet. One API request; only asked for a release about to be
+/// dispatched. Other platforms' releases come from their APIs already.
+pub async fn lookup_feed_release(
     source: &UpstreamSource,
-    release: &Release,
-) -> anyhow::Result<bool> {
+    tag: &str,
+) -> anyhow::Result<ReleaseLookup> {
     match source {
         UpstreamSource::GitHub { owner, repo } => {
             let token = crate::github::auth::read_token().await;
-            Ok(crate::github::fetch_github_release_by_tag(
-                owner,
-                repo,
-                &release.tag_name,
-                token.as_deref(),
+            Ok(
+                match crate::github::fetch_github_release_by_tag(owner, repo, tag, token.as_deref())
+                    .await?
+                {
+                    Some(release) => ReleaseLookup::Published {
+                        prerelease: release.prerelease,
+                    },
+                    None => ReleaseLookup::NotPublished,
+                },
             )
-            .await?
-            .is_some_and(|r| r.prerelease))
         },
-        UpstreamSource::PyPI { pname } => {
-            crate::pypi::release_is_yanked(pname, &release.tag_name).await
-        },
+        UpstreamSource::PyPI { pname } => Ok(ReleaseLookup::Published {
+            prerelease: crate::pypi::release_is_yanked(pname, tag).await?,
+        }),
         UpstreamSource::GitLab { .. }
         | UpstreamSource::SourceHut { .. }
         | UpstreamSource::DirectoryListing { .. }
-        | UpstreamSource::Script { .. } => Ok(false),
+        | UpstreamSource::Script { .. } => Ok(ReleaseLookup::Published { prerelease: false }),
+    }
+}
+
+/// Whether the source publishes releases at all (GitHub: any published
+/// release, [`crate::github::has_published_releases`]). Projects that only
+/// push tags never publish one, so their tags are dispatched as they come.
+pub async fn source_publishes_releases(source: &UpstreamSource) -> anyhow::Result<bool> {
+    match source {
+        UpstreamSource::GitHub { owner, repo } => {
+            let token = crate::github::auth::read_token().await;
+            crate::github::has_published_releases(owner, repo, token.as_deref()).await
+        },
+        _ => Ok(true),
+    }
+}
+
+/// How long a GitHub tag may go without a published release before it is
+/// dispatched anyway: a project that publishes releases may still push the
+/// odd tag without one.
+pub const UNPUBLISHED_TAG_GRACE_HOURS: i64 = 24;
+
+/// What to do with a feed release about to be dispatched
+/// ([`feed_release_verdict`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FeedVerdict {
+    /// Dispatch it.
+    Dispatch,
+    /// Flagged as a prerelease (or yanked) and the package excludes those:
+    /// pick the target again without it.
+    Prerelease,
+    /// Not published yet: dispatch nothing for the source this cycle.
+    Defer,
+    /// Not published, and too recent to dispatch anyway: whether the source
+    /// publishes releases at all decides ([`source_publishes_releases`]).
+    AskSource,
+}
+
+/// Decide about a feed release about to be dispatched (pure).
+///
+/// - `lookup`: [`lookup_feed_release`]'s answer, `None` when it failed (not
+///   rate limited): dispatched as before the check existed.
+/// - `listed_for`: how long ago the feed first listed the tag, if known.
+/// - `publishes`: [`source_publishes_releases`], `None` when not asked yet.
+///
+/// A tag without a published release is deferred while it is younger than
+/// [`UNPUBLISHED_TAG_GRACE_HOURS`] and the source publishes releases: its
+/// release (and assets) are most likely still being drafted. Tags-only
+/// projects, and tags that never got a release, are dispatched.
+pub fn feed_release_verdict(
+    lookup: Option<ReleaseLookup>,
+    include_prereleases: bool,
+    listed_for: Option<Duration>,
+    publishes: Option<bool>,
+) -> FeedVerdict {
+    match lookup {
+        None => FeedVerdict::Dispatch,
+        Some(ReleaseLookup::Published { prerelease }) => {
+            if prerelease && !include_prereleases {
+                FeedVerdict::Prerelease
+            } else {
+                FeedVerdict::Dispatch
+            }
+        },
+        Some(ReleaseLookup::NotPublished) => {
+            if listed_for.is_some_and(|age| age >= Duration::hours(UNPUBLISHED_TAG_GRACE_HOURS)) {
+                return FeedVerdict::Dispatch;
+            }
+            match publishes {
+                None => FeedVerdict::AskSource,
+                Some(true) => FeedVerdict::Defer,
+                Some(false) => FeedVerdict::Dispatch,
+            }
+        },
     }
 }
 
@@ -282,9 +412,9 @@ pub fn failure_health(err: &anyhow::Error) -> SourceHealth {
     }
 }
 
-/// Fetch and parse an RSS or Atom feed, returning releases and the URL
+/// Fetch and parse an RSS or Atom feed, returning its entries and the URL
 /// that answered (after redirects).
-async fn poll_feed(url: &str) -> anyhow::Result<(Vec<Release>, String)> {
+async fn poll_feed(url: &str) -> anyhow::Result<(Vec<(Release, Option<DateTime<Utc>>)>, String)> {
     let client = reqwest::Client::builder()
         .user_agent("ekapkgs-update/0.1")
         .timeout(std::time::Duration::from_secs(30))
@@ -306,16 +436,27 @@ async fn poll_feed(url: &str) -> anyhow::Result<(Vec<Release>, String)> {
         .await
         .with_context(|| format!("read feed body from {url}"))?;
 
-    Ok((parse_feed_bytes(&body)?, final_url))
+    Ok((parse_feed_entries(&body)?, final_url))
 }
 
 /// Parse raw RSS/Atom feed bytes into releases.
 ///
 /// Separated from [`poll_feed`] so feed parsing can be tested with fixture data.
+#[cfg(test)]
 pub fn parse_feed_bytes(data: &[u8]) -> anyhow::Result<Vec<Release>> {
+    Ok(parse_feed_entries(data)?
+        .into_iter()
+        .map(|(release, _)| release)
+        .collect())
+}
+
+/// [`parse_feed_bytes`], with each entry's earliest `published`/`updated`
+/// time (a bare GitHub tag's entry carries when it was pushed; a published
+/// release's, when it was published).
+pub fn parse_feed_entries(data: &[u8]) -> anyhow::Result<Vec<(Release, Option<DateTime<Utc>>)>> {
     let feed = feed_rs::parser::parse(data).context("parse feed")?;
 
-    let releases: Vec<Release> = feed
+    let releases = feed
         .entries
         .into_iter()
         .filter_map(|entry| {
@@ -343,10 +484,17 @@ pub fn parse_feed_bytes(data: &[u8]) -> anyhow::Result<Vec<Release>> {
                 return None;
             }
 
-            Some(Release {
-                tag_name,
-                is_prerelease: false, // RSS feeds don't carry prerelease info
-            })
+            let listed_at = match (entry.published, entry.updated) {
+                (Some(p), Some(u)) => Some(p.min(u)),
+                (p, u) => p.or(u),
+            };
+            Some((
+                Release {
+                    tag_name,
+                    is_prerelease: false, // RSS feeds don't carry prerelease info
+                },
+                listed_at,
+            ))
         })
         .collect();
 
@@ -542,7 +690,10 @@ mod tests {
                     .and_then(|(_, r)| r.clone());
                 async move {
                     canned
-                        .map(|r| (r, None))
+                        .map(|releases| FeedPage {
+                            releases,
+                            ..FeedPage::default()
+                        })
                         .ok_or_else(|| anyhow::anyhow!("feed failed"))
                 }
             },
@@ -697,6 +848,68 @@ mod tests {
         .await;
         assert_eq!(r.unwrap().releases[0].tag_name, "v0");
         assert_eq!(calls, vec!["releases"]);
+    }
+
+    #[test]
+    fn feed_release_verdict_cases() {
+        use FeedVerdict::{AskSource, Defer, Dispatch, Prerelease};
+        let published = |prerelease| Some(ReleaseLookup::Published { prerelease });
+        let unpublished = Some(ReleaseLookup::NotPublished);
+        let hours = |h| Some(Duration::hours(h));
+        for (lookup, include_prereleases, listed_for, publishes, expected) in [
+            // Published: dispatched, unless a prerelease the package excludes.
+            (published(false), false, None, None, Dispatch),
+            (published(true), false, None, None, Prerelease),
+            (published(true), true, None, None, Dispatch),
+            // The lookup failed (not rate limited): dispatched as before.
+            (None, false, hours(1), Some(true), Dispatch),
+            // Not published (pkl 0.33.2, a draft until 19:58): deferred while
+            // young in a project that publishes releases ...
+            (unpublished, false, hours(1), None, AskSource),
+            (unpublished, true, hours(1), Some(true), Defer),
+            (unpublished, false, None, Some(true), Defer),
+            (unpublished, false, hours(23), Some(true), Defer),
+            // ... dispatched for tags-only projects ...
+            (unpublished, false, hours(1), Some(false), Dispatch),
+            (unpublished, false, None, Some(false), Dispatch),
+            // ... and once the tag has gone a day without a release.
+            (unpublished, false, hours(24), None, Dispatch),
+            (unpublished, false, hours(24 * 30), Some(true), Dispatch),
+        ] {
+            assert_eq!(
+                feed_release_verdict(lookup, include_prereleases, listed_for, publishes),
+                expected,
+                "{lookup:?} include={include_prereleases} {listed_for:?} {publishes:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn feed_entries_carry_when_they_were_listed() -> anyhow::Result<()> {
+        let atom = br#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Release notes from foo</title>
+  <entry>
+    <id>tag:github.com,2008:Repository/1/v2.0.0</id>
+    <title>v2.0.0</title>
+    <link rel="alternate" type="text/html" href="https://github.com/o/foo/releases/tag/v2.0.0"/>
+    <updated>2026-12-17T18:49:02Z</updated>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Repository/1/v1.0.0</id>
+    <title>v1.0.0</title>
+    <link rel="alternate" type="text/html" href="https://github.com/o/foo/releases/tag/v1.0.0"/>
+  </entry>
+</feed>"#;
+        let page = feed_page(parse_feed_entries(atom)?, None);
+        let tags: Vec<&str> = page.releases.iter().map(|r| r.tag_name.as_str()).collect();
+        assert_eq!(tags, ["v2.0.0", "v1.0.0"]);
+        assert_eq!(
+            page.listed_at.get("v2.0.0").map(DateTime::to_rfc3339),
+            Some("2026-12-17T18:49:02+00:00".to_owned())
+        );
+        assert!(!page.listed_at.contains_key("v1.0.0"));
+        Ok(())
     }
 
     #[test]
