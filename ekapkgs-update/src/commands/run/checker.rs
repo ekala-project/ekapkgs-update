@@ -355,8 +355,8 @@ async fn check_for_update(
 
     // The version `version-regex` captures, as the update workflow writes it.
     let latest_version = best_release
-        .resolved_version(policy.version_regex.as_deref())
-        .unwrap_or_else(|_| best_release.version().into_owned());
+        .resolved_version(policy.version_regex.as_deref(), current_version)
+        .unwrap_or_else(|_| best_release.version_like(current_version).into_owned());
     debug!("{}: Latest version: {}", attr_path, latest_version);
 
     // Cross-check with Repology for validation (if enabled)

@@ -214,7 +214,7 @@ async fn update_component(
             return Ok(None);
         },
     };
-    let new_version = release.resolved_version(spec.version_regex.as_deref())?;
+    let new_version = release.resolved_version(spec.version_regex.as_deref(), &current_version)?;
     if release.tag_name == current_ref
         || !crate::database::version_at_least(&new_version, &current_version)
         || new_version == current_version
