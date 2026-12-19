@@ -12,6 +12,7 @@ use crate::commands::pr_enhancements::PrEnhancementsConfig;
 use crate::database::{Database, SessionCounter, SessionMode};
 use crate::git::PrConfig;
 
+use super::checker::CheckerCounts;
 use super::types::UpdateJob;
 
 /// Number of updates the updater service may run at once for `commit_strategy`.
@@ -447,7 +448,12 @@ impl RunConfig {
             pending_undo.undo_aborted().await;
         }
         let (checker_counts, stats) = result?;
-        let (checked_count, skipped_count, error_count) = checker_counts;
+        let CheckerCounts {
+            checked: checked_count,
+            backoff: skipped_count,
+            eval_errors: error_count,
+            ..
+        } = checker_counts;
         // Attr-limited: only what was evaluated (named attrs and their
         // groups); otherwise everything due in the repo.
         let evaluated = groups.known();
@@ -572,9 +578,6 @@ impl RunConfig {
     }
 }
 
-/// Packages evaluated, skipped by backoff and failed to evaluate (checker).
-type CheckerCounts = (usize, usize, usize);
-
 /// How long a shutdown waits for aborted services to stop.
 const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -582,10 +585,11 @@ const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 ///
 /// When `shutdown` resolves first (SIGINT / SIGTERM, see [`shutdown_signal`]),
 /// dispatch and the updates in flight are aborted and the session is closed
-/// as `cancelled` (instead of staying `running` forever). A panicked service
-/// closes it as `failed`. Otherwise it is finalized as `completed`, or
-/// `failed` when an update failed. Outcome counters were maintained live and
-/// are kept either way.
+/// as `cancelled` (instead of staying `running` forever). Otherwise the
+/// status follows [`run_session_status`]: `failed` only when the run itself
+/// broke (a panicked service, a failed or empty evaluation), `completed`
+/// however many updates failed (`packages_failed` counts those). Outcome
+/// counters were maintained live and are kept either way.
 ///
 /// # Errors
 /// On a shutdown signal or a panicked checker / updater.
@@ -647,14 +651,17 @@ async fn supervise_services(
     let stats = updater_result
         .map_err(|e| tracing::warn!("Updater task failed: {}", e))
         .ok();
-    let session_status = match (checker_counts, stats) {
-        (Some(_), Some(stats)) if stats.failed == 0 => SessionStatus::Completed,
-        _ => SessionStatus::Failed,
-    };
+    let session_status = run_session_status(checker_counts.as_ref(), stats.as_ref());
+    if let Some(reason) = checker_counts
+        .as_ref()
+        .and_then(CheckerCounts::eval_failure)
+    {
+        tracing::warn!("Session {} failed: {}", session_id, reason);
+    }
 
     let finalized = match checker_counts {
-        Some((checked, skipped, _)) => {
-            db.finalize_session(session_id, session_status, checked, skipped)
+        Some(counts) => {
+            db.finalize_session(session_id, session_status, counts.checked, counts.backoff)
                 .await
         },
         None => db.close_session(session_id, session_status).await,
@@ -665,6 +672,25 @@ async fn supervise_services(
     match (checker_counts, stats) {
         (Some(counts), Some(stats)) => Ok((counts, stats)),
         _ => anyhow::bail!("run failed: a service task panicked (session {session_id})"),
+    }
+}
+
+/// Final status of a run session whose services stopped on their own
+/// (`None`: that service's task panicked).
+///
+/// A session's status is about the service, not its updates: failed
+/// updates are counted in `packages_failed`, and a run that went through
+/// everything is `completed` whatever that count. It is `failed` only when
+/// the run itself broke: a checker or updater task panicked, or the
+/// evaluation failed ([`CheckerCounts::eval_failure`]).
+pub(crate) fn run_session_status(
+    checker: Option<&CheckerCounts>,
+    updater: Option<&UpdaterStats>,
+) -> crate::database::SessionStatus {
+    use crate::database::SessionStatus;
+    match (checker, updater) {
+        (Some(counts), Some(_)) if counts.eval_failure().is_none() => SessionStatus::Completed,
+        _ => SessionStatus::Failed,
     }
 }
 
@@ -1245,7 +1271,7 @@ mod tests {
     async fn shutdown_after_checker_finished_does_not_panic() {
         let db = setup_db().await;
         let session = db.create_session(SessionMode::Run, None).await.unwrap();
-        let checker = tokio::spawn(async { (3, 0, 0) });
+        let checker = tokio::spawn(async { counts(3, 0) });
         let shutdown = async {
             // Let the checker complete and the join observe it first.
             for _ in 0..10 {
@@ -1276,7 +1302,7 @@ mod tests {
             let session = db.create_session(SessionMode::Run, None).await.unwrap();
             let checker = tokio::spawn(async move {
                 assert!(!checker_panics, "checker panic");
-                (5, 1, 0)
+                counts(5, 1)
             });
             let updater = tokio::spawn(async move {
                 assert!(checker_panics, "updater panic");
@@ -1304,26 +1330,60 @@ mod tests {
         }
     }
 
+    fn counts(checked: usize, backoff: usize) -> CheckerCounts {
+        CheckerCounts {
+            checked,
+            backoff,
+            ..CheckerCounts::default()
+        }
+    }
+
+    /// A finished run is `completed` whatever its failed updates (they are
+    /// counted in `packages_failed`); only a broken evaluation fails it.
     #[tokio::test]
     async fn finished_services_finalize_run_session() {
+        let failed_updates = UpdaterStats {
+            updated: 2,
+            failed: 3,
+            ..UpdaterStats::default()
+        };
         let cases = [
-            (UpdaterStats::default(), "completed"),
+            (counts(7, 2), UpdaterStats::default(), "completed", 0),
+            (counts(7, 2), failed_updates, "completed", 3),
+            // Everything in backoff: the evaluation still found packages.
+            (counts(0, 9), UpdaterStats::default(), "completed", 0),
             (
-                UpdaterStats {
-                    failed: 1,
-                    ..UpdaterStats::default()
+                CheckerCounts {
+                    stream_failed: true,
+                    ..counts(7, 2)
                 },
+                failed_updates,
                 "failed",
+                3,
+            ),
+            (
+                CheckerCounts {
+                    eval_errors: 4,
+                    ..counts(0, 0)
+                },
+                UpdaterStats::default(),
+                "failed",
+                0,
             ),
         ];
-        for (stats, status) in cases {
+        for (checker, stats, status, failed) in cases {
             let db = setup_db().await;
             let session = db.create_session(SessionMode::Run, None).await.unwrap();
+            for _ in 0..failed {
+                db.increment_session_counter(&session, SessionCounter::Failed)
+                    .await
+                    .unwrap();
+            }
 
-            let (counts, returned) = supervise_services(
+            let (returned_counts, returned) = supervise_services(
                 &db,
                 &session,
-                tokio::spawn(async { (7, 2, 0) }),
+                tokio::spawn(async move { checker }),
                 tokio::spawn(async {}),
                 tokio::spawn(async move { stats }),
                 std::future::pending(),
@@ -1331,10 +1391,48 @@ mod tests {
             .await
             .unwrap();
 
-            assert_eq!((counts, returned), ((7, 2, 0), stats));
+            assert_eq!((returned_counts, returned), (checker, stats));
+            let row = db.get_session(&session).await.unwrap().unwrap();
             assert_eq!(
-                session_row(&db, &session).await,
-                (status.to_owned(), 7, 0, true)
+                (
+                    row.status.as_str(),
+                    row.packages_evaluated,
+                    row.packages_failed,
+                    row.completed_at.is_some()
+                ),
+                (status, checker.checked, failed, true),
+                "{checker:?} {stats:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn run_session_status_is_about_the_service() {
+        use crate::database::SessionStatus::{Completed, Failed};
+        let ok = counts(1, 0);
+        let failed_updates = UpdaterStats {
+            failed: 5,
+            ..UpdaterStats::default()
+        };
+        let stream_failed = CheckerCounts {
+            stream_failed: true,
+            ..ok
+        };
+        let cases = [
+            (Some(ok), Some(UpdaterStats::default()), Completed),
+            (Some(ok), Some(failed_updates), Completed),
+            (Some(counts(0, 1)), Some(failed_updates), Completed),
+            (Some(stream_failed), Some(UpdaterStats::default()), Failed),
+            (Some(counts(0, 0)), Some(UpdaterStats::default()), Failed),
+            (None, Some(UpdaterStats::default()), Failed),
+            (Some(ok), None, Failed),
+            (None, None, Failed),
+        ];
+        for (checker, updater, expected) in cases {
+            assert_eq!(
+                run_session_status(checker.as_ref(), updater.as_ref()),
+                expected,
+                "{checker:?} {updater:?}"
             );
         }
     }

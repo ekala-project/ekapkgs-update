@@ -1301,6 +1301,7 @@ impl<'a> Dispatcher<'a> {
                 },
                 joined = &mut handle => joined,
             };
+            let service_failed = joined.as_ref().is_err() || self.error.is_some();
             let outcome = joined.unwrap_or_else(|e| {
                 warn!("Updater service panicked: {}", e);
                 UpdaterStats {
@@ -1310,11 +1311,7 @@ impl<'a> Dispatcher<'a> {
             });
             stats.updated = outcome.updated + outcome.dry_run;
             stats.failed = outcome.failed;
-            let status = if outcome.failed > 0 {
-                SessionStatus::Failed
-            } else {
-                SessionStatus::Completed
-            };
+            let status = watch_session_status(service_failed);
             self.db
                 .finalize_session(&session_id, status, packages_observed, backoff)
                 .await?;
@@ -1343,6 +1340,22 @@ impl<'a> Dispatcher<'a> {
             )
             .await;
         }
+    }
+}
+
+/// Final status of a watch cycle's session whose updater service stopped on
+/// its own. Like `run` (`run_session_status` in `commands/run/config.rs`), it
+/// describes the service, not its updates: failed updates are counted in
+/// `packages_failed` (with thousands of packages watched, some update fails
+/// in most cycles), and the session is `completed` whatever that count. It
+/// is `failed` only when the service broke (it panicked, or its channel
+/// closed before everything was dispatched). A shutdown signal closes it as
+/// `cancelled` instead ([`stop_service`]).
+fn watch_session_status(service_failed: bool) -> SessionStatus {
+    if service_failed {
+        SessionStatus::Failed
+    } else {
+        SessionStatus::Completed
     }
 }
 
@@ -1970,6 +1983,79 @@ mod tests {
             .unwrap();
         assert_eq!(session.status, SessionStatus::Completed);
         assert_eq!(session_counts(&db).await, [(2, 2)]);
+    }
+
+    /// Failed updates are counted, not a failed session: a cycle whose
+    /// service went through every update closes it as `completed`.
+    #[tokio::test]
+    async fn cycle_with_failed_updates_completes_session() {
+        use crate::commands::run::JobExecutor;
+        use crate::commands::run::UpdateResult;
+
+        let db = setup_db().await;
+        let mut config = dry_run_config();
+        config.dry_run = false;
+        // `a` fails, `b` is updated.
+        config.executor = Some(JobExecutor(Arc::new(|job: UpdateJob| {
+            Box::pin(async move {
+                job.requests()
+                    .iter()
+                    .map(|req| {
+                        let result = if req.attr_path == "a" {
+                            UpdateResult::Failed("build failed".to_owned())
+                        } else {
+                            UpdateResult::Updated {
+                                old_version: req.current_version.clone(),
+                                new_version: req.new_version.clone(),
+                            }
+                        };
+                        (Ok(result), req.attr_path.clone())
+                    })
+                    .collect()
+            })
+        })));
+        let repos = vec![test_repo()];
+        let (_stop_tx, stop) = watch::channel(false);
+        let mut reported = DryRunReported::new();
+
+        run_poll_cycle(
+            &sources(&["a", "b"]),
+            MIN,
+            dispatching_poller(&stop, ""),
+            &repos,
+            &db,
+            &config,
+            &serde_json::json!({}),
+            &mut reported,
+            &stop,
+        )
+        .await;
+
+        let row = only_cycle(&db).await;
+        assert_eq!((row.status.as_str(), row.error), ("completed", None));
+        assert_eq!(row.dispatched, 2);
+        let session = db
+            .get_session(&row.session_id.unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(session.status, SessionStatus::Completed);
+        assert!(session.completed_at.is_some());
+        assert_eq!(
+            (
+                session.packages_attempted,
+                session.packages_succeeded,
+                session.packages_failed
+            ),
+            (2, 1, 1)
+        );
+        assert_eq!(session.packages_evaluated, 2);
+    }
+
+    #[test]
+    fn watch_session_status_is_about_the_service() {
+        assert_eq!(watch_session_status(false), SessionStatus::Completed);
+        assert_eq!(watch_session_status(true), SessionStatus::Failed);
     }
 
     /// A shutdown signal while the cycle waits for its updates (group jobs,
