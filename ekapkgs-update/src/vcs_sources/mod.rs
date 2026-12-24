@@ -52,7 +52,10 @@ impl Release {
     /// optionally via a regex extractor.
     ///
     /// When `version_regex` is `None`, falls back to [`Release::version_like`],
-    /// which strips common tag prefixes. Pass the package's version wherever
+    /// which strips common tag prefixes. A regex capture separated by
+    /// underscores only is written with dots, as the default parsing writes
+    /// it ([`underscores_as_dots`]: `NSS_3_135_RTM` with
+    /// `^NSS_([0-9_]+)_RTM$` is `3.135`). Pass the package's version wherever
     /// it is known, so the version selected, compared and written is the same;
     /// `""` reads the tag without context, like [`Release::version`].
     ///
@@ -65,7 +68,8 @@ impl Release {
         current_version: &str,
     ) -> anyhow::Result<String> {
         match version_regex {
-            Some(regex) => extract_version_with_regex(&self.tag_name, regex),
+            Some(regex) => extract_version_with_regex(&self.tag_name, regex)
+                .map(|version| underscores_as_dots(&version).into_owned()),
             None => Ok(self.version_like(current_version).into_owned()),
         }
     }
