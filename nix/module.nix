@@ -116,6 +116,10 @@ let
 
   servicePath = [ cfg.package ] ++ cfg.extraPackages;
 
+  # Whether the web unit may create the state directory (see its
+  # StateDirectory=).
+  webOwnsState = cfg.web.user == cfg.user && cfg.web.group == cfg.group;
+
   # Paths the run/watch services write to. ProtectSystem=strict makes the
   # whole file system read-only except the state directory, so a checkout
   # elsewhere could not be cloned, take `git worktree add` or be committed
@@ -1065,6 +1069,15 @@ in
 
         User = cfg.web.user;
         Group = cfg.web.group;
+
+        # The run and watch units create the state directory too, but the
+        # portal may be enabled without either: ReadWritePaths needs it to
+        # exist, or the unit fails to set up its mount namespace. Only when
+        # the portal runs as the services' user and group: systemd chowns a
+        # StateDirectory to the unit's User=, which would take it away from
+        # them.
+        StateDirectory = lib.mkIf webOwnsState cfg.stateDirectory;
+        StateDirectoryMode = lib.mkIf webOwnsState "0750";
 
         # Hardening - web portal is read-only and doesn't need much access
         NoNewPrivileges = true;
