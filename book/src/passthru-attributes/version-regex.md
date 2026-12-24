@@ -65,6 +65,16 @@ version-regex = "jq-(.*)";
 # Used as: version = "1.6"
 ```
 
+A capture separated by underscores only is written with dots, as the
+default extraction writes it:
+
+```nix
+version-regex = "^NSS_([0-9_]+)_RTM$";
+# Tag: NSS_3_135_RTM
+# Captured: "3_135"
+# Used as: version = "3.135"
+```
+
 ## Default Behavior
 
 Without `version-regex`, the tool strips common prefixes:

@@ -997,6 +997,9 @@ fn test_resolved_version_and_tag_prefixes() {
     let cases = [
         ("v1.2.3-release", Some(r"v(.*)-release"), "1.2.3"),
         ("v1.2.3-release", None, "1.2.3-release"),
+        // A regex capture separated by underscores is written with dots.
+        ("NSS_3_135_RTM", Some(r"^NSS_([0-9_]+)_RTM$"), "3.135"),
+        ("release_1.2_beta", Some(r"^release_(.*)$"), "1.2_beta"),
         ("lz4-1.9.4", None, "1.9.4"),
         ("gtk4-4.12.0", None, "4.12.0"),
         ("py3_2.0", None, "2.0"),
