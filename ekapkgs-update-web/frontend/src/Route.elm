@@ -1,4 +1,4 @@
-module Route exposing (Route(..), apiUrl, fromUrl, parseQuery, samePage, withQuery)
+module Route exposing (Route(..), apiUrl, fromUrl, parseQuery, reviewHref, samePage, withQuery)
 
 {-| Client-side routes. They match the server's page routes
 (`ekapkgs-update-web/src/routes/mod.rs`), which all return the app shell.
@@ -19,6 +19,9 @@ type Route
     | Cves
     | Watch
     | Analytics
+    | Review
+      -- owner, repo, PR number
+    | ReviewPr String String Int
     | NotFound
 
 
@@ -40,6 +43,8 @@ parser =
         , P.map Cves (P.s "cves")
         , P.map Watch (P.s "watch")
         , P.map Analytics (P.s "analytics")
+        , P.map Review (P.s "review")
+        , P.map (\o r n -> ReviewPr (decode o) (decode r) n) (P.s "review" </> P.string </> P.string </> P.int)
         ]
 
 
@@ -83,6 +88,12 @@ apiUrl route rawQuery =
                 Analytics ->
                     Just "/api/analytics"
 
+                Review ->
+                    Just "/api/review"
+
+                ReviewPr owner repo number ->
+                    Just ("/api/review/pr/" ++ Url.percentEncode owner ++ "/" ++ Url.percentEncode repo ++ "/" ++ String.fromInt number)
+
                 NotFound ->
                     Nothing
     in
@@ -114,8 +125,18 @@ samePage a b =
         ( Session x, Session y ) ->
             x == y
 
+        ( ReviewPr o1 r1 n1, ReviewPr o2 r2 n2 ) ->
+            o1 == o2 && r1 == r2 && n1 == n2
+
         _ ->
             a == b
+
+
+{-| The review page of a PR.
+-}
+reviewHref : String -> String -> Int -> String
+reviewHref owner repo number =
+    "/review/" ++ Url.percentEncode owner ++ "/" ++ Url.percentEncode repo ++ "/" ++ String.fromInt number
 
 
 {-| Parse `a=1&b=x+y` (form encoding: `+` is a space).

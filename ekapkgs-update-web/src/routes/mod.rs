@@ -1,4 +1,5 @@
-//! HTTP routes. Every handler is read-only.
+//! HTTP routes. Every handler is read-only except the review portal's
+//! (`review`: GitHub login under `/auth`, actions under `/api/review`).
 //!
 //! The dashboard is an Elm single-page app: every page path returns the
 //! same HTML shell ([`assets::index_response`]) and the app fetches its data
@@ -13,6 +14,7 @@
 //! bodies) pass through unchanged.
 
 pub mod api;
+pub mod review;
 pub mod ws;
 
 #[cfg(test)]
@@ -23,7 +25,7 @@ use std::collections::HashMap;
 use axum::Router;
 use axum::http::StatusCode;
 use axum::response::Response;
-use axum::routing::get;
+use axum::routing::{get, post};
 use tower_http::compression::CompressionLayer;
 
 use crate::assets;
@@ -47,7 +49,7 @@ pub fn flag(params: &Params, key: &str) -> bool {
 }
 
 /// Client-side routes (see `frontend/src/Route.elm`).
-const PAGES: [&str; 9] = [
+const PAGES: [&str; 11] = [
     "/",
     "/packages",
     "/packages/:attr",
@@ -57,6 +59,8 @@ const PAGES: [&str; 9] = [
     "/cves",
     "/watch",
     "/analytics",
+    "/review",
+    "/review/:owner/:repo/:number",
 ];
 
 async fn page() -> Response {
@@ -81,6 +85,17 @@ pub fn router(state: AppState) -> Router {
         .route("/cves", get(api::cves))
         .route("/watch", get(api::watch))
         .route("/analytics", get(api::analytics))
+        .route("/me", get(review::me))
+        .route("/review", get(review::overview))
+        .route("/review/pr/:owner/:repo/:number", get(review::detail))
+        .route("/review/pr/:owner/:repo/:number/merge", post(review::merge))
+        .route(
+            "/review/pr/:owner/:repo/:number/review",
+            post(review::review),
+        )
+        .route("/review/pr/:owner/:repo/:number/close", post(review::close))
+        .route("/review/pr/:owner/:repo/:number/skip", post(review::skip))
+        .route("/review/queue/:id/cancel", post(review::cancel))
         .fallback(api::not_found);
 
     let mut router = Router::new();
@@ -89,6 +104,10 @@ pub fn router(state: AppState) -> Router {
     }
     router
         .nest("/api", api)
+        // GitHub login for the review portal
+        .route("/auth/login", get(review::login))
+        .route("/auth/callback", get(review::callback))
+        .route("/auth/logout", post(review::logout))
         // Live change notifications
         .route("/ws/live", get(ws::live))
         // Embedded assets

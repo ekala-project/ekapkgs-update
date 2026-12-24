@@ -23,6 +23,10 @@ axum = { version = "0.7", features = ["ws"] }
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["compression-gzip", "cors", "trace"] }
 
+# GitHub API (review portal)
+openssl = { version = "0.10.75", features = ["vendored"] }
+reqwest = { version = "0.12", features = ["json"] }
+
 # Utilities
 clap = { version = "4.5", features = ["derive"] }
 tracing = "0.1"

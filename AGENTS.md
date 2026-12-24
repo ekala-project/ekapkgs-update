@@ -7,7 +7,7 @@ ekapkgs-update automates Nix package updates: it discovers upstream releases (Gi
 **Workspace members:**
 
 - `ekapkgs-update/` — CLI tool (binary + library)
-- `ekapkgs-update-web/` — Axum JSON API + Elm single-page dashboard (read-only view of shared SQLite database)
+- `ekapkgs-update-web/` — Axum JSON API + Elm single-page dashboard (view of the shared SQLite database) with an optional review portal (GitHub login, PR review, merge queue)
 
 ## Rules
 
@@ -161,7 +161,7 @@ ekapkgs-update/                     # Main CLI crate
     migrate_tests.rs                # Integration tests with fixture files
     watch_tests.rs                  # Watch index/feed/dispatch integration tests (in-memory SQLite)
 
-ekapkgs-update-web/                 # Web dashboard crate (read-only JSON API + Elm SPA)
+ekapkgs-update-web/                 # Web dashboard crate (JSON API + Elm SPA; review portal)
   Cargo.toml
   build.rs                          # `elm make --optimize` frontend/ → OUT_DIR/elm.js (or copies $EKAPKGS_WEB_ELM_JS; stub if no elm)
   frontend/                         # Elm 0.19 application
@@ -174,17 +174,26 @@ ekapkgs-update-web/                 # Web dashboard crate (read-only JSON API + 
       View.elm                      #   Shared view helpers (chips, pager, bars, filters, logs)
       Ctx.elm, Msg.elm              #   View context and messages
       Page/                         #   One module per page (Data, decoder, view); Session/Item.elm shared row logic
+                                    #   Review.elm (/review list + queue), ReviewPr.elm (one PR: conversation/files/checks, actions), Review/Shared.elm
     tests/                          #   elm-explorations/test suites (*Test.elm expose `suite`); Table.elm = table-driven helper
     test-runner/                    #   run.sh (generates TestMain, elm make), TestRunner.elm (ports), driver.js (QuickJS)
   src/
-    main.rs                         # CLI options, Database::new, router + CORS/trace layers
+    main.rs                         # CLI options, Database::new, review portal config + queue worker, router + CORS/trace layers
     state.rs                        # AppState (wraps Database)
-    error.rs                        # AppError → JSON 404/500
+    error.rs                        # AppError → JSON 400/401/403/404/409/500/502
     params.rs                       # Query-parameter helpers (repo labels, pages, ratios)
-    assets.rs                       # App shell (index.html), embedded static files, ETag/Cache-Control
+    assets.rs                       # App shell (index.html, Content-Security-Policy), embedded static files, ETag/Cache-Control
+    review/                         # Review portal (see Review Portal below)
+      mod.rs                        #   Portal (config, sessions, caches, permission check), PrKey
+      session.rs, oauth.rs          #   In-memory sessions + cookies; GitHub App user authorization (login, token refresh)
+      github.rs                     #   Portal REST calls (PR, files, comments, reviews, checks, permission, merge, close); ApiError
+      diff.rs, checks.rs            #   Patch → numbered lines; check runs + statuses → overall state (pure)
+      order.rs                      #   Open proposals → review items, review order, attention (pure)
+      queue.rs                      #   Merge queue worker; decide()/after_refusal() (pure)
+      store.rs                      #   review_queue / review_actions / open proposals SQL
     queries/                        # Raw sqlx SELECTs with local row structs (analytics, failures, packages, sessions, stats, watch); live.rs = WS fingerprint
-    routes/                         # mod.rs (page paths → shell, /api, /ws, /static; gzip CompressionLayer), api.rs, ws.rs; tests.rs
-  static/                           # css/styles.css, js/app.js (WebSocket → Elm ports); compiled into the binary
+    routes/                         # mod.rs (page paths → shell, /api, /auth, /ws, /static; gzip CompressionLayer), api.rs, review.rs, ws.rs; tests.rs
+  static/                           # css/styles.css, js/app.js (WebSocket → Elm ports; <gh-html> sanitizer); compiled into the binary
 ```
 
 ## Architecture: The `run` Command Pipeline
@@ -448,6 +457,8 @@ Packages with `passthru.ekapkgs-update.platform-hashes` (a list of system string
 
 `[github_app]` in the config file (`client_id`, `private_key_file`, `webhook_secret_file`; overridable by `EKAPKGS_GITHUB_APP_CLIENT_ID` / `EKAPKGS_GITHUB_APP_KEY_FILE` / `EKAPKGS_GITHUB_WEBHOOK_SECRET_FILE`) is loaded by `main.rs` (`auth::configure`). Every GitHub credential goes through `github::auth`: `token_for(owner, repo)` (PRs, reviews, forks: installation token, else `$GITHUB_TOKEN`), `read_token()` (release lookups: `$GITHUB_TOKEN`, else any installation token) and `git_env(owner, repo)`. `git::create_and_push_branch` and the standalone PR path commit and push with `git::github_git_env`: the bot's identity (`<slug>[bot]`, `<id>+<slug>[bot]@users.noreply.github.com`) and a `GIT_CONFIG_*` credential helper reading the token from `$EKAPKGS_GIT_TOKEN` (never argv or URLs). Without an app it returns nothing and git's own config (the NixOS credential helper) applies. Do not read `GITHUB_TOKEN` directly in new code.
 
+The web dashboard's review portal (below) also uses the app: `[github_app] client_secret_file` (`EKAPKGS_GITHUB_APP_CLIENT_SECRET_FILE`, `auth::client_secret`) for user logins.
+
 `watch --webhook-listen <addr>` serves `POST /github/webhook` behind a TLS-terminating proxy. Deliveries (up to GitHub's 25 MB) are verified (`X-Hub-Signature-256`, constant time), deduplicated by `X-GitHub-Delivery` and by signature in `webhook_deliveries` (the id is not signed, so a replayed body under a new id is a duplicate; `20261124_webhook_signature.sql`; kept 7 days, with an `outcome`), matched to every watched repo with that `pr_config` owner/repo, and answered at once. A delivery that could not be acted on (database error, head watcher gone) is forgotten again and answered 500, so a manual redelivery is handled:
 
 - a push to the base branch, or a merged PR → the head watcher checks that repo now (forced sync, then re-index if `HEAD` moved);
@@ -456,6 +467,16 @@ Packages with `passthru.ekapkgs-update.platform-hashes` (a list of system string
 GitHub never redelivers on its own. The periodic head check catches up on missed pushes and merges, and the PR check (below) on missed closures. NixOS: `githubApp.{clientId,privateKeyFile,webhookSecretFile}` (secrets via `LoadCredential=`) and `watch.webhook.{enable,host,port}` (default `127.0.0.1:3041`). App permissions: Contents and Pull requests read & write; events: Push, Pull request.
 
 **PR check** (`commands/watch/prs.rs`, `--pr-check-interval` minutes, default 60, `0` = off; NixOS `watch.prCheckMinutes`): a background task (first round at startup, aborted on shutdown) asks GitHub (`GET /repos/{owner}/{repo}/pulls/{n}`, `github::get_pull_request_state`, `token_for`) about every PR still recorded as open (`Database::open_pr_numbers`: `pr_url` and `proposed_version` set; rows without `pr_number` are skipped) of each repo with a `pr_config`. Without it, a PR closed while no webhook was listening kept its version `AlreadyProposed` forever. `pr_action` (pure): closed unmerged → `record_pr_closed`, as the webhook; merged → sends the repo to the head watcher's trigger channel (announced once per PR per process; the re-index records the merge, the sweep never does); open → nothing. Requests are deduplicated by (owner, repo, number) (group PRs, repos sharing an upstream), capped at `MAX_REQUESTS_PER_ROUND` (200) per round with the never/least recently checked first (`pick_batch`), and a round stops at the first rate-limited answer (`HttpStatusError::is_rate_limited`). The GitHub call is a `PrFetcher` closure, so `sweep_once` is tested against in-memory SQLite.
+
+### Review Portal (`ekapkgs-update-web/src/review/`, `routes/review.rs`, `Page/Review*.elm`)
+
+The dashboard's Review tab: reviewers log in with GitHub, go through ekapkgs-update's open PRs one at a time and merge them through a queue. Enabled when `ekapkgs-update-web` has `--public-url` (`EKAPKGS_WEB_PUBLIC_URL`) and the GitHub App's client ID, private key and client secret (`--config-file`'s `[github_app]` or the `EKAPKGS_GITHUB_APP_*` variables); otherwise `/api/me` says `enabled: false`, the tab is hidden and `/api/review*` is 404. NixOS: `web.review.{enable,mergeMethod,mergeWaitHours}`, `web.publicUrl`, `githubApp.clientSecretFile`. The app's callback URL must be `<public url>/auth/callback`; it needs Checks and Commit statuses read in addition to Contents and Pull requests read & write.
+
+- **Login** (`oauth.rs`, `session.rs`): GitHub App user authorization (`/auth/login?next=` → GitHub → `/auth/callback`; `state` bound to the browser by a cookie; `safe_next` keeps the return path on the site). Sessions, holding the user token (refreshed when it expires), live **in memory only**: a restart logs everyone out. Cookie `ekapkgs_session`: HttpOnly, `SameSite=Lax`, `Secure` on https, 7 days.
+- **List** (`order.rs`, `GET /api/review`): `updates` rows with an open proposal, one item per `pr_url` (group PRs carry several packages). Order: undecided PRs, then ones needing attention (changes requested, merge failed, taken off the queue, for the *same* proposal: a decision records the PR's `attr=version` lines, `review_actions.proposal`, and a newer proposal makes it stale), then the reviewer's skipped PRs in skip order; within each, the most severe vulnerability fixed (`SecurityFix::fixed_by(current, proposed)`), highest CVSS, oldest `last_attempted`. PRs with a live or merged queue entry, or seen closed/merged on GitHub (`Portal::forget`), are left out until the database catches up.
+- **PR page** (`GET /api/review/pr/:owner/:repo/:number`): only PRs recorded in `updates` (so the app's token never serves other repos). GitHub data (PR with `body_html`, files with parsed diffs, comments, reviews, inline comments, check runs + statuses) is cached 60 s per PR; the packages (with their security fixes), queue entry, portal actions, list position/next and the reviewer's permission come from the database / a cached (5 min) collaborator-permission lookup as the app. GitHub HTML is rendered through `<gh-html>` (`app.js`: parsed inertly, allowlisted elements/attributes/URLs), and the shell sends a `Content-Security-Policy` without inline scripts.
+- **Actions** (`POST`, JSON bodies, same-origin `Origin`/`Sec-Fetch-Site`, write/maintain/admin on the repo): `merge` (re-reads the PR: open, not draft, head = the reviewed `head_sha`; posts APPROVE **as the reviewer** pinned to that commit, then queues), `review` (`REQUEST_CHANGES` / `COMMENT` as the reviewer), `close` (comment + close **as the app**, then `record_pr_closed` like a webhook closure, so the version backs off), `skip` (session only), `queue/:id/cancel`. Each is recorded in `review_actions`; the answer names the next PR.
+- **Queue** (`queue.rs`, `review_queue`, migration `20261222_review_portal.sql`): a worker in the web server looks at due entries one at a time, oldest first (woken on enqueue, backoff 15 s doubling to 5 min). `decide` (pure): merged → `merged`; closed, head moved, draft, conflict (`dirty`) or a failed check → `failed` (back in the list with the reason); pending checks / unknown mergeability → `waiting` until `--merge-wait-hours` (default 12) → `failed`; else merge as the app with `sha` pinned (`--merge-method`, default `merge`). A refused merge (`after_refusal`): 405 waits (branch protection), 409 fails, throttling/5xx/network retry until the wait is over. Entries left `merging` by a restart go back to `waiting`. The live fingerprint covers `review_queue`/`review_actions`. Merges reach `updates` through the watch daemon's head check / webhook as usual.
 
 ### Version Comparison (`vcs_sources/version_order.rs`, `vcs_sources/mod.rs`)
 
@@ -749,7 +770,7 @@ API integrations (via reqwest):
 - **Test seams** (no mocking frameworks): watch poll cycles take a `Poller`; `UpdaterServiceConfig.executor` (`#[cfg(test)]`, `JobExecutor`) runs jobs in place of the update workflow so a test can hold one in flight (`listener.rs` shutdown tests); group updates take their nix steps (commit order, member edit, verification) through the private `GroupSteps` trait (`NixSteps` in production), so `group_update.rs` tests drive branch-mode groups in a temp git repo against in-memory SQLite. `commit_order_follows_the_derivation_graph` runs the real `commit_order` (`nix-instantiate` + `nix-store --query --requisites`) on a small expression of bare `derivation`s in a temp dir (instantiated only, nothing built, no network); it prints a notice and passes when nix cannot instantiate and query the store there (no nix on `PATH`, or the build sandbox without a daemon).
 - **Integration tests**: `tests/migrate_tests.rs` with fixture files in `tests/migrate/`; `tests/watch_tests.rs` for the upstream index, version policy, dispatch guards and update-group storage/dispatch (in-memory SQLite).
 - **Failure categories**: `failure_category/tests.rs` is a table of sanitized log snippets (every category reachable, warnings, `Cannot build` vs legacy `builder for`, details, the dependency flag) plus the LLM window/validator; `database/failure_categories.rs` tests record-time classification and the versioned backfill. Never paste real build logs as fixtures: remote builds name the builder host (`ssh-ng://…`).
-- **Web crate tests**: `routes/tests.rs` drives every API endpoint, the app shell and static assets via `tower::ServiceExt::oneshot` against in-memory SQLite with the real migrations (a fixture covering every table, plus an empty database), including response compression. The Elm frontend has table-driven tests in `frontend/tests/` (Format, Route, Session/Item); run them with `nix develop --command ekapkgs-update-web/frontend/test-runner/run.sh` (elm + QuickJS, no node) or `nix build .#checks.x86_64-linux.web-frontend-tests`.
+- **Web crate tests**: the review portal's pure parts (ordering, queue decisions, diffs, checks, sessions, OAuth parsing) have unit tests; `routes/tests.rs` covers its auth gating, origin checks, list order and login/logout without GitHub (a `Portal` with an injected session). `routes/tests.rs` drives every API endpoint, the app shell and static assets via `tower::ServiceExt::oneshot` against in-memory SQLite with the real migrations (a fixture covering every table, plus an empty database), including response compression. The Elm frontend has table-driven tests in `frontend/tests/` (Format, Route, Session/Item); run them with `nix develop --command ekapkgs-update-web/frontend/test-runner/run.sh` (elm + QuickJS, no node) or `nix build .#checks.x86_64-linux.web-frontend-tests`.
 - **Web crate frontend**: `build.rs` compiles `frontend/` with `elm`, which the dev shell provides on x86_64-linux and aarch64-linux (`nix/overlay.nix` adds upstream's aarch64 binary, which ekapkgs lacks). `EKAPKGS_WEB_ELM_JS` can point at a prebuilt `elm.js` instead; a missing file there is an error. Without either, the build warns and embeds a stub `elm.js` (a "frontend not built" notice), so `cargo build/test --workspace` work without `elm`. An Elm compile error always fails the build. `EKAPKGS_WEB_REQUIRE_ELM=1` makes a missing `elm` fatal too. After changing `frontend/elm.json`, run `nix/web-frontend/update.sh`.
 - **Run**: `cargo test --workspace`; Elm: `ekapkgs-update-web/frontend/test-runner/run.sh` (`nix flake check` runs it in the sandbox)
 

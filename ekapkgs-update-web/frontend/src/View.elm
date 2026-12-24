@@ -2,12 +2,14 @@ module View exposing
     ( Bar
     , Chip
     , Seg
+    , avatar
     , badge
     , chip
     , chips
     , emptyState
     , filterActions
     , filters
+    , githubHtml
     , hbars
     , logEntry
     , packageLink
@@ -37,6 +39,7 @@ import Format
 import Html exposing (..)
 import Html.Attributes exposing (..)
 import Html.Events exposing (onInput, onSubmit)
+import Json.Encode as E
 import Msg exposing (Msg(..))
 import Route
 import Time
@@ -121,6 +124,54 @@ ver v =
 
         Nothing ->
             span [ class "muted" ] [ text Format.dash ]
+
+
+
+-- GITHUB CONTENT
+
+
+{-| HTML that GitHub rendered from Markdown (`body_html`), shown through the
+`<gh-html>` element of `static/js/app.js`, which sanitizes it (allowlisted
+elements and attributes, http(s) links only) before inserting it.
+-}
+githubHtml : String -> Html msg
+githubHtml html =
+    node "gh-html" [ class "markdown", property "html" (E.string html) ] []
+
+
+{-| A GitHub avatar (or an empty placeholder), `size` CSS pixels square.
+-}
+avatar : Int -> Maybe String -> Html msg
+avatar size url =
+    let
+        px =
+            String.fromInt size ++ "px"
+    in
+    case Format.safeUrl url of
+        Just u ->
+            img
+                [ class "avatar"
+                , src
+                    (u
+                        ++ (if String.contains "?" u then
+                                "&"
+
+                            else
+                                "?"
+                           )
+                        ++ "s="
+                        ++ String.fromInt (size * 2)
+                    )
+                , alt ""
+                , width size
+                , height size
+                , attribute "referrerpolicy" "no-referrer"
+                , attribute "loading" "lazy"
+                ]
+                []
+
+        Nothing ->
+            span [ class "avatar avatar-empty", style "width" px, style "height" px, attribute "aria-hidden" "true" ] []
 
 
 

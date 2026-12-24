@@ -1,7 +1,8 @@
 # ekapkgs-update-web
 
-A read-only web dashboard for the SQLite database that `ekapkgs-update run`
-and `ekapkgs-update watch` write to. It shows what is running, what each
+A web dashboard for the SQLite database that `ekapkgs-update run`
+and `ekapkgs-update watch` write to, with an optional review portal for
+merging ekapkgs-update's pull requests (see [Review portal](#review-portal)). It shows what is running, what each
 package's update state is, why things failed, how watch mode is doing, and
 trends over time. Pages update live while the CLI works.
 
@@ -15,7 +16,7 @@ trends over time. Pages update live while the CLI works.
   `elm.js` with uglify-js, and every response (assets and JSON) is
   gzip-compressed when the client accepts it
 
-The dashboard never writes update state while it runs. On startup,
+Apart from the review portal, the dashboard never writes update state while it runs. On startup,
 `Database::new` creates the database file if it is missing and applies the
 CLI's migrations, so the portal can start before the CLI has ever run. It
 then repairs state the SQL migrations cannot derive in databases upgraded
@@ -40,6 +41,10 @@ cargo run -p ekapkgs-update-web -- --database ~/.cache/ekapkgs-update/updates.db
 | `-p, --port` | `3000` | |
 | `--host` | `127.0.0.1` | |
 | `--cors` | off | Allow any origin (for API consumers on other domains) |
+| `--public-url` | (`EKAPKGS_WEB_PUBLIC_URL`) | The site's public URL; enables the review portal |
+| `--config-file` | CLI's default | Read `[github_app]` (client ID, key, client secret) |
+| `--merge-method` | `merge` | How the review queue merges: `merge`, `squash`, `rebase` |
+| `--merge-wait-hours` | `12` | How long a queued PR may wait for its checks |
 
 Logging is controlled by `RUST_LOG` (default
 `ekapkgs_update_web=info,tower_http=info`).
@@ -65,6 +70,31 @@ Every page route returns the same HTML shell, and the Elm app routes on the
 client from the path. Unknown paths return the shell with status 404, and the
 app shows its "not found" page. Unknown sessions and packages are 404s from
 the API, which the app shows the same way. Database errors are JSON 500s.
+
+## Review portal
+
+With `--public-url` and a GitHub App (`[github_app]` `client_id`,
+`private_key_file` and `client_secret_file`, or `EKAPKGS_GITHUB_APP_CLIENT_ID`,
+`EKAPKGS_GITHUB_APP_KEY_FILE`, `EKAPKGS_GITHUB_APP_CLIENT_SECRET_FILE`), a
+**Review** tab appears. Set the app's callback URL to
+`<public url>/auth/callback`; the app needs Contents and Pull requests read &
+write and Checks and Commit statuses read.
+
+| Route | What it shows |
+|---|---|
+| `/review` | ekapkgs-update's open PRs in review order (security fixes first, then the oldest; PRs needing attention and the ones you skipped last), filter `repo`, and the merge queue |
+| `/review/:owner/:repo/:number` | One PR like GitHub shows it: description and conversation, files changed (`?tab=files`), checks (`?tab=checks`); the packages it updates with their CVE fixes and failure history; the actions |
+
+Reviewers log in with GitHub; anyone with write access to the PR's
+repository can act. **Approve & merge** approves the PR as you and puts it in
+the merge queue, then shows the next PR. The queue (in this server) merges it
+as the app, at the commit you reviewed, once it is mergeable and its checks
+pass; if checks fail, the PR moves on, or it waits longer than
+`--merge-wait-hours`, it goes back to the list with the reason. **Skip**,
+**Comment**, **Request changes** (as you) and **Close** (as the app; the
+version backs off like a PR closed on GitHub) are also there.
+
+Sessions live in memory: restarting the server logs reviewers out.
 
 ## Live updates
 

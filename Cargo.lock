@@ -610,6 +610,8 @@ dependencies = [
  "ekapkgs-update",
  "http-body-util",
  "hyper",
+ "openssl",
+ "reqwest",
  "serde",
  "serde_json",
  "shellexpand",

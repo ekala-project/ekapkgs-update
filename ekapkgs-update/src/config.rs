@@ -217,7 +217,8 @@ pub struct NixConfig {
 ///
 /// Each value can be overridden by an environment variable
 /// (`EKAPKGS_GITHUB_APP_CLIENT_ID`, `EKAPKGS_GITHUB_APP_KEY_FILE`,
-/// `EKAPKGS_GITHUB_WEBHOOK_SECRET_FILE`), e.g. to point at systemd
+/// `EKAPKGS_GITHUB_WEBHOOK_SECRET_FILE`,
+/// `EKAPKGS_GITHUB_APP_CLIENT_SECRET_FILE`), e.g. to point at systemd
 /// credentials.
 #[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
@@ -229,6 +230,9 @@ pub struct GithubAppConfig {
     /// File holding the webhook secret set in the app's settings (needed
     /// for `watch --webhook-listen`).
     pub webhook_secret_file: Option<String>,
+    /// File holding a client secret generated in the app's settings (needed
+    /// by the web dashboard's review portal to log users in with GitHub).
+    pub client_secret_file: Option<String>,
 }
 
 /// GitHub settings.

@@ -98,14 +98,29 @@ static INDEX_HTML: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
+/// Content Security Policy of the app shell. Only the embedded scripts run
+/// (the review portal shows GitHub-rendered HTML, sanitized by `app.js`,
+/// on pages whose session can approve and merge); images may come from
+/// GitHub (avatars, attachments).
+pub const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; \
+    style-src 'self' 'unsafe-inline'; img-src 'self' https: data:; connect-src 'self' ws: wss:; \
+    object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+
 /// Respond with the app shell. Page routes use 200; unknown paths use 404
 /// (the frontend then shows its "not found" page).
 pub fn index_response(status: StatusCode) -> Response {
     let mut response = (status, Html(INDEX_HTML.as_str())).into_response();
+    let h = response.headers_mut();
     // The shell names versioned assets, so it must never be cached itself.
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(CONTENT_SECURITY_POLICY),
+    );
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("same-origin"),
+    );
     response
 }
 

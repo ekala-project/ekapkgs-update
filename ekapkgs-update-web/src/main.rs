@@ -1,9 +1,11 @@
-//! Read-only web dashboard for the ekapkgs-update SQLite database.
+//! Web dashboard for the ekapkgs-update SQLite database, with an optional
+//! review portal (`/review`) for merging ekapkgs-update's PRs.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::Parser;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::trace::TraceLayer;
@@ -13,10 +15,16 @@ mod assets;
 mod error;
 mod params;
 mod queries;
+mod review;
 mod routes;
 mod state;
 
+use review::oauth::OAuthApp;
+use review::{Portal, PortalConfig};
 use state::AppState;
+
+/// `--merge-method` values (GitHub's).
+const MERGE_METHODS: [&str; 3] = ["merge", "squash", "rebase"];
 
 #[derive(Parser, Debug)]
 #[command(name = "ekapkgs-update-web")]
@@ -37,6 +45,86 @@ struct Args {
     /// Enable CORS for public access
     #[arg(long)]
     cors: bool,
+
+    /// Config file for `[github_app]` (default: `$EKAPKGS_CONFIG_FILE`, else
+    /// `~/.config/ekapkgs-update/config.toml` when present). The
+    /// `EKAPKGS_GITHUB_APP_*` variables override it.
+    #[arg(long)]
+    config_file: Option<String>,
+
+    /// The site's public URL (`https://updates.example.org`; default:
+    /// `$EKAPKGS_WEB_PUBLIC_URL`). Enables the review portal together with
+    /// a GitHub App client ID, private key and client secret; the app's
+    /// callback URL must be `<url>/auth/callback`.
+    #[arg(long)]
+    public_url: Option<String>,
+
+    /// How the review portal's queue merges PRs: merge, squash or rebase.
+    #[arg(long, default_value = "merge")]
+    merge_method: String,
+
+    /// Hours a queued PR may wait for its checks before it is failed and
+    /// returned to the review list.
+    #[arg(long, default_value_t = 12)]
+    merge_wait_hours: u32,
+}
+
+/// The review portal's settings, when everything it needs is configured.
+fn portal_config(args: &Args) -> Result<Option<PortalConfig>> {
+    let config = ekapkgs_update::config::ConfigFile::load(args.config_file.as_deref())?;
+    let app = &config.github_app;
+    let client_id = ekapkgs_update::github::auth::client_id(app);
+    let client_secret = ekapkgs_update::github::auth::client_secret(app)?;
+    // Not clap's `env`: that feature, unified into the CLI crate, makes its
+    // (much larger) command overflow debug test threads' stacks.
+    let from_env = std::env::var("EKAPKGS_WEB_PUBLIC_URL")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    let Some(public_url) = args
+        .public_url
+        .as_deref()
+        .or(from_env.as_deref())
+        .map(str::trim)
+    else {
+        info!("Review portal disabled: no --public-url");
+        return Ok(None);
+    };
+    let (Some(client_id), Some(client_secret)) = (client_id, client_secret) else {
+        info!(
+            "Review portal disabled: it needs the GitHub App's client ID and client secret \
+             (github_app.client_id / client_secret_file)"
+        );
+        return Ok(None);
+    };
+    let url = reqwest::Url::parse(public_url)
+        .with_context(|| format!("--public-url {public_url} is not a URL"))?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        bail!("--public-url must be an http(s) URL, not {public_url}");
+    }
+    if !MERGE_METHODS.contains(&args.merge_method.as_str()) {
+        bail!(
+            "--merge-method must be one of {}, not {}",
+            MERGE_METHODS.join(", "),
+            args.merge_method
+        );
+    }
+    // Installation tokens (merging, reading PRs) need the app's key.
+    ekapkgs_update::github::auth::configure(app)?;
+    if ekapkgs_update::github::auth::app().is_none() {
+        info!("Review portal disabled: the GitHub App's private key is not configured");
+        return Ok(None);
+    }
+    let public_url = public_url.trim_end_matches('/').to_owned();
+    Ok(Some(PortalConfig {
+        oauth: OAuthApp {
+            client_id,
+            client_secret,
+            redirect_uri: format!("{public_url}/auth/callback"),
+        },
+        public_url,
+        merge_method: args.merge_method.clone(),
+        merge_wait: chrono::Duration::hours(i64::from(args.merge_wait_hours.max(1))),
+    }))
 }
 
 #[tokio::main]
@@ -63,7 +151,20 @@ async fn main() -> Result<()> {
         .await
         .context("Failed to connect to database")?;
 
-    let mut app = routes::router(AppState::new(db)).layer(TraceLayer::new_for_http());
+    let state = match portal_config(&args)? {
+        Some(config) => {
+            info!(
+                "Review portal enabled at {}/review (merging with {})",
+                config.public_url, config.merge_method
+            );
+            let portal = Arc::new(Portal::new(config));
+            tokio::spawn(review::queue::run(portal.clone(), db.clone()));
+            AppState::with_portal(db, portal)
+        },
+        None => AppState::new(db),
+    };
+
+    let mut app = routes::router(state).layer(TraceLayer::new_for_http());
 
     if args.cors {
         info!("CORS enabled for public access");

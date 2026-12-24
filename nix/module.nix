@@ -28,6 +28,48 @@ let
     ++ lib.optional (
       cfg.githubApp.webhookSecretFile != null
     ) "github-webhook-secret:${cfg.githubApp.webhookSecretFile}";
+
+  # The web portal's review tab logs users in with the app (client secret).
+  webCredentials =
+    lib.optional (cfg.githubApp.privateKeyFile != null) "github-app-key:${cfg.githubApp.privateKeyFile}"
+    ++ lib.optional (
+      cfg.githubApp.clientSecretFile != null
+    ) "github-app-client-secret:${cfg.githubApp.clientSecretFile}";
+
+  webStartScript = pkgs.writeShellScript "ekapkgs-update-web-start" ''
+    set -eu
+    ${lib.optionalString (cfg.githubApp.clientId != null) ''
+      export EKAPKGS_GITHUB_APP_CLIENT_ID=${lib.escapeShellArg cfg.githubApp.clientId}
+    ''}
+    ${lib.optionalString (cfg.githubApp.privateKeyFile != null) ''
+      export EKAPKGS_GITHUB_APP_KEY_FILE="$CREDENTIALS_DIRECTORY/github-app-key"
+    ''}
+    ${lib.optionalString (cfg.githubApp.clientSecretFile != null) ''
+      export EKAPKGS_GITHUB_APP_CLIENT_SECRET_FILE="$CREDENTIALS_DIRECTORY/github-app-client-secret"
+    ''}
+    exec ${
+      lib.escapeShellArgs (
+        [
+          "${cfg.web.package}/bin/ekapkgs-update-web"
+          "--database"
+          cfg.web.database
+          "--host"
+          cfg.web.host
+          "--port"
+          (toString cfg.web.port)
+        ]
+        ++ lib.optional cfg.web.cors "--cors"
+        ++ lib.optionals cfg.web.review.enable [
+          "--public-url"
+          cfg.web.publicUrl
+          "--merge-method"
+          cfg.web.review.mergeMethod
+          "--merge-wait-hours"
+          (toString cfg.web.review.mergeWaitHours)
+        ]
+      )
+    }
+  '';
   githubAppEnv = ''
     ${lib.optionalString (cfg.githubApp.clientId != null) ''
       export EKAPKGS_GITHUB_APP_CLIENT_ID=${lib.escapeShellArg cfg.githubApp.clientId}
@@ -491,6 +533,18 @@ in
           Loaded via systemd's `LoadCredential=`.
         '';
       };
+
+      clientSecretFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "/run/secrets/ekapkgs-update-github-client-secret";
+        description = ''
+          Path to a file containing a client secret generated in the GitHub
+          App's settings. Required with {option}`web.review.enable`: the
+          review portal logs reviewers in through the app. Loaded via
+          systemd's `LoadCredential=`.
+        '';
+      };
     };
 
     environmentFile = lib.mkOption {
@@ -663,8 +717,51 @@ in
         description = ''
           Path to the SQLite database. Defaults to the same database used by
           the main ekapkgs-update service (`settings.database` when set). The
-          web portal has read-only access.
+          web portal only reads it, except for the review portal's own
+          tables (merge queue, reviewer actions) and withdrawing the
+          proposals of PRs closed from the portal.
         '';
+      };
+
+      publicUrl = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "https://updates.example.org";
+        description = ''
+          The portal's public URL (behind the reverse proxy). Required with
+          {option}`web.review.enable`; the GitHub App's callback URL must be
+          `<publicUrl>/auth/callback`.
+        '';
+      };
+
+      review = {
+        enable = lib.mkEnableOption ''
+          the review portal (the Review tab): reviewers log in with GitHub,
+          go through ekapkgs-update's open PRs and approve them into a merge
+          queue, which merges them as the GitHub App once their checks pass.
+          Needs {option}`githubApp.clientId`, {option}`githubApp.privateKeyFile`,
+          {option}`githubApp.clientSecretFile` and {option}`web.publicUrl`.
+          The app needs Checks and Commit statuses read access in addition
+          to Contents and Pull requests read & write'';
+
+        mergeMethod = lib.mkOption {
+          type = lib.types.enum [
+            "merge"
+            "squash"
+            "rebase"
+          ];
+          default = "merge";
+          description = "How the merge queue merges PRs.";
+        };
+
+        mergeWaitHours = lib.mkOption {
+          type = lib.types.ints.positive;
+          default = 12;
+          description = ''
+            Hours a queued PR may wait for its checks (or for GitHub to
+            allow the merge) before it goes back to the review list.
+          '';
+        };
       };
 
       openFirewall = lib.mkOption {
@@ -919,6 +1016,21 @@ in
         '';
       }
       {
+        assertion =
+          cfg.web.review.enable
+          -> (
+            cfg.web.publicUrl != null
+            && cfg.githubApp.clientId != null
+            && cfg.githubApp.privateKeyFile != null
+            && cfg.githubApp.clientSecretFile != null
+          );
+        message = ''
+          services.ekapkgs-update.web.review.enable needs web.publicUrl and
+          githubApp.clientId, githubApp.privateKeyFile and
+          githubApp.clientSecretFile.
+        '';
+      }
+      {
         assertion = cfg.watch.webhook.enable -> cfg.githubApp.webhookSecretFile != null;
         message = ''
           services.ekapkgs-update.watch.webhook.enable needs
@@ -1047,18 +1159,8 @@ in
 
       serviceConfig = {
         Type = "simple";
-        ExecStart = lib.escapeShellArgs (
-          [
-            "${cfg.web.package}/bin/ekapkgs-update-web"
-            "--database"
-            cfg.web.database
-            "--host"
-            cfg.web.host
-            "--port"
-            (toString cfg.web.port)
-          ]
-          ++ lib.optional cfg.web.cors "--cors"
-        );
+        ExecStart = webStartScript;
+        LoadCredential = lib.mkIf cfg.web.review.enable webCredentials;
 
         Restart = "on-failure";
         RestartSec = "10s";
@@ -1066,7 +1168,7 @@ in
         User = cfg.web.user;
         Group = cfg.web.group;
 
-        # Hardening - web portal is read-only and doesn't need much access
+        # Hardening - the portal writes only its database and talks to GitHub
         NoNewPrivileges = true;
         ProtectSystem = "strict";
         ProtectHome = true;

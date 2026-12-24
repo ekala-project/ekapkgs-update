@@ -15,6 +15,7 @@ import Ctx exposing (Ctx)
 import Dict exposing (Dict)
 import Html exposing (..)
 import Html.Attributes exposing (..)
+import Html.Events exposing (onClick)
 import Http
 import Json.Decode as D
 import Msg exposing (LiveState, Msg(..))
@@ -24,6 +25,8 @@ import Page.Dashboard
 import Page.Failures
 import Page.Package
 import Page.Packages
+import Page.Review
+import Page.ReviewPr
 import Page.Session
 import Page.Sessions
 import Page.Watch
@@ -31,6 +34,7 @@ import Route exposing (Route)
 import Task
 import Time
 import Url exposing (Url)
+import View
 
 
 port liveStatus : (LiveState -> msg) -> Sub msg
@@ -69,6 +73,8 @@ type PageData
     | CvesData Page.Cves.Data
     | WatchData Page.Watch.Data
     | AnalyticsData Page.Analytics.Data
+    | ReviewData Page.Review.Data
+    | ReviewPrData Page.ReviewPr.Data
 
 
 type alias Model =
@@ -84,23 +90,40 @@ type alias Model =
     , loading : Bool
     , data : Maybe PageData
     , error : Maybe Api.Error
+
+    -- Review portal: who is logged in, the action in flight and its outcome.
+    , me : Api.Me
+    , pending : Maybe String
+    , flash : Maybe Ctx.Flash
     }
 
 
 init : Flags -> Url -> Nav.Key -> ( Model, Cmd Msg )
 init flags url key =
-    fetch
-        { key = key
-        , url = url
-        , route = Route.fromUrl url
-        , now = Time.millisToPosix flags.now
-        , live = { state = "connecting", label = "connecting" }
-        , drafts = Dict.empty
-        , seq = 0
-        , loading = False
-        , data = Nothing
-        , error = Nothing
-        }
+    let
+        ( model, cmd ) =
+            fetch
+                { key = key
+                , url = url
+                , route = Route.fromUrl url
+                , now = Time.millisToPosix flags.now
+                , live = { state = "connecting", label = "connecting" }
+                , drafts = Dict.empty
+                , seq = 0
+                , loading = False
+                , data = Nothing
+                , error = Nothing
+                , me = { enabled = False, user = Nothing }
+                , pending = Nothing
+                , flash = Nothing
+                }
+    in
+    ( model, Cmd.batch [ cmd, getMe ] )
+
+
+getMe : Cmd Msg
+getMe =
+    Http.get { url = "/api/me", expect = Api.expectValue GotMe }
 
 
 fetch : Model -> ( Model, Cmd Msg )
@@ -149,6 +172,12 @@ decoderFor route =
         Route.Analytics ->
             D.map AnalyticsData Page.Analytics.decoder
 
+        Route.Review ->
+            D.map ReviewData Page.Review.decoder
+
+        Route.ReviewPr _ _ _ ->
+            D.map ReviewPrData Page.ReviewPr.decoder
+
         Route.NotFound ->
             D.fail "no data for this page"
 
@@ -179,28 +208,95 @@ update msg model =
                 same =
                     Route.samePage route model.route
 
-                ( next, cmd ) =
-                    fetch
-                        { model
-                            | url = url
-                            , route = route
-                            , drafts = Dict.empty
-                            , data =
-                                if same then
-                                    model.data
+                flash =
+                    model.flash
+                        |> Maybe.andThen
+                            (\f ->
+                                if f.path == url.path then
+                                    Just f
 
                                 else
                                     Nothing
-                            , error = Nothing
-                        }
+                            )
             in
-            ( next
-            , if same then
-                cmd
+            case ( route, same ) of
+                ( Route.ReviewPr _ _ _, True ) ->
+                    -- Another tab of the same PR: no reload, keep drafts.
+                    ( { model | url = url, route = route, flash = flash }, Cmd.none )
 
-              else
-                Cmd.batch [ cmd, Task.perform (\_ -> NoOp) (Browser.Dom.setViewport 0 0) ]
-            )
+                _ ->
+                    urlChanged url route same { model | flash = flash }
+
+        GotMe result ->
+            case Result.andThen (D.decodeValue Api.me >> Result.mapError (\e -> Api.Failed (D.errorToString e))) result of
+                Ok me ->
+                    ( { model | me = me }, Cmd.none )
+
+                Err _ ->
+                    ( model, Cmd.none )
+
+        Post req ->
+            if model.pending /= Nothing then
+                ( model, Cmd.none )
+
+            else
+                ( { model | pending = Just req.label, flash = Nothing }
+                , Http.post
+                    { url = req.path
+                    , body = Http.jsonBody req.body
+                    , expect = Api.expectValue (Posted req)
+                    }
+                )
+
+        Posted req result ->
+            let
+                done =
+                    { model | pending = Nothing }
+            in
+            case Result.andThen (D.decodeValue postedDecoder >> Result.mapError (\e -> Api.Failed (D.errorToString e))) result of
+                Ok ( message, next ) ->
+                    let
+                        target =
+                            if req.stay then
+                                model.url.path
+
+                            else
+                                case next of
+                                    Just ( owner, repo, number ) ->
+                                        Route.reviewHref owner repo number
+
+                                    Nothing ->
+                                        "/review"
+
+                        flashed =
+                            { done
+                                | flash = Just { tone = "good", message = message, path = target }
+                                , drafts = Dict.remove "confirm" (Dict.remove "review-body" done.drafts)
+                            }
+                    in
+                    if req.stay then
+                        fetch flashed
+
+                    else
+                        ( flashed, Nav.pushUrl model.key target )
+
+                Err err ->
+                    let
+                        ( message, me ) =
+                            case err of
+                                Api.Unauthorized m ->
+                                    ( m, { enabled = model.me.enabled, user = Nothing } )
+
+                                Api.NotFound m ->
+                                    ( m, model.me )
+
+                                Api.Failed m ->
+                                    ( m, model.me )
+                    in
+                    fetch { done | me = me, flash = Just { tone = "critical", message = message, path = model.url.path } }
+
+        DismissFlash ->
+            ( { model | flash = Nothing }, Cmd.none )
 
         GotData seq result ->
             if seq /= model.seq then
@@ -249,6 +345,50 @@ update msg model =
             ( model, Cmd.none )
 
 
+urlChanged : Url -> Route -> Bool -> Model -> ( Model, Cmd Msg )
+urlChanged url route same model =
+    let
+        ( next, cmd ) =
+            fetch
+                { model
+                    | url = url
+                    , route = route
+                    , drafts = Dict.empty
+                    , data =
+                        if same then
+                            model.data
+
+                        else
+                            Nothing
+                    , error = Nothing
+                }
+    in
+    ( next
+    , if same then
+        cmd
+
+      else
+        Cmd.batch [ cmd, Task.perform (\_ -> NoOp) (Browser.Dom.setViewport 0 0) ]
+    )
+
+
+{-| A review action's answer: what happened, and the PR to review next.
+-}
+postedDecoder : D.Decoder ( String, Maybe ( String, String, Int ) )
+postedDecoder =
+    D.map2 Tuple.pair
+        (D.field "message" D.string)
+        (D.field "next"
+            (D.nullable
+                (D.map3 (\o r n -> ( o, r, n ))
+                    (D.field "owner" D.string)
+                    (D.field "repo" D.string)
+                    (D.field "number" D.int)
+                )
+            )
+        )
+
+
 decodeValue : Route -> D.Value -> Result Api.Error PageData
 decodeValue route value =
     D.decodeValue (decoderFor route) value
@@ -257,7 +397,7 @@ decodeValue route value =
 
 isAppPath : String -> Bool
 isAppPath path =
-    not (String.startsWith "/api/" path || String.startsWith "/static/" path || String.startsWith "/ws/" path)
+    not (String.startsWith "/api/" path || String.startsWith "/static/" path || String.startsWith "/ws/" path || String.startsWith "/auth/" path)
 
 
 context : Model -> Ctx
@@ -266,6 +406,8 @@ context model =
     , path = model.url.path
     , query = Route.parseQuery model.url.query
     , drafts = model.drafts
+    , me = model.me
+    , pending = model.pending
     }
 
 
@@ -313,6 +455,12 @@ view model =
                         , ( "/watch", "Watch", Route.Watch )
                         , ( "/analytics", "Analytics", Route.Analytics )
                         ]
+                        ++ (if model.me.enabled then
+                                [ navLink model.route ( "/review", "Review", Route.Review ) ]
+
+                            else
+                                []
+                           )
                     )
                 , span
                     [ id "live-status"
@@ -324,11 +472,12 @@ view model =
                     [ span [ class "dot", attribute "aria-hidden" "true" ] []
                     , span [ class "live-label" ] [ text model.live.label ]
                     ]
+                , viewUser model
                 ]
             ]
-        , main_ [ id "main", class "page", attribute "aria-busy" (boolAttr model.loading) ] page.body
+        , main_ [ id "main", class "page", attribute "aria-busy" (boolAttr model.loading) ] (viewFlash model ++ page.body)
         , footer [ class "site-footer" ]
-            [ p [] [ text "Read-only view of the ekapkgs-update database. Times are relative; hover one for the exact UTC time." ] ]
+            [ p [] [ text "A view of the ekapkgs-update database; only the Review tab acts on GitHub, for logged-in reviewers. Times are relative; hover one for the exact UTC time." ] ]
         ]
     }
 
@@ -351,6 +500,9 @@ navLink current ( path, label, route ) =
                     True
 
                 ( Route.Session _, Route.Sessions ) ->
+                    True
+
+                ( Route.ReviewPr _ _ _, Route.Review ) ->
                     True
 
                 _ ->
@@ -380,6 +532,9 @@ viewPage model =
 
         ( _, _, Just (Api.NotFound message) ) ->
             errorPage 404 "Not found" message
+
+        ( _, _, Just (Api.Unauthorized message) ) ->
+            loginPage model message
 
         ( _, Nothing, Just (Api.Failed message) ) ->
             errorPage 500 "Something went wrong" message
@@ -435,6 +590,12 @@ viewData ctx data =
         AnalyticsData d ->
             Page.Analytics.view ctx d
 
+        ReviewData d ->
+            Page.Review.view ctx d
+
+        ReviewPrData d ->
+            Page.ReviewPr.view ctx d
+
 
 errorPage : Int -> String -> String -> Ctx.Page
 errorPage code heading message =
@@ -445,6 +606,78 @@ errorPage code heading message =
             , h1 [] [ text heading ]
             , p [] [ text message ]
             , p [] [ a [ class "button", href "/" ] [ text "Back to the dashboard" ] ]
+            ]
+        ]
+    }
+
+
+
+-- REVIEW PORTAL
+
+
+loginHref : Model -> String
+loginHref model =
+    let
+        here =
+            model.url.path
+                ++ (case model.url.query of
+                        Just q ->
+                            "?" ++ q
+
+                        Nothing ->
+                            ""
+                   )
+    in
+    Route.withQuery "/auth/login" (Dict.singleton "next" here)
+
+
+{-| The logged-in reviewer (with a logout button), or a login link.
+-}
+viewUser : Model -> Html Msg
+viewUser model =
+    if not model.me.enabled then
+        text ""
+
+    else
+        case model.me.user of
+            Just u ->
+                Html.form [ class "user-menu", method "post", action "/auth/logout" ]
+                    [ View.avatar 22 u.avatarUrl
+                    , span [ class "user-login", title (Maybe.withDefault u.login u.name) ] [ text u.login ]
+                    , button [ class "link-button", type_ "submit" ] [ text "Log out" ]
+                    ]
+
+            Nothing ->
+                a [ class "user-menu", href (loginHref model) ] [ text "Log in with GitHub" ]
+
+
+viewFlash : Model -> List (Html Msg)
+viewFlash model =
+    case model.flash of
+        Just f ->
+            if f.path == model.url.path then
+                [ div [ class ("notice flash tone-" ++ f.tone), attribute "role" "status" ]
+                    [ span [] [ text f.message ]
+                    , button [ class "link-button", type_ "button", onClick DismissFlash, attribute "aria-label" "Dismiss" ] [ text "×" ]
+                    ]
+                ]
+
+            else
+                []
+
+        Nothing ->
+            []
+
+
+loginPage : Model -> String -> Ctx.Page
+loginPage model message =
+    { title = "Log in"
+    , body =
+        [ section [ class "error-page" ]
+            [ h1 [] [ text "Log in to review" ]
+            , p [] [ text message ]
+            , p [ class "muted" ] [ text "Reviewers with write access to a repository can approve, merge, comment on and close ekapkgs-update's pull requests here." ]
+            , p [] [ a [ class "button primary", href (loginHref model) ] [ text "Log in with GitHub" ] ]
             ]
         ]
     }

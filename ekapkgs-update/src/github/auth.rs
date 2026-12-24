@@ -19,7 +19,7 @@ static APP: OnceLock<GithubApp> = OnceLock::new();
 /// Load the GitHub App from the config (with environment overrides), if one
 /// is configured. Call once at startup.
 pub fn configure(config: &GithubAppConfig) -> anyhow::Result<()> {
-    let client_id = env_or("EKAPKGS_GITHUB_APP_CLIENT_ID", config.client_id.as_deref());
+    let client_id = client_id(config);
     let key_file = env_or(
         "EKAPKGS_GITHUB_APP_KEY_FILE",
         config.private_key_file.as_deref(),
@@ -45,20 +45,44 @@ pub fn configure(config: &GithubAppConfig) -> anyhow::Result<()> {
 /// `$EKAPKGS_GITHUB_WEBHOOK_SECRET_FILE`), trimmed of surrounding
 /// whitespace. `None` when not configured.
 pub fn webhook_secret(config: &GithubAppConfig) -> anyhow::Result<Option<Vec<u8>>> {
-    let Some(file) = env_or(
+    Ok(read_secret(
         "EKAPKGS_GITHUB_WEBHOOK_SECRET_FILE",
         config.webhook_secret_file.as_deref(),
-    ) else {
+        "GitHub webhook secret",
+    )?
+    .map(String::into_bytes))
+}
+
+/// The app's client ID (`github_app.client_id` or
+/// `$EKAPKGS_GITHUB_APP_CLIENT_ID`), as configured.
+pub fn client_id(config: &GithubAppConfig) -> Option<String> {
+    env_or("EKAPKGS_GITHUB_APP_CLIENT_ID", config.client_id.as_deref())
+}
+
+/// The app's client secret, for logging users in (from
+/// `github_app.client_secret_file` or `$EKAPKGS_GITHUB_APP_CLIENT_SECRET_FILE`),
+/// trimmed. `None` when not configured.
+#[allow(dead_code)] // used by ekapkgs-update-web (review portal), not the CLI
+pub fn client_secret(config: &GithubAppConfig) -> anyhow::Result<Option<String>> {
+    read_secret(
+        "EKAPKGS_GITHUB_APP_CLIENT_SECRET_FILE",
+        config.client_secret_file.as_deref(),
+        "GitHub App client secret",
+    )
+}
+
+/// The trimmed contents of the secret file named by `var`, else `fallback`.
+fn read_secret(var: &str, fallback: Option<&str>, what: &str) -> anyhow::Result<Option<String>> {
+    let Some(file) = env_or(var, fallback) else {
         return Ok(None);
     };
     let file = shellexpand::tilde(&file).to_string();
-    let secret = std::fs::read_to_string(&file)
-        .with_context(|| format!("read GitHub webhook secret {file}"))?;
+    let secret = std::fs::read_to_string(&file).with_context(|| format!("read {what} {file}"))?;
     let secret = secret.trim();
     if secret.is_empty() {
-        anyhow::bail!("GitHub webhook secret {file} is empty");
+        anyhow::bail!("{what} {file} is empty");
     }
-    Ok(Some(secret.as_bytes().to_vec()))
+    Ok(Some(secret.to_owned()))
 }
 
 fn env_or(var: &str, fallback: Option<&str>) -> Option<String> {

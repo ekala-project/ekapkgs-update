@@ -10,6 +10,7 @@ module Api exposing
     , IndexEntry
     , LabelCount
     , Log
+    , Me
     , Outcomes
     , Package
     , PackagePhase
@@ -21,6 +22,7 @@ module Api exposing
     , Source
     , SourceTypeCount
     , StatusCounts
+    , User
     , activity
     , andMap
     , attemptOutcome
@@ -33,6 +35,7 @@ module Api exposing
     , indexEntry
     , labelCount
     , log
+    , me
     , nullable
     , outcomes
     , package
@@ -46,6 +49,7 @@ module Api exposing
     , source
     , sourceTypeCount
     , statusCounts
+    , user
     )
 
 {-| Row types served by the JSON API (`ekapkgs-update-web/src/queries/`)
@@ -61,10 +65,12 @@ import Json.Decode as D exposing (Decoder)
 -- REQUESTS
 
 
-{-| Why a request produced no data.
+{-| Why a request produced no data. `Unauthorized`: the review portal
+needs a GitHub login (401).
 -}
 type Error
     = NotFound String
+    | Unauthorized String
     | Failed String
 
 
@@ -88,6 +94,9 @@ expectValue toMsg =
                     in
                     if meta.statusCode == 404 then
                         Err (NotFound message)
+
+                    else if meta.statusCode == 401 then
+                        Err (Unauthorized message)
 
                     else
                         Err (Failed message)
@@ -815,3 +824,39 @@ failingPackage =
         |> str "last_failure"
         |> mint "consecutive"
         |> mstr "last_error_type"
+
+
+
+-- REVIEW PORTAL
+
+
+{-| A logged-in reviewer (`GET /api/me`).
+-}
+type alias User =
+    { login : String
+    , name : Maybe String
+    , avatarUrl : Maybe String
+    }
+
+
+{-| Whether the review portal is enabled, and who is logged in.
+-}
+type alias Me =
+    { enabled : Bool
+    , user : Maybe User
+    }
+
+
+user : Decoder User
+user =
+    D.succeed User
+        |> str "login"
+        |> nullable "name" D.string
+        |> nullable "avatar_url" D.string
+
+
+me : Decoder Me
+me =
+    D.succeed Me
+        |> bool "enabled"
+        |> nullable "user" user

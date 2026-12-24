@@ -16,7 +16,9 @@ const FINGERPRINT_SQL: &str = "SELECT \
         || ':' || COALESCE(MAX(updated_at), '') \
         FROM update_sessions WHERE status = 'running'), '') || '|' || \
     COALESCE((SELECT MAX(started_at) FROM update_sessions), '') || '|' || \
-    COALESCE((SELECT MAX(updated_at) FROM watched_repos), '')";
+    COALESCE((SELECT MAX(updated_at) FROM watched_repos), '') || '|' || \
+    COALESCE((SELECT MAX(updated_at) FROM review_queue), '') || '|' || \
+    COALESCE((SELECT MAX(id) FROM review_actions), 0)";
 
 /// A string that changes whenever something the live panels show changes.
 pub async fn fingerprint(pool: &SqlitePool) -> sqlx::Result<String> {

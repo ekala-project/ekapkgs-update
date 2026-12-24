@@ -39,6 +39,12 @@ suite =
             , ( "/cves?severity=critical", Just Cves )
             , ( "/watch", Just Watch )
             , ( "/analytics", Just Analytics )
+            , ( "/review", Just Review )
+            , ( "/review?repo=extra", Just Review )
+            , ( "/review/ekala-project/corepkgs/42", Just (ReviewPr "ekala-project" "corepkgs" 42) )
+            , ( "/review/o/r/42?tab=files", Just (ReviewPr "o" "r" 42) )
+            , ( "/review/o/r/x", Just NotFound )
+            , ( "/review/o/r", Just NotFound )
             , ( "/nope", Just NotFound )
             , ( "/packages/a/b", Just NotFound )
             , ( "/sessions/a/b", Just NotFound )
@@ -62,6 +68,8 @@ suite =
             , ( ( Cves, Just "severity=all&repo=extra" ), Just "/api/cves?severity=all&repo=extra" )
             , ( ( Watch, Nothing ), Just "/api/watch" )
             , ( ( Analytics, Just "days=30" ), Just "/api/analytics?days=30" )
+            , ( ( Review, Just "repo=extra" ), Just "/api/review?repo=extra" )
+            , ( ( ReviewPr "o" "r" 7, Just "tab=files" ), Just "/api/review/pr/o/r/7?tab=files" )
             , ( ( NotFound, Nothing ), Nothing )
             , ( ( NotFound, Just "q=x" ), Nothing )
             ]
@@ -78,6 +86,9 @@ suite =
             , ( ( Session "x", Session "x" ), True )
             , ( ( Session "x", Session "y" ), False )
             , ( ( Package "x", Session "x" ), False )
+            , ( ( ReviewPr "o" "r" 1, ReviewPr "o" "r" 1 ), True )
+            , ( ( ReviewPr "o" "r" 1, ReviewPr "o" "r" 2 ), False )
+            , ( ( Review, ReviewPr "o" "r" 1 ), False )
             , ( ( NotFound, NotFound ), True )
             ]
         , cases "parseQuery"

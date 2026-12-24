@@ -346,11 +346,18 @@ async fn page_routes_serve_the_app_shell() {
         "/cves?severity=all",
         "/watch",
         "/analytics?range=7d",
+        "/review",
+        "/review/example/pkgs/42",
     ] {
         let reply = get(&app, uri).await;
         assert_eq!(reply.status, StatusCode::OK, "{uri}");
         assert!(reply.content_type().starts_with("text/html"), "{uri}");
         assert_eq!(reply.headers[header::CACHE_CONTROL], "no-cache", "{uri}");
+        assert_eq!(
+            reply.headers[header::CONTENT_SECURITY_POLICY],
+            crate::assets::CONTENT_SECURITY_POLICY,
+            "{uri}"
+        );
         assert!(reply.body.contains("/static/js/elm.js?v="), "{uri}");
         assert!(reply.body.contains("/static/js/app.js?v="), "{uri}");
         assert!(reply.body.contains("/static/css/styles.css?v="), "{uri}");
@@ -1225,4 +1232,477 @@ async fn websocket_route_requires_upgrade() {
     let app = empty_app().await;
     let reply = get(&app, "/ws/live").await;
     assert!(reply.status.is_client_error(), "{}", reply.status);
+}
+
+// ── Review portal ───────────────────────────────────────────────────────
+
+const PUBLIC_URL: &str = "https://updates.example.org";
+
+fn test_portal() -> std::sync::Arc<crate::review::Portal> {
+    std::sync::Arc::new(crate::review::Portal::new(crate::review::PortalConfig {
+        public_url: PUBLIC_URL.to_owned(),
+        oauth: crate::review::oauth::OAuthApp {
+            client_id: "Iv1.test".to_owned(),
+            client_secret: "secret".to_owned(),
+            redirect_uri: format!("{PUBLIC_URL}/auth/callback"),
+        },
+        merge_method: "merge".to_owned(),
+        merge_wait: Duration::hours(12),
+    }))
+}
+
+/// An app with the review portal and a logged-in reviewer: the router, the
+/// portal, the pool and the reviewer's `Cookie` header value.
+async fn portal_app() -> (
+    Router,
+    std::sync::Arc<crate::review::Portal>,
+    SqlitePool,
+    String,
+) {
+    use crate::review::session::{Session, UserToken};
+    let portal = test_portal();
+    let token = UserToken {
+        access: "ghu_test".to_owned(),
+        expires_at: None,
+        refresh: None,
+        refresh_expires_at: None,
+    };
+    let id = portal
+        .sessions
+        .create(Session::new(
+            "alice".to_owned(),
+            Some("Alice".to_owned()),
+            None,
+            token,
+            Utc::now(),
+        ))
+        .unwrap();
+    let pool = seeded_pool().await;
+    let app = routes::router(AppState::with_portal(
+        ekapkgs_update::database::Database::from(pool.clone()),
+        portal.clone(),
+    ));
+    (app, portal, pool, format!("ekapkgs_session={id}"))
+}
+
+fn request(
+    method: &str,
+    uri: &str,
+    cookie: Option<&str>,
+    origin: Option<&str>,
+    json_body: Option<&str>,
+) -> Request<Body> {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(cookie) = cookie {
+        builder = builder.header(header::COOKIE, cookie);
+    }
+    if let Some(origin) = origin {
+        builder = builder.header(header::ORIGIN, origin);
+    }
+    match json_body {
+        Some(body) => builder
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_owned()))
+            .unwrap(),
+        None => builder.body(Body::empty()).unwrap(),
+    }
+}
+
+fn pr_numbers(value: &Value) -> Vec<i64> {
+    value["prs"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no prs: {value}"))
+        .iter()
+        .map(|p| p["number"].as_i64().unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn review_portal_is_off_without_configuration() {
+    let app = seeded_app().await;
+    assert_eq!(
+        api(&app, "/api/me").await,
+        json!({ "enabled": false, "user": null })
+    );
+
+    let reply = get(&app, "/api/review").await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    assert!(
+        reply.json()["error"]
+            .as_str()
+            .unwrap()
+            .contains("not enabled")
+    );
+
+    let reply = send(
+        &app,
+        request(
+            "POST",
+            "/api/review/pr/example/pkgs/42/merge",
+            None,
+            Some(PUBLIC_URL),
+            Some(r#"{"head_sha":"abc"}"#),
+        ),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+
+    let reply = get(&app, "/auth/login").await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    assert!(reply.content_type().starts_with("text/html"));
+}
+
+#[tokio::test]
+async fn review_api_needs_a_login() {
+    let (app, _, _, cookie) = portal_app().await;
+    assert_eq!(
+        api(&app, "/api/me").await,
+        json!({ "enabled": true, "user": null })
+    );
+
+    let me = send(&app, request("GET", "/api/me", Some(&cookie), None, None))
+        .await
+        .json();
+    assert_eq!(me["user"]["login"], "alice");
+    assert_eq!(me["user"]["name"], "Alice");
+
+    for cookie in [None, Some("ekapkgs_session=unknown")] {
+        for uri in ["/api/review", "/api/review/pr/example/pkgs/42"] {
+            let reply = send(&app, request("GET", uri, cookie, None, None)).await;
+            assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{uri} {cookie:?}");
+            assert_eq!(reply.json()["status"], 401);
+        }
+    }
+}
+
+#[tokio::test]
+async fn review_list_puts_security_fixes_first() {
+    let (app, _, _, cookie) = portal_app().await;
+    let list = send(
+        &app,
+        request("GET", "/api/review", Some(&cookie), None, None),
+    )
+    .await
+    .json();
+    // ripgrep's update fixes a critical CVE; requests' 2.31.1 fixes nothing
+    // the scan knows of (its CVE is fixed in 2.32.0). curl's PR is merged.
+    assert_eq!(pr_numbers(&list), [42, 41]);
+    assert_eq!(list["total"], 2);
+    let first = &list["prs"][0];
+    assert_eq!(first["owner"], "example");
+    assert_eq!(first["repo"], "pkgs");
+    assert_eq!(first["title"], "ripgrep: 14.0.0 -> 14.1.0");
+    assert_eq!(first["severity"], "critical");
+    assert_eq!(first["fixes"], 2);
+    assert_eq!(first["max_score"], 9.8);
+    assert_eq!(first["packages"][0]["attr_path"], "ripgrep");
+    assert!(list["prs"][1]["severity"].is_null());
+    assert_eq!(list["repos"], json!([""]));
+    assert_eq!(list["merge_method"], "merge");
+    assert_eq!(list["queue"], json!([]));
+
+    let extra = send(
+        &app,
+        request("GET", "/api/review?repo=extra", Some(&cookie), None, None),
+    )
+    .await
+    .json();
+    assert_eq!(pr_numbers(&extra), Vec::<i64>::new());
+
+    // A PR the tool did not open is not served (no GitHub request is made).
+    let reply = send(
+        &app,
+        request(
+            "GET",
+            "/api/review/pr/example/pkgs/999",
+            Some(&cookie),
+            None,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    let reply = send(
+        &app,
+        request(
+            "GET",
+            "/api/review/pr/ex..ample/pkgs/42",
+            Some(&cookie),
+            None,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn queued_and_failed_merges_in_the_list() {
+    use crate::review::store;
+    let (app, portal, pool, cookie) = portal_app().await;
+    let fingerprint = crate::queries::live::fingerprint(&pool).await.unwrap();
+
+    let ripgrep = crate::review::PrKey::new("example", "pkgs", 42);
+    let id = store::enqueue(
+        &pool,
+        &store::NewEntry {
+            repo_name: "",
+            key: &ripgrep,
+            title: "ripgrep: 14.0.0 -> 14.1.0",
+            head_sha: "abc",
+            requested_by: "alice",
+            next_check_at: Utc::now(),
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_ne!(
+        crate::queries::live::fingerprint(&pool).await.unwrap(),
+        fingerprint,
+        "queue changes reach live clients"
+    );
+    let list = send(
+        &app,
+        request("GET", "/api/review", Some(&cookie), None, None),
+    )
+    .await
+    .json();
+    assert_eq!(pr_numbers(&list), [41], "queued PRs leave the list");
+    assert_eq!(list["queue"][0]["pr_number"], 42);
+    assert_eq!(list["queue"][0]["status"], "queued");
+
+    // The merge failed: the PR is back, after the undecided ones.
+    store::record_action(
+        &pool,
+        &store::NewAction {
+            repo_name: "",
+            key: &ripgrep,
+            head_sha: Some("abc"),
+            proposal: "ripgrep=14.1.0",
+            login: "alice",
+            action: "merge",
+            body: None,
+        },
+    )
+    .await
+    .unwrap();
+    store::transition(
+        &pool,
+        id,
+        &store::Transition {
+            status: "failed",
+            detail: Some("checks failed: build"),
+            next_check_at: None,
+            merge_sha: None,
+        },
+    )
+    .await
+    .unwrap();
+    let list = send(
+        &app,
+        request("GET", "/api/review", Some(&cookie), None, None),
+    )
+    .await
+    .json();
+    assert_eq!(pr_numbers(&list), [41, 42]);
+    assert_eq!(list["prs"][1]["attention"]["kind"], "merge_failed");
+    assert_eq!(
+        list["prs"][1]["attention"]["detail"],
+        "checks failed: build"
+    );
+
+    // PRs seen closed on GitHub are left out until the database catches up.
+    portal.forget(&ripgrep);
+    let list = send(
+        &app,
+        request("GET", "/api/review", Some(&cookie), None, None),
+    )
+    .await
+    .json();
+    assert_eq!(pr_numbers(&list), [41]);
+
+    // Cancelling needs an entry that exists.
+    let reply = send(
+        &app,
+        request(
+            "POST",
+            "/api/review/queue/9999/cancel",
+            Some(&cookie),
+            Some(PUBLIC_URL),
+            Some("{}"),
+        ),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn review_actions_must_come_from_the_site() {
+    let (app, _, _, cookie) = portal_app().await;
+    let skip = "/api/review/pr/example/pkgs/42/skip";
+
+    let reply = send(
+        &app,
+        request(
+            "POST",
+            skip,
+            Some(&cookie),
+            Some("https://evil.example"),
+            Some("{}"),
+        ),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN);
+
+    let cross_site = Request::builder()
+        .method("POST")
+        .uri(skip)
+        .header(header::COOKIE, &cookie)
+        .header("sec-fetch-site", "cross-site")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from("{}"))
+        .unwrap();
+    assert_eq!(send(&app, cross_site).await.status, StatusCode::FORBIDDEN);
+
+    let reply = send(
+        &app,
+        request("POST", skip, None, Some(PUBLIC_URL), Some("{}")),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+
+    // Actions take JSON bodies.
+    let reply = send(
+        &app,
+        request("POST", skip, Some(&cookie), Some(PUBLIC_URL), None),
+    )
+    .await;
+    assert!(reply.status.is_client_error(), "{}", reply.status);
+
+    let reply = send(
+        &app,
+        request(
+            "POST",
+            "/api/review/pr/example/pkgs/999/skip",
+            Some(&cookie),
+            Some(PUBLIC_URL),
+            Some("{}"),
+        ),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn skipped_prs_go_to_the_end_of_the_reviewers_list() {
+    let (app, _, _, cookie) = portal_app().await;
+    let reply = send(
+        &app,
+        request(
+            "POST",
+            "/api/review/pr/example/pkgs/42/skip",
+            Some(&cookie),
+            Some(PUBLIC_URL),
+            Some("{}"),
+        ),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let body = reply.json();
+    assert_eq!(body["next"]["number"], 41);
+    assert_eq!(
+        body["next"]["title"],
+        "python3Packages.requests: 2.31.0 -> 2.31.1"
+    );
+
+    let list = send(
+        &app,
+        request("GET", "/api/review", Some(&cookie), None, None),
+    )
+    .await
+    .json();
+    assert_eq!(pr_numbers(&list), [41, 42]);
+    assert_eq!(list["prs"][1]["skipped"], true);
+}
+
+#[tokio::test]
+async fn login_goes_to_github_and_back() {
+    let (app, _, _, _) = portal_app().await;
+    let reply = get(&app, "/auth/login?next=/review/example/pkgs/42").await;
+    assert_eq!(reply.status, StatusCode::SEE_OTHER);
+    let location = reply.headers[header::LOCATION].to_str().unwrap();
+    assert!(
+        location.starts_with("https://github.com/login/oauth/authorize?"),
+        "{location}"
+    );
+    assert!(location.contains("client_id=Iv1.test"), "{location}");
+    assert!(!location.contains("secret"), "{location}");
+    let state_cookie = reply.headers[header::SET_COOKIE].to_str().unwrap();
+    assert!(
+        state_cookie.starts_with("ekapkgs_oauth_state="),
+        "{state_cookie}"
+    );
+    assert!(state_cookie.contains("HttpOnly") && state_cookie.contains("Secure"));
+
+    // GitHub sends the browser back: the state must match the cookie.
+    let state = state_cookie
+        .trim_start_matches("ekapkgs_oauth_state=")
+        .split(';')
+        .next()
+        .unwrap();
+    for (uri, cookie) in [
+        (format!("/auth/callback?code=c&state={state}"), None),
+        (
+            format!("/auth/callback?code=c&state={state}"),
+            Some("ekapkgs_oauth_state=other"),
+        ),
+        (
+            "/auth/callback?code=c&state=forged".to_owned(),
+            Some("ekapkgs_oauth_state=forged"),
+        ),
+        ("/auth/callback?error=access_denied".to_owned(), None),
+    ] {
+        let reply = send(&app, request("GET", &uri, cookie, None, None)).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{uri} {cookie:?}");
+        assert!(reply.content_type().starts_with("text/html"));
+    }
+}
+
+#[tokio::test]
+async fn logout_ends_the_session() {
+    let (app, _, _, cookie) = portal_app().await;
+    let reply = send(
+        &app,
+        request(
+            "POST",
+            "/auth/logout",
+            Some(&cookie),
+            Some("https://evil.example"),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN);
+
+    let reply = send(
+        &app,
+        request(
+            "POST",
+            "/auth/logout",
+            Some(&cookie),
+            Some(PUBLIC_URL),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::SEE_OTHER);
+    assert_eq!(reply.headers[header::LOCATION], "/");
+    let cleared = reply.headers[header::SET_COOKIE].to_str().unwrap();
+    assert!(cleared.starts_with("ekapkgs_session=;") && cleared.contains("Max-Age=0"));
+
+    let me = send(&app, request("GET", "/api/me", Some(&cookie), None, None))
+        .await
+        .json();
+    assert!(me["user"].is_null());
 }

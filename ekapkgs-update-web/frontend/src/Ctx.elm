@@ -1,8 +1,9 @@
-module Ctx exposing (Ctx, Page, field, query, queryInt)
+module Ctx exposing (Ctx, Flash, Page, field, query, queryInt)
 
 {-| What every page view gets besides its data.
 -}
 
+import Api
 import Dict exposing (Dict)
 import Html exposing (Html)
 import Msg exposing (Msg)
@@ -20,6 +21,21 @@ type alias Ctx =
 
     -- Unsubmitted filter form values, by field name.
     , drafts : Dict String String
+
+    -- Review portal: enabled, and who is logged in.
+    , me : Api.Me
+
+    -- The review action in flight (its label), if any.
+    , pending : Maybe String
+    }
+
+
+{-| The outcome of a review action, shown on the page it led to.
+-}
+type alias Flash =
+    { tone : String
+    , message : String
+    , path : String
     }
 
 

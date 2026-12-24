@@ -97,5 +97,6 @@
 
 ### Web Dashboard (`ekapkgs-update-web`)
 
-- Read-only Axum web UI over the shared SQLite database
+- Axum web UI over the shared SQLite database
+- Review portal (Review tab): GitHub login, ekapkgs-update's open PRs in review order (security fixes first), GitHub-like PR view (conversation, diff, checks) with package context, approve-and-queue merging (merged by the GitHub App once checks pass), request changes, comment, close, skip
 - Session, package, and analytics views
