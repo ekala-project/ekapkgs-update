@@ -310,6 +310,7 @@ Config: [[repos]] (name, upstream, entrypoint, select, eval_entrypoint, fork, pa
 - `watch.retentionDays` (default 0 = off) is passed as `--retention-days`: daily history gc (see History retention).
 - `watch.pollIntervalMinutes`/`watch.indexRefreshHours` are always passed as flags, so they default to `settings.watch.poll_interval_minutes`/`index_refresh_hours` (a value set only in `settings` would otherwise be overridden).
 - `web.database` defaults to `settings.database` (then the state directory's `updates.db`), so the dashboard reads the database the services write.
+- The web unit creates the state directory itself (`StateDirectory=`, when `web.user`/`web.group` are the services'), so the dashboard can be enabled with `run.enable = false` and no watch: its `ReadWritePaths` must exist.
 - `cachix.cacheName` is passed to watch as `--cachix-cache` too. Watch accepts the same PR-enhancement flags as `run` (`--skip-repology`, `--analyze-rebuilds`, `--max-rebuilds`, `--skip-cachix`, `--cachix-cache`, `--audit`, `--no-security`, `--skip-cve`, `--security-label`, `--security-min-severity`), collected in `WatchConfig.pr_enhancements`; the directory diff stays off in watch.
 
 - `run.enable` (default true) / `run.startAt`: the batch `run` service is a one-shot; give it a timer or disable it when watch covers the same repos. `packagesFile` is only required when it is enabled.
