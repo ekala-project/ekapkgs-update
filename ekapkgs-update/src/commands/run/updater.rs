@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use tokio::sync::Mutex;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use super::claude_fix::{ClaudeFixConfig, ClaudeFixResult};
 use super::preservation::preserve_failure;
@@ -312,6 +312,9 @@ impl<'a> Attempt<'a> {
             },
             Err(e) => {
                 let message = format!("{e:#}");
+                if is_workflow_scope_rejection(&message) {
+                    return Err(self.hold_rejected_push(&message).await);
+                }
                 warn!("{}: Failed to create PR: {}", attr_path, message);
                 let error = self
                     .tracker
@@ -325,6 +328,39 @@ impl<'a> Attempt<'a> {
                 Err(self.record_failure(&error, &message).await)
             },
         }
+    }
+
+    /// A push GitHub refused because the branch would add workflow changes
+    /// to the fork ([`is_workflow_scope_rejection`]): the fork's default
+    /// branch is behind a base that changed `.github/workflows/`, and the
+    /// token may not write workflows. Every update fails the same way until
+    /// the fork is synced or the token is granted the `workflow` scope (a
+    /// GitHub App: the Workflows permission), so it is a configuration
+    /// problem, not the package's: the version is held back for
+    /// [`PUSH_REJECTED_RETRY_HOURS`] as a skipped update instead of failing
+    /// with the failure backoff. Returns the [`UpdateResult::Skipped`].
+    async fn hold_rejected_push(&self, message: &str) -> UpdateResult {
+        let (attr_path, version) = (&self.req.attr_path, &self.req.new_version);
+        error!(
+            "{attr_path}: {PUSH_REJECTED_REASON}; sync the fork's default branch with its \
+             upstream, or grant the token the `workflow` scope (GitHub App: Workflows \
+             permission). Retrying {version} in {PUSH_REJECTED_RETRY_HOURS}h: {message}"
+        );
+        if let Err(e) = self
+            .db
+            .record_skipped_update_until(
+                self.req.repo(),
+                attr_path,
+                version,
+                PUSH_REJECTED_REASON,
+                Some(self.session_id),
+                chrono::Duration::hours(PUSH_REJECTED_RETRY_HOURS),
+            )
+            .await
+        {
+            warn!("{attr_path}: Failed to record skipped update: {e:#}");
+        }
+        UpdateResult::Skipped(PUSH_REJECTED_REASON.to_owned())
     }
 
     /// The tree already has the requested version (or newer): another
@@ -961,6 +997,24 @@ pub(super) fn not_proposed_without_pr_config(attr_path: &str, new_version: &str)
         attr_path, new_version
     );
     format!("built {new_version}, not proposed: no PR configuration")
+}
+
+/// `skipped_reason` of a version whose push GitHub refused for lack of the
+/// `workflow` scope ([`Attempt::hold_rejected_push`]).
+const PUSH_REJECTED_REASON: &str = "push rejected: the fork lacks upstream workflow changes and \
+                                    the token may not write workflows";
+
+/// How long a version whose push was refused for lack of the `workflow`
+/// scope is held back before it is tried again.
+const PUSH_REJECTED_RETRY_HOURS: i64 = 6;
+
+/// Whether a failed push / PR `message` is GitHub refusing a branch that
+/// creates or updates a workflow file with a token lacking the `workflow`
+/// scope (`refusing to allow a Personal Access Token to create or update
+/// workflow `.github/workflows/nix.yml` without `workflow` scope`, or an
+/// OAuth / GitHub App variant).
+fn is_workflow_scope_rejection(message: &str) -> bool {
+    message.contains("refusing to allow") && message.contains("to create or update workflow")
 }
 
 /// Record that `req` built but was not proposed (`reason`), holding the
@@ -2388,6 +2442,61 @@ mod tests {
             );
         }
         assert_eq!(pr_columns(&db).await, (None, None));
+    }
+
+    /// The fork is behind a base that changed `.github/workflows/` and the
+    /// token lacks the `workflow` scope: every push is refused. Not the
+    /// package's failure: the version is held back for a few hours, without
+    /// failure count or backoff.
+    #[tokio::test]
+    async fn workflow_scope_rejection_holds_instead_of_failing() {
+        let db = setup_db().await;
+        let session = db.create_session(SessionMode::Run, None).await.unwrap();
+        let req = request();
+        let attempt = Attempt::new(&db, &session, &req);
+
+        let rejection = "Failed to push branch 'update/hello/1.3' to remote 'fork': To \
+                         https://github.com/bot/repo.git\n ! [remote rejected] update/hello/1.3 \
+                         -> update/hello/1.3 (refusing to allow a Personal Access Token to create \
+                         or update workflow `.github/workflows/nix.yml` without `workflow` scope)";
+        let pr = attempt
+            .tracker
+            .run(UpdatePhase::PrCreation, async {
+                Err::<ProposedPr, _>(anyhow::anyhow!(rejection))
+            })
+            .await;
+        let result = attempt.record_pr_outcome(None, pr).await;
+        assert!(
+            matches!(&result, Err(UpdateResult::Skipped(reason)) if reason == PUSH_REJECTED_REASON),
+            "{result:?}"
+        );
+
+        let record = db.get_update_record("", "hello").await.unwrap().unwrap();
+        assert_ne!(record.status, UpdateStatus::Failed);
+        assert_eq!(record.failure_count, 0);
+        assert_eq!(record.failed_version, None);
+        assert_eq!(pr_columns(&db).await, (None, None));
+
+        for (message, expected) in [
+            (rejection, true),
+            (
+                "refusing to allow an OAuth App to create or update workflow \
+                 `.github/workflows/ci.yml` without `workflow` scope",
+                true,
+            ),
+            (
+                "refusing to allow a GitHub App to create or update workflow \
+                 `.github/workflows/ci.yml` without `workflows` permission",
+                true,
+            ),
+            ("git push failed: rate limited", false),
+            (
+                "! [remote rejected] main -> main (protected branch hook declined)",
+                false,
+            ),
+        ] {
+            assert_eq!(is_workflow_scope_rejection(message), expected, "{message}");
+        }
     }
 
     /// arro3-core after arro3-compute bumped their shared file: the update
