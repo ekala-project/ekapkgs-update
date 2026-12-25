@@ -126,9 +126,10 @@ pub async fn update_from_file_path(
     info!("{}", upstream_source.description());
 
     // include-prereleases, version-regex and allowed-suffixes from passthru;
-    // prefer version-regex from passthru over the CLI argument
+    // prefer version-regex from passthru over the CLI argument, and the CLI
+    // argument over the one inferred from the source URL
     let mut policy = metadata.version_policy(version_config.strategy);
-    if policy.version_regex.is_none() {
+    if metadata.version_regex.is_none() && version_config.version_regex.is_some() {
         policy
             .version_regex
             .clone_from(&version_config.version_regex);
