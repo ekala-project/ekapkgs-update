@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use tracing::{debug, warn};
 
 use crate::nix::eval_nix_expr;
-use crate::vcs_sources::{SemverStrategy, UpstreamSource, VersionPolicy};
+use crate::vcs_sources::{SemverStrategy, UpstreamSource, VersionPolicy, infer_tag_regex};
 
 // Data structure for package metadata
 #[derive(Debug)]
@@ -290,14 +290,36 @@ impl PackageMetadata {
     }
 
     /// The package's release-selection policy (`passthru.ekapkgs-update`
-    /// settings) with the given semver strategy.
+    /// settings) with the given semver strategy. Without a `version-regex`,
+    /// the one [`PackageMetadata::inferred_version_regex`] reads from the
+    /// source URL keeps the selection on the package's own tags.
     pub fn version_policy(&self, strategy: SemverStrategy) -> VersionPolicy {
         VersionPolicy {
             strategy,
             include_prereleases: self.include_prereleases.unwrap_or(false),
-            version_regex: self.version_regex.clone(),
+            version_regex: self
+                .version_regex
+                .clone()
+                .or_else(|| self.inferred_version_regex()),
             allowed_suffixes: self.allowed_suffixes.clone(),
         }
+    }
+
+    /// The `version-regex` of the tags shaped like the one the source was
+    /// fetched from ([`infer_tag_regex`]), when the releases come from that
+    /// source: not with an `update-script` (its versions are not tags) or a
+    /// `github-repo` (another repository's tags), and only from the source
+    /// URL the upstream is read from (the first recognized mirror).
+    pub fn inferred_version_regex(&self) -> Option<String> {
+        if self.update_script.is_some() || self.github_repo.is_some() {
+            return None;
+        }
+        let url = self
+            .src_url
+            .as_deref()?
+            .split_whitespace()
+            .find(|url| UpstreamSource::from_url(url).is_some())?;
+        infer_tag_regex(url, &self.version)
     }
 
     /// Resolve the upstream source for this package.

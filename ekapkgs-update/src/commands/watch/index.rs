@@ -442,7 +442,10 @@ fn index_entry_for(
         )
         .map_err(|_| SkipReason::NoUpstream)?;
 
-    let policy = version_policy(&drv.attr, &attrs).ok_or(SkipReason::Pinned)?;
+    let mut policy = version_policy(&drv.attr, &attrs).ok_or(SkipReason::Pinned)?;
+    if policy.version_regex.is_none() {
+        policy.version_regex = metadata.inferred_version_regex();
+    }
 
     let info = PackageInfo::from_metadata(&metadata, Some(&source), Some(policy.strategy));
     let entry = NewUpstreamIndexEntry {

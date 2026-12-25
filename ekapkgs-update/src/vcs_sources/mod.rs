@@ -11,9 +11,11 @@ use tokio::process::Command;
 use tracing::{debug, info, trace, warn};
 
 mod http_status;
+mod tag_template;
 mod version_order;
 
 pub use http_status::{HttpStatusError, RateLimited};
+pub use tag_template::infer_tag_regex;
 pub use version_order::compare_version_components;
 
 use crate::github::{fetch_github_releases, fetch_github_tags, parse_github_url};
@@ -1153,14 +1155,15 @@ pub fn underscores_as_dots(version: &str) -> Cow<'_, str> {
 /// Extract version from tag name using a custom regex pattern
 ///
 /// Uses a provided regular expression to extract the version from a tag name.
-/// The regex should contain exactly one capture group that captures the version.
+/// The regex should contain one capture group that captures the version, or
+/// alternatives that each capture it (`^(?:NSS_([0-9_]+)_RTM|v([0-9.]+))$`).
 ///
 /// # Arguments
 /// * `tag` - The tag name to extract version from
-/// * `regex_pattern` - The regex pattern with one capture group for the version
+/// * `regex_pattern` - The regex pattern with a capture group for the version
 ///
 /// # Returns
-/// The extracted version string from the first capture group
+/// The extracted version string from the first capture group that matched
 ///
 /// # Errors
 /// Returns an error if the regex pattern is invalid or doesn't match the tag
@@ -1187,12 +1190,14 @@ pub fn extract_version_with_regex(tag: &str, regex_pattern: &str) -> anyhow::Res
         .captures(tag)
         .with_context(|| format!("Version regex '{regex_pattern}' did not match tag '{tag}'"))?;
 
-    // Get the first capture group (index 1, since 0 is the whole match)
+    // The first capture group that matched: one group, or alternatives each
+    // capturing the version (`^(?:NSS_([0-9_]+)_RTM|v([0-9.]+))$`)
     let version = captures
-        .get(1)
-        .with_context(|| {
-            format!("Version regex '{regex_pattern}' must have exactly one capture group")
-        })?
+        .iter()
+        .skip(1)
+        .flatten()
+        .next()
+        .with_context(|| format!("Version regex '{regex_pattern}' must have a capture group"))?
         .as_str()
         .to_owned();
 
