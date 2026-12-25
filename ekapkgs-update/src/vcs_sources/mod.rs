@@ -11,9 +11,11 @@ use tokio::process::Command;
 use tracing::{debug, info, trace, warn};
 
 mod http_status;
+mod tag_template;
 mod version_order;
 
 pub use http_status::{HttpStatusError, RateLimited};
+pub use tag_template::infer_tag_regex;
 pub use version_order::compare_version_components;
 
 use crate::github::{fetch_github_releases, fetch_github_tags, parse_github_url};
@@ -52,7 +54,10 @@ impl Release {
     /// optionally via a regex extractor.
     ///
     /// When `version_regex` is `None`, falls back to [`Release::version_like`],
-    /// which strips common tag prefixes. Pass the package's version wherever
+    /// which strips common tag prefixes. A regex capture separated by
+    /// underscores only is written with dots, as the default parsing writes
+    /// it ([`underscores_as_dots`]: `NSS_3_135_RTM` with
+    /// `^NSS_([0-9_]+)_RTM$` is `3.135`). Pass the package's version wherever
     /// it is known, so the version selected, compared and written is the same;
     /// `""` reads the tag without context, like [`Release::version`].
     ///
@@ -65,7 +70,8 @@ impl Release {
         current_version: &str,
     ) -> anyhow::Result<String> {
         match version_regex {
-            Some(regex) => extract_version_with_regex(&self.tag_name, regex),
+            Some(regex) => extract_version_with_regex(&self.tag_name, regex)
+                .map(|version| underscores_as_dots(&version).into_owned()),
             None => Ok(self.version_like(current_version).into_owned()),
         }
     }
@@ -1149,14 +1155,15 @@ pub fn underscores_as_dots(version: &str) -> Cow<'_, str> {
 /// Extract version from tag name using a custom regex pattern
 ///
 /// Uses a provided regular expression to extract the version from a tag name.
-/// The regex should contain exactly one capture group that captures the version.
+/// The regex should contain one capture group that captures the version, or
+/// alternatives that each capture it (`^(?:NSS_([0-9_]+)_RTM|v([0-9.]+))$`).
 ///
 /// # Arguments
 /// * `tag` - The tag name to extract version from
-/// * `regex_pattern` - The regex pattern with one capture group for the version
+/// * `regex_pattern` - The regex pattern with a capture group for the version
 ///
 /// # Returns
-/// The extracted version string from the first capture group
+/// The extracted version string from the first capture group that matched
 ///
 /// # Errors
 /// Returns an error if the regex pattern is invalid or doesn't match the tag
@@ -1183,12 +1190,14 @@ pub fn extract_version_with_regex(tag: &str, regex_pattern: &str) -> anyhow::Res
         .captures(tag)
         .with_context(|| format!("Version regex '{regex_pattern}' did not match tag '{tag}'"))?;
 
-    // Get the first capture group (index 1, since 0 is the whole match)
+    // The first capture group that matched: one group, or alternatives each
+    // capturing the version (`^(?:NSS_([0-9_]+)_RTM|v([0-9.]+))$`)
     let version = captures
-        .get(1)
-        .with_context(|| {
-            format!("Version regex '{regex_pattern}' must have exactly one capture group")
-        })?
+        .iter()
+        .skip(1)
+        .flatten()
+        .next()
+        .with_context(|| format!("Version regex '{regex_pattern}' must have a capture group"))?
         .as_str()
         .to_owned();
 

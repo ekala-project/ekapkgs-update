@@ -39,7 +39,7 @@ passthru.ekapkgs-update.version-regex = "release-(.*)";
 
 ## Regex Requirements
 
-### Must Have Exactly One Capture Group
+### Must Have One Capture Group for the Version
 
 ```nix
 # ✅ Correct: One capture group
@@ -50,8 +50,12 @@ version-regex = "prefix-(.*)-suffix";
 # ❌ Wrong: No capture group
 version-regex = "v.*";
 
-# ❌ Wrong: Multiple capture groups
+# ❌ Wrong: the first group does not capture the version
 version-regex = "(v)(.*)";
+
+# ✅ Correct: alternatives that each capture the version
+# (the version is the group that matched)
+version-regex = "^(?:release-([0-9.]+)|v([0-9.]+))$";
 ```
 
 ### Capture Group Contains the Version
@@ -65,9 +69,39 @@ version-regex = "jq-(.*)";
 # Used as: version = "1.6"
 ```
 
+A capture separated by underscores only is written with dots, as the
+default extraction writes it:
+
+```nix
+version-regex = "^NSS_([0-9_]+)_RTM$";
+# Tag: NSS_3_135_RTM
+# Captured: "3_135"
+# Used as: version = "3.135"
+```
+
 ## Default Behavior
 
-Without `version-regex`, the tool strips common prefixes:
+Without `version-regex`, the tool reads the shape of the package's tags
+from its source URL: the text around the version in the tag the source was
+fetched from. A source fetched from
+`https://github.com/biomejs/biome/archive/refs/tags/@biomejs/biome@2.5.6.tar.gz`
+at version `2.5.6` follows tags `@biomejs/biome@<version>`, and ignores the
+repository's `@biomejs/js-api@6.1.0`; `NSS_3_130_RTM` at `3.130` follows
+`NSS_<version>_RTM`. Plain tags (`v1.2.3`, `1.2.3`) are accepted too, so a
+project that switches to them is still followed. The inferred regex is
+used as if it were set:
+
+```nix
+# src: …/archive/refs/tags/pymongocrypt-1.21.4.tar.gz, version = "1.21.4"
+# inferred: ^(?:pymongocrypt\-([0-9][^/]*?)|[vV]?([0-9][^/]*?))$
+# pymongocrypt-1.22.0 → 1.22.0, 1.22.1 → 1.22.1, node-v6.0.1 → ignored
+```
+
+Nothing is inferred with an `update-script` or `github-repo`, for a source
+fetched by commit, or when the version is not in the tag. Set
+`version-regex` to override the inferred shape.
+
+Where nothing is inferred, the tool strips common prefixes:
 
 ```nix
 # No version-regex specified
