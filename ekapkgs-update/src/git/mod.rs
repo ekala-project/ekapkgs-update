@@ -173,8 +173,38 @@ pub fn pr_head(base_owner: &str, push_owner: Option<&str>, branch: &str) -> Stri
 /// Returns an error if the worktree directory cannot be created, if the `git worktree add`
 /// command fails, or if any I/O operation on the filesystem fails.
 pub async fn create_worktree(repo_dir: &Path, attr_path: &str) -> anyhow::Result<PathBuf> {
+    let name = format!("update-{}", name_component(attr_path));
+    // `HEAD` must not move underneath (a concurrent sync of the checkout).
+    let lock = checkout_lock(repo_dir);
+    let _checkout = lock.lock().await;
+    create_named_worktree(repo_dir, &name, "HEAD", attr_path).await
+}
+
+/// Create a worktree named `name` in the shared worktrees directory,
+/// detached at `commit` (a sha or ref; not `HEAD`, so the checkout lock is
+/// not needed). Replaces a leftover worktree of that name unless another
+/// live process owns it, like [`create_worktree`].
+///
+/// # Errors
+///
+/// Returns an error if the worktree is owned by another live process or
+/// `git worktree add` fails.
+pub async fn create_worktree_at(
+    repo_dir: &Path,
+    name: &str,
+    commit: &str,
+) -> anyhow::Result<PathBuf> {
+    create_named_worktree(repo_dir, name, commit, name).await
+}
+
+async fn create_named_worktree(
+    repo_dir: &Path,
+    name: &str,
+    commit: &str,
+    label: &str,
+) -> anyhow::Result<PathBuf> {
     let worktree_path = crate::paths::worktrees_dir()?
-        .join(format!("update-{}", name_component(attr_path)))
+        .join(name)
         .into_std_path_buf();
 
     // Remove a worktree left behind by an earlier attempt, unless another
@@ -189,7 +219,7 @@ pub async fn create_worktree(repo_dir: &Path, attr_path: &str) -> anyhow::Result
         }
         debug!(
             "{}: Removing existing worktree at {:?}",
-            attr_path, worktree_path
+            label, worktree_path
         );
         cleanup_worktree(repo_dir, &worktree_path).await?;
     }
@@ -201,15 +231,11 @@ pub async fn create_worktree(repo_dir: &Path, attr_path: &str) -> anyhow::Result
             .with_context(|| format!("create worktree parent directory {}", parent.display()))?;
     }
 
-    // Create the worktree from the specified repository. `HEAD` must not
-    // move underneath (a concurrent sync of the checkout).
-    let lock = checkout_lock(repo_dir);
-    let _checkout = lock.lock().await;
     debug!(
-        "{}: Creating worktree at {:?} from repository {:?}",
-        attr_path, worktree_path, repo_dir
+        "{}: Creating worktree at {:?} from repository {:?} ({})",
+        label, worktree_path, repo_dir, commit
     );
-    add_worktree(repo_dir, &worktree_path).await?;
+    add_worktree_at(repo_dir, &worktree_path, commit).await?;
 
     // Claim it, next to (not inside) the worktree, where nothing commits it.
     let owner = format!(
@@ -218,15 +244,15 @@ pub async fn create_worktree(repo_dir: &Path, attr_path: &str) -> anyhow::Result
         std::process::id()
     );
     if let Err(e) = tokio::fs::write(owner_marker(&worktree_path), owner).await {
-        debug!("{attr_path}: could not record the worktree's owner: {e}");
+        debug!("{label}: could not record the worktree's owner: {e}");
     }
 
-    debug!("{}: Worktree created successfully", attr_path);
+    debug!("{}: Worktree created successfully", label);
     Ok(worktree_path)
 }
 
-/// `git worktree add --detach <worktree_path> HEAD`, robust against what a
-/// killed process leaves behind.
+/// `git worktree add --detach <worktree_path> <commit>`, robust against what
+/// a killed process leaves behind.
 ///
 /// A worktree directory removed without `git worktree remove` (a crash, the
 /// `remove_dir_all` fallback of [`cleanup_worktree`], a cleaned cache) stays
@@ -234,7 +260,11 @@ pub async fn create_worktree(repo_dir: &Path, attr_path: &str) -> anyhow::Result
 /// path ("is a missing but already registered worktree") on every later
 /// attempt at that attribute. Stale registrations are pruned first, and
 /// `--force` covers one whose directory vanished after the prune.
-async fn add_worktree(repo_dir: &Path, worktree_path: &Path) -> anyhow::Result<()> {
+async fn add_worktree_at(
+    repo_dir: &Path,
+    worktree_path: &Path,
+    commit: &str,
+) -> anyhow::Result<()> {
     prune_worktrees(repo_dir).await;
     let output = run_git(
         Some(repo_dir),
@@ -244,7 +274,7 @@ async fn add_worktree(repo_dir: &Path, worktree_path: &Path) -> anyhow::Result<(
             OsStr::new("--force"),
             OsStr::new("--detach"),
             worktree_path.as_os_str(),
-            OsStr::new("HEAD"),
+            OsStr::new(commit),
         ],
     )
     .await?;
@@ -254,6 +284,12 @@ async fn add_worktree(repo_dir: &Path, worktree_path: &Path) -> anyhow::Result<(
         anyhow::bail!("Failed to create worktree: {}", stderr.trim());
     }
     Ok(())
+}
+
+/// [`add_worktree_at`] `HEAD`.
+#[cfg(test)]
+async fn add_worktree(repo_dir: &Path, worktree_path: &Path) -> anyhow::Result<()> {
+    add_worktree_at(repo_dir, worktree_path, "HEAD").await
 }
 
 /// `git worktree prune`: forget worktrees whose directory is gone. Best
@@ -518,8 +554,19 @@ pub async fn create_and_push_branch(
 
 /// Commit message for a tool-generated commit with the given title.
 pub fn commit_message(title: &str) -> String {
+    commit_message_with_body(title, "")
+}
+
+/// [`commit_message`] with a body between the title and the trailer.
+pub fn commit_message_with_body(title: &str, body: &str) -> String {
+    let body = body.trim();
+    let body = if body.is_empty() {
+        String::new()
+    } else {
+        format!("{body}\n\n")
+    };
     format!(
-        "{title}\n\n🤖 Generated with ekapkgs-update\n\nCo-Authored-By: ekapkgs-update \
+        "{title}\n\n{body}🤖 Generated with ekapkgs-update\n\nCo-Authored-By: ekapkgs-update \
          <noreply@ekapkgs.org>"
     )
 }
@@ -560,6 +607,12 @@ pub async fn commit_all(worktree_path: &Path, title: &str, remote: &str) -> anyh
 /// Stable branch name of an update group's PR.
 pub fn group_branch_name(root: &str) -> String {
     format!("update/group/{}", root.replace(['.', '/', '"'], "-"))
+}
+
+/// Stable branch name of a flake input bump's PR: `update/flake/<key>`,
+/// the key naming the inputs (and lock file) it updates.
+pub fn flake_branch_name(key: &str) -> String {
+    format!("update/flake/{}", name_component(key))
 }
 
 /// Point `branch_name` at the worktree's `HEAD` and force-push it to
@@ -935,6 +988,15 @@ mod tests {
         );
         assert!(is_update_branch(&update_branch_name("foo", "1")));
         assert!(is_update_branch(&group_branch_name("aws-crt-cpp")));
+        assert!(is_update_branch(&flake_branch_name("corepkgs+python")));
+        assert_eq!(
+            flake_branch_name("corepkgs+python"),
+            "update/flake/corepkgs+python"
+        );
+        assert_eq!(
+            flake_branch_name("ci/flake.lock:all"),
+            "update/flake/ci%2Fflake.lock%3Aall"
+        );
         assert!(!is_update_branch("master"));
     }
 

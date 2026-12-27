@@ -4,6 +4,7 @@ pub mod autofix;
 pub mod categorize_failures;
 pub mod cve_scan;
 pub mod export;
+pub mod flake_update;
 pub mod gc;
 pub mod groups;
 pub mod inspect;
