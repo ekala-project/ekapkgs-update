@@ -27,6 +27,7 @@ mod listener;
 mod prs;
 mod refresh;
 mod sync;
+mod updates;
 mod webhook;
 
 use std::path::{Path, PathBuf};
@@ -77,6 +78,16 @@ impl ResolvedRepo {
             "default"
         } else {
             &self.name
+        }
+    }
+
+    /// What [`crate::commands::preflight`] checks for this repository.
+    pub fn preflight_target(&self) -> crate::commands::preflight::PreflightTarget {
+        crate::commands::preflight::PreflightTarget {
+            name: self.name.clone(),
+            repo_dir: self.repo_dir.clone(),
+            fork: self.fork.clone(),
+            pr_config: self.pr_config.clone(),
         }
     }
 
@@ -661,7 +672,7 @@ async fn run_git_in(cwd: &Path, args: &[&str]) -> anyhow::Result<String> {
 }
 
 /// Get the default branch from a local repo checkout.
-async fn get_default_branch_local(repo_dir: &Path) -> anyhow::Result<String> {
+pub(crate) async fn get_default_branch_local(repo_dir: &Path) -> anyhow::Result<String> {
     // Try symbolic-ref for origin/HEAD
     if let Ok(full_ref) = run_git_in(repo_dir, &["symbolic-ref", "refs/remotes/origin/HEAD"]).await
     {

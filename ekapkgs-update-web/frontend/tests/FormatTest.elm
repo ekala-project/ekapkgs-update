@@ -349,6 +349,7 @@ suite =
             , ( "outdated", "warn" )
             , ( "backlog", "warn" )
             , ( "diverged", "warn" )
+            , ( "warn", "warn" )
             , ( "stale", "warn" )
             , ( "upstream_error", "serious" )
             , ( "escalated", "serious" )

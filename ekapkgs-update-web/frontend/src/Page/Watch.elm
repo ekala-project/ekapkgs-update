@@ -135,7 +135,7 @@ explainer isOpen =
                 ]
             , li []
                 [ strong [] [ text "Poll." ]
-                , text " Later polls compare feeds against the baselines; only releases published after the bootstrap are dispatched as updates, each poll that dispatches creating a session."
+                , text " Later polls compare feeds against the baselines; only releases published after the bootstrap are dispatched as updates. Updates run in an update session of their own, independently of polls; a poll's updated / failed counts fill in as its updates finish."
                 ]
             ]
         ]
@@ -299,6 +299,7 @@ viewRepos now repos =
                             [ th_ "Repository"
                             , th_ "Checkout"
                             , th_ "Sync"
+                            , th_ "Credentials"
                             , th_ "Index"
                             , thNum "Evaluated"
                             , thNum "Indexed"
@@ -311,6 +312,32 @@ viewRepos now repos =
                     ]
                 ]
         ]
+
+
+{-| The pre-flight check of a repo's push/PR credentials. A failed check
+pauses its updates; the error says which check failed.
+-}
+viewPreflight : Time.Posix -> Api.Repo -> List (Html Msg)
+viewPreflight now r =
+    case r.preflightStatus of
+        Just status ->
+            View.statusBadge status
+                :: div [ class "small muted" ] [ View.ts now r.preflightCheckedAt ]
+                :: (if status == "failed" then
+                        div [ class "small tone-text-critical" ] [ text "updates paused" ]
+                            :: errorLine r.preflightError
+
+                    else
+                        case nonEmpty r.preflightError of
+                            Just warning ->
+                                [ div [ class "small muted clip", title warning ] [ text warning ] ]
+
+                            Nothing ->
+                                []
+                   )
+
+        Nothing ->
+            [ span [ class "muted" ] [ text Format.dash ] ]
 
 
 viewRepo : Time.Posix -> Api.Repo -> Html Msg
@@ -390,6 +417,7 @@ viewRepo now r =
                 :: div [ class "small muted" ] [ View.ts now r.lastSyncedAt ]
                 :: errorLine r.syncError
             )
+        , td [] (viewPreflight now r)
         , td []
             (View.statusBadge (Maybe.withDefault "not indexed" r.indexStatus)
                 :: div [ class "small muted" ] [ View.ts now r.lastIndexedAt, text (" · " ++ Format.durationOpt r.indexDurationMs) ]

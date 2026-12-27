@@ -315,6 +315,9 @@ impl<'a> Attempt<'a> {
                 if is_workflow_scope_rejection(&message) {
                     return Err(self.hold_rejected_push(&message).await);
                 }
+                if is_push_permission_denial(&message) {
+                    return Err(self.hold_denied_push(&message).await);
+                }
                 warn!("{}: Failed to create PR: {}", attr_path, message);
                 let error = self
                     .tracker
@@ -361,6 +364,47 @@ impl<'a> Attempt<'a> {
             warn!("{attr_path}: Failed to record skipped update: {e:#}");
         }
         UpdateResult::Skipped(PUSH_REJECTED_REASON.to_owned())
+    }
+
+    /// A push GitHub refused because the credentials may not push to the
+    /// fork at all ([`is_push_permission_denial`]): every update of the repo
+    /// fails the same way until the credentials are fixed, so it is not the
+    /// package's failure. The version is held back for
+    /// [`PUSH_DENIED_RETRY_HOURS`] as a skipped update, and the repo's
+    /// pre-flight check is recorded as failed, so watch dispatches no more of
+    /// its updates until a check passes again. Returns the
+    /// [`UpdateResult::Skipped`].
+    async fn hold_denied_push(&self, message: &str) -> UpdateResult {
+        let (attr_path, version) = (&self.req.attr_path, &self.req.new_version);
+        error!(
+            "{attr_path}: {PUSH_DENIED_REASON}; check the push credentials (`ekapkgs-update \
+             preflight`). Retrying {version} in {PUSH_DENIED_RETRY_HOURS}h: {message}"
+        );
+        if let Err(e) = self
+            .db
+            .record_skipped_update_until(
+                self.req.repo(),
+                attr_path,
+                version,
+                PUSH_DENIED_REASON,
+                Some(self.session_id),
+                chrono::Duration::hours(PUSH_DENIED_RETRY_HOURS),
+            )
+            .await
+        {
+            warn!("{attr_path}: Failed to record skipped update: {e:#}");
+        }
+        let report = crate::commands::preflight::PreflightReport::failed(
+            "push",
+            format!(
+                "push refused while proposing {attr_path} {version}: {}",
+                crate::text::head(message, 400)
+            ),
+        );
+        if let Err(e) = report.record(self.db, self.req.repo()).await {
+            warn!("{attr_path}: Failed to record the repo's failed push: {e:#}");
+        }
+        UpdateResult::Skipped(PUSH_DENIED_REASON.to_owned())
     }
 
     /// The tree already has the requested version (or newer): another
@@ -1007,6 +1051,34 @@ const PUSH_REJECTED_REASON: &str = "push rejected: the fork lacks upstream workf
 /// How long a version whose push was refused for lack of the `workflow`
 /// scope is held back before it is tried again.
 const PUSH_REJECTED_RETRY_HOURS: i64 = 6;
+
+/// `skipped_reason` of a version whose push was refused because the
+/// credentials may not push to the fork ([`Attempt::hold_denied_push`]).
+const PUSH_DENIED_REASON: &str = "push denied: the credentials may not push to the fork";
+
+/// How long a version whose push was denied is held back. Short: watch
+/// re-checks the repo before every poll cycle and resumes once the
+/// credentials work.
+const PUSH_DENIED_RETRY_HOURS: i64 = 1;
+
+/// Whether a failed push / PR `message` is a push refused for lack of
+/// permission or credentials (`remote: Permission to o/r.git denied to u.`,
+/// `The requested URL returned error: 403`, `Authentication failed`, no
+/// credentials at all), as opposed to a push the remote rejected for its
+/// content (protected branch, workflow scope).
+fn is_push_permission_denial(message: &str) -> bool {
+    message.contains("Failed to push branch")
+        && [
+            "Permission to",
+            "The requested URL returned error: 403",
+            "The requested URL returned error: 401",
+            "Authentication failed",
+            "could not read Username",
+            "Invalid username or token",
+        ]
+        .iter()
+        .any(|needle| message.contains(needle))
+}
 
 /// Whether a failed push / PR `message` is GitHub refusing a branch that
 /// creates or updates a workflow file with a token lacking the `workflow`
@@ -2496,6 +2568,80 @@ mod tests {
             ),
         ] {
             assert_eq!(is_workflow_scope_rejection(message), expected, "{message}");
+        }
+    }
+
+    /// A push the credentials may not make (`Permission to … denied`) is a
+    /// configuration problem: the version is held back briefly without a
+    /// failure, and the repo's pre-flight check is recorded as failed.
+    #[tokio::test]
+    async fn push_permission_denial_holds_and_fails_the_repo_preflight() {
+        use crate::database::{PreflightStatus, WatchedRepoInfo};
+
+        let db = setup_db().await;
+        db.upsert_watched_repo(&WatchedRepoInfo {
+            name: "",
+            upstream: None,
+            path: "/repo",
+            entrypoint: "/repo/default.nix",
+            base_branch: Some("master"),
+            fork_remote: Some("fork"),
+        })
+        .await
+        .unwrap();
+        let session = db.create_session(SessionMode::Run, None).await.unwrap();
+        let req = request();
+        let attempt = Attempt::new(&db, &session, &req);
+
+        let denial = "Failed to push branch 'update/hello/1.3' to remote 'fork': remote: \
+                      Permission to bot/repo.git denied to bot.\nfatal: unable to access \
+                      'https://github.com/bot/repo.git/': The requested URL returned error: 403";
+        let pr = attempt
+            .tracker
+            .run(UpdatePhase::PrCreation, async {
+                Err::<ProposedPr, _>(anyhow::anyhow!(denial))
+            })
+            .await;
+        let result = attempt.record_pr_outcome(None, pr).await;
+        assert!(
+            matches!(&result, Err(UpdateResult::Skipped(reason)) if reason == PUSH_DENIED_REASON),
+            "{result:?}"
+        );
+        let record = db.get_update_record("", "hello").await.unwrap().unwrap();
+        assert_ne!(record.status, UpdateStatus::Failed);
+        assert_eq!(record.failure_count, 0);
+        assert_eq!(record.skipped_version.as_deref(), Some("1.3"));
+        let preflight = db.repo_preflight("").await.unwrap().unwrap();
+        assert_eq!(preflight.status, PreflightStatus::Failed);
+        assert!(
+            preflight
+                .error
+                .as_deref()
+                .is_some_and(|e| e.starts_with("push: push refused while proposing hello 1.3")),
+            "{preflight:?}"
+        );
+
+        for (message, expected) in [
+            (denial, true),
+            (
+                "Failed to push branch 'b' to remote 'fork': fatal: could not read Username for \
+                 'https://github.com': terminal prompts disabled",
+                true,
+            ),
+            (
+                "Failed to push branch 'b' to remote 'fork': remote: Invalid username or token.",
+                true,
+            ),
+            // Rejected for its content, not the credentials.
+            (
+                "Failed to push branch 'b' to remote 'fork': ! [remote rejected] b -> b \
+                 (protected branch hook declined)",
+                false,
+            ),
+            // A 403 from the PR API, not the push.
+            ("GitHub PR creation failed with status 403 Forbidden", false),
+        ] {
+            assert_eq!(is_push_permission_denial(message), expected, "{message}");
         }
     }
 

@@ -736,6 +736,9 @@ tone status =
         "diverged" ->
             "warn"
 
+        "warn" ->
+            "warn"
+
         "stale" ->
             "warn"
 

@@ -15,10 +15,10 @@ pub(crate) use claude_fix::warn_if_claude_unavailable;
 #[cfg(test)]
 pub(crate) use config::JobExecutor;
 pub use config::{
-    RunConfig, UpdaterServiceConfig, UpdaterStats, shutdown_signal,
+    JobDone, RunConfig, UpdaterServiceConfig, UpdaterStats, shutdown_signal,
     warn_if_branch_concurrency_ignored,
 };
 pub use grouping::{group_jobs, resolve_declarations};
 #[cfg(test)]
 pub(crate) use types::UpdateResult;
-pub use types::{UpdateJob, UpdateRequest};
+pub use types::{JobKey, UpdateJob, UpdateRequest};
