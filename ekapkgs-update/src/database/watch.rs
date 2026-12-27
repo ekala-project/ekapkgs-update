@@ -52,6 +52,44 @@ impl RepoSyncStatus {
     }
 }
 
+/// Outcome of a repository's pre-flight check (`watched_repos.preflight_status`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreflightStatus {
+    /// Every check passed.
+    Ok,
+    /// Updates work, but something is limited (e.g. no `workflow` scope).
+    Warn,
+    /// Updates cannot be proposed: watch dispatches none for the repo.
+    Failed,
+}
+
+impl PreflightStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Warn => "warn",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "ok" => Some(Self::Ok),
+            "warn" => Some(Self::Warn),
+            "failed" => Some(Self::Failed),
+            _ => None,
+        }
+    }
+}
+
+/// A repository's last pre-flight check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoPreflight {
+    pub status: PreflightStatus,
+    pub error: Option<String>,
+    pub checked_at: Option<DateTime<Utc>>,
+}
+
 /// Health of an upstream source as of its last poll (`upstream_sources.health`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceHealth {
@@ -197,10 +235,11 @@ pub struct WatchCycleStats {
     pub packages_observed: usize,
     /// Poll: sources whose latest version changed.
     pub new_releases: usize,
+    /// Poll: update jobs' package updates handed to the update queue. Their
+    /// outcomes are added to the row as they finish
+    /// ([`Database::add_watch_cycle_outcomes`]), usually after the cycle.
     pub dispatched: usize,
-    pub updated: usize,
-    pub failed: usize,
-    /// Poll: session created because updates were dispatched.
+    /// Poll: the update session its updates joined.
     pub session_id: Option<String>,
 }
 
@@ -317,6 +356,55 @@ impl Database {
         .await
         .with_context(|| format!("record sync of watched repo '{name}'"))?;
         Ok(())
+    }
+
+    /// Record a repository's pre-flight check (`status = None` clears it:
+    /// the check does not apply). A repo without a `watched_repos` row (`run`)
+    /// is left alone.
+    pub async fn record_repo_preflight(
+        &self,
+        name: &str,
+        status: Option<PreflightStatus>,
+        error: Option<&str>,
+        report: Option<&str>,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "UPDATE watched_repos SET preflight_status = ?, preflight_error = ?, \
+             preflight_report = ?, preflight_checked_at = ?, updated_at = ? WHERE name = ?",
+        )
+        .bind(status.map(PreflightStatus::as_str))
+        .bind(error)
+        .bind(report)
+        .bind(status.map(|_| now.clone()))
+        .bind(&now)
+        .bind(name)
+        .execute(&self.pool)
+        .await
+        .with_context(|| format!("record pre-flight check of watched repo '{name}'"))?;
+        Ok(())
+    }
+
+    /// A repository's last pre-flight check, if one is recorded.
+    pub async fn repo_preflight(&self, name: &str) -> Result<Option<RepoPreflight>> {
+        let row: Option<(Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT preflight_status, preflight_error, preflight_checked_at FROM watched_repos \
+             WHERE name = ?",
+        )
+        .bind(name)
+        .fetch_optional(&self.pool)
+        .await
+        .with_context(|| format!("read pre-flight check of watched repo '{name}'"))?;
+        Ok(row.and_then(|(status, error, checked_at)| {
+            Some(RepoPreflight {
+                status: PreflightStatus::parse(status.as_deref()?)?,
+                error,
+                checked_at: checked_at
+                    .as_deref()
+                    .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+                    .map(|t| t.with_timezone(&Utc)),
+            })
+        }))
     }
 
     /// Mark a repository as currently being indexed.
@@ -566,8 +654,6 @@ impl Database {
                 packages_observed = ?,
                 new_releases = ?,
                 dispatched = ?,
-                updated = ?,
-                failed = ?,
                 session_id = ?,
                 error = ?
             WHERE id = ?
@@ -582,14 +668,33 @@ impl Database {
         .bind(to_i64(stats.packages_observed))
         .bind(to_i64(stats.new_releases))
         .bind(to_i64(stats.dispatched))
-        .bind(to_i64(stats.updated))
-        .bind(to_i64(stats.failed))
         .bind(stats.session_id.as_deref())
         .bind(error)
         .bind(id)
         .execute(&self.pool)
         .await
         .with_context(|| format!("finish watch cycle {id}"))?;
+        Ok(())
+    }
+
+    /// Count the outcome of updates a poll cycle dispatched. Updates finish
+    /// on their own schedule, during or long after their cycle, so the
+    /// cycle's `updated`/`failed` grow as they do (dry runs count as updated).
+    pub async fn add_watch_cycle_outcomes(
+        &self,
+        id: i64,
+        updated: usize,
+        failed: usize,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE watch_cycles SET updated = updated + ?, failed = failed + ? WHERE id = ?",
+        )
+        .bind(to_i64(updated))
+        .bind(to_i64(failed))
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .with_context(|| format!("count outcomes of watch cycle {id}"))?;
         Ok(())
     }
 
@@ -931,7 +1036,6 @@ mod tests {
             &WatchCycleStats {
                 sources_polled: 3,
                 dispatched: 1,
-                updated: 1,
                 session_id: Some("s1".into()),
                 ..WatchCycleStats::default()
             },

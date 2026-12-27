@@ -26,6 +26,11 @@ pub struct RepoRow {
     pub index_skipped: Option<i64>,
     pub index_errors: Option<i64>,
     pub bootstrapped_at: Option<String>,
+    /// Pre-flight check of the push/PR credentials: `ok`, `warn`, `failed`
+    /// (watch dispatches no updates for the repo), NULL = not applicable.
+    pub preflight_status: Option<String>,
+    pub preflight_error: Option<String>,
+    pub preflight_checked_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
     /// Backlog packages in this repo (computed).
@@ -41,7 +46,8 @@ pub async fn repos(pool: &SqlitePool) -> sqlx::Result<Vec<RepoRow>> {
          r.head_commit, r.head_subject, r.sync_status, r.sync_error, r.last_synced_at, \
          r.index_status, r.index_error, r.last_indexed_at, r.index_duration_ms, \
          r.evaluated_count, r.indexed_count, r.index_skipped, r.index_errors, \
-         r.bootstrapped_at, r.created_at, r.updated_at, \
+         r.bootstrapped_at, r.preflight_status, r.preflight_error, r.preflight_checked_at, \
+         r.created_at, r.updated_at, \
          (SELECT COUNT(*) FROM updates u WHERE u.repo_name = r.name AND {}) AS backlog_count, \
          (SELECT COUNT(DISTINCT i.attr_path) FROM upstream_index i \
           WHERE i.repo_name = r.name) AS index_rows \

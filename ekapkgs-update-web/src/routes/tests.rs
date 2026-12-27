@@ -113,13 +113,16 @@ hash mismatch in fixed-output derivation', '2.31.0', '2.32.0',
 INSERT INTO watched_repos (name, upstream, path, entrypoint, base_branch, fork_remote,
     head_commit, head_subject, sync_status, sync_error, last_synced_at, index_status,
     index_error, last_indexed_at, index_duration_ms, evaluated_count, indexed_count,
-    index_skipped, index_errors, bootstrapped_at, created_at, updated_at) VALUES
+    index_skipped, index_errors, bootstrapped_at, preflight_status, preflight_error,
+    preflight_checked_at, created_at, updated_at) VALUES
   ('', NULL, '/srv/pkgs', '/srv/pkgs/default.nix', NULL, NULL, NULL, NULL, 'unmanaged', NULL,
-    AGO(500), 'ok', NULL, AGO(500), 65000, 1200, 900, 300, 2, AGO(400), AGO(10000), AGO(400)),
+    AGO(500), 'ok', NULL, AGO(500), 65000, 1200, 900, 300, 2, AGO(400), NULL, NULL, NULL,
+    AGO(10000), AGO(400)),
   ('extra', 'https://github.com/example/extra', '/srv/extra', '/srv/extra/pkgs/top-level.nix',
     'main', 'fork', 'deadbeefcafebabe1234567890abcdef12345678', 'curl: 8.9.0 -> 8.10.0', 'ok',
     NULL, AGO(200), 'error', 'nix-eval-jobs exited with status 1', AGO(210), 3000, 10, 4, 6, 0,
-    NULL, AGO(10000), AGO(200));
+    NULL, 'failed', 'push: push to ''fork'' refused: Permission denied', AGO(20), AGO(10000),
+    AGO(200));
 
 INSERT INTO watch_cycles (id, kind, repo_name, started_at, completed_at, duration_ms, status,
     bootstrap, sources_polled, sources_failed, packages_observed, new_releases, dispatched,
@@ -874,6 +877,17 @@ async fn api_watch() {
 
     let watch = api(&app, "/api/watch").await;
     assert_eq!(len(&watch["repos"]), 2);
+    let extra = &watch["repos"][1];
+    assert_eq!(extra["name"], "extra");
+    assert_eq!(extra["preflight_status"], "failed");
+    assert!(
+        extra["preflight_error"]
+            .as_str()
+            .unwrap()
+            .starts_with("push: ")
+    );
+    assert!(extra["preflight_checked_at"].is_string());
+    assert!(watch["repos"][0]["preflight_status"].is_null());
     assert!(watch["kind"].is_null());
     assert_eq!(watch["cycle_total"], 4);
     assert_eq!(watch["cycle_counts"]["all"], 4);

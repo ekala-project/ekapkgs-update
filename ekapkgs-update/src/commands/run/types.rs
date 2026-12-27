@@ -80,6 +80,37 @@ impl UpdateJob {
             UpdateJob::Group(group) => &group.members,
         }
     }
+
+    /// What the job works on: its package, or its group.
+    pub fn key(&self) -> JobKey {
+        match self {
+            UpdateJob::Single(req) => JobKey::Package {
+                repo: req.repo().to_owned(),
+                attr_path: req.attr_path.clone(),
+            },
+            UpdateJob::Group(group) => JobKey::Group {
+                repo: group.lead().repo().to_owned(),
+                root: group.root.clone(),
+            },
+        }
+    }
+}
+
+/// What a job works on. Two jobs with the same key would edit the same
+/// package (or group worktree), so watch never runs them at once.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum JobKey {
+    Package { repo: String, attr_path: String },
+    Group { repo: String, root: String },
+}
+
+impl std::fmt::Display for JobKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            JobKey::Package { attr_path, .. } => f.write_str(attr_path),
+            JobKey::Group { root, .. } => write!(f, "group {root}"),
+        }
+    }
 }
 
 /// Result of an update operation
