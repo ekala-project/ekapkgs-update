@@ -79,6 +79,62 @@ pub struct Args {
     pub command: Commands,
 }
 
+/// Arguments of `flake-update` (own struct: clap builds each `Args` struct in
+/// its own function, keeping `Commands`' builder frame small enough for the
+/// 2 MiB test threads).
+#[derive(clap::Args)]
+pub struct FlakeUpdateArgs {
+    /// Inputs to update (default: all inputs)
+    pub inputs: Vec<String>,
+    /// A `[[repos]]` entry of the config file: its checkout (cloned when
+    /// missing), upstream and fork remote
+    #[arg(long, conflicts_with_all = ["path", "upstream"])]
+    pub repo: Option<String>,
+    /// Checkout of the repository (without --repo; default: the current
+    /// directory). Cloned from --upstream when it is a GitHub repository
+    /// and the directory has no checkout.
+    #[arg(long)]
+    pub path: Option<std::path::PathBuf>,
+    /// Where the PR goes (without --repo): a GitHub repository
+    /// (`owner/repo` or URL), or a git remote of the checkout. Default:
+    /// the current branch's upstream remote.
+    #[arg(long)]
+    pub upstream: Option<String>,
+    /// Remote the branch is pushed to (without --repo)
+    #[arg(long, default_value = "origin")]
+    pub fork: String,
+    /// PR base branch (default: the upstream's default branch)
+    #[arg(long)]
+    pub base: Option<String>,
+    /// Directory of flake.nix, relative to the repository root
+    #[arg(long, default_value = ".")]
+    pub flake_dir: String,
+    /// Build this installable (e.g. `.#checks.x86_64-linux.default`)
+    /// with the updated inputs before proposing; repeatable. A failure
+    /// proposes nothing.
+    #[arg(long = "build", value_name = "INSTALLABLE")]
+    pub build: Vec<String>,
+    /// Run `nix flake check` with the updated inputs before proposing
+    #[arg(long)]
+    pub flake_check: bool,
+    /// Add this label to the PR; repeatable
+    #[arg(long = "label", value_name = "LABEL")]
+    pub labels: Vec<String>,
+    /// Show the update and the PR it would propose; push nothing
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Nix builders for --build/--flake-check (passed as --builders)
+    #[arg(long)]
+    pub builders: Option<String>,
+    /// Max local nix build jobs for --build/--flake-check
+    #[arg(long)]
+    pub max_jobs: Option<usize>,
+    /// Give up on a nix command after this many minutes (0 = no limit;
+    /// default: `[nix] build_timeout_minutes`, else 360)
+    #[arg(long)]
+    pub build_timeout: Option<u64>,
+}
+
 /// Command dispatch and execution logic.
 ///
 /// ## Command Flow
@@ -574,6 +630,13 @@ pub enum Commands {
         #[arg(short, long, default_value = "default.nix")]
         file: String,
     },
+    /// Bump flake inputs (`nix flake update`) and propose the new flake.lock
+    /// as a PR on the upstream repository, on a stable branch
+    /// (`update/flake/<inputs>`) whose open PR is refreshed by later runs.
+    /// Meant for a schedule (NixOS: `services.ekapkgs-update.flakeUpdates`).
+    /// Nothing is proposed when the inputs are current, the open PR already
+    /// proposes the same lock file, or someone added commits to it.
+    FlakeUpdate(FlakeUpdateArgs),
     /// Retry a failed update from preserved worktree
     Retry {
         /// Package attribute path to retry
@@ -1457,6 +1520,41 @@ impl Commands {
                 })
                 .await
             },
+            Commands::FlakeUpdate(args) => {
+                let FlakeUpdateArgs {
+                    inputs,
+                    repo,
+                    path,
+                    upstream,
+                    fork,
+                    base,
+                    flake_dir,
+                    build,
+                    flake_check,
+                    labels,
+                    dry_run,
+                    builders,
+                    max_jobs,
+                    build_timeout,
+                } = args;
+                apply_nix_build_args(builders, max_jobs, &config_file);
+                apply_build_timeout(build_timeout, &config_file);
+                commands::flake_update::flake_update(commands::flake_update::FlakeUpdateOptions {
+                    inputs,
+                    repo,
+                    repos: config_file.repos,
+                    path,
+                    upstream,
+                    fork,
+                    base,
+                    flake_dir,
+                    build,
+                    flake_check,
+                    labels,
+                    dry_run,
+                })
+                .await
+            },
             Commands::Retry {
                 attr_path,
                 repo,
@@ -1780,12 +1878,25 @@ mod tests {
         }
     }
 
+    /// Parse `argv` with `config`'s defaults. On a thread with an 8 MiB stack
+    /// (the main thread's size, where the binary parses): clap's derived
+    /// builder and parser for `Commands` take more than the 2 MiB of a test
+    /// thread in debug builds, and every new subcommand adds to them.
     fn parse(config: &ConfigFile, argv: &[&str]) -> Args {
-        let cmd = apply_config_defaults(Args::command(), config);
-        let matches = cmd
-            .try_get_matches_from(argv)
-            .unwrap_or_else(|e| panic!("{argv:?}: {e}"));
-        Args::from_arg_matches(&matches).unwrap()
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(8 << 20)
+                .spawn_scoped(scope, || {
+                    let cmd = apply_config_defaults(Args::command(), config);
+                    let matches = cmd
+                        .try_get_matches_from(argv)
+                        .unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+                    Args::from_arg_matches(&matches).unwrap()
+                })
+                .expect("spawn parser thread")
+                .join()
+                .unwrap_or_else(|e| std::panic::resume_unwind(e))
+        })
     }
 
     fn config() -> ConfigFile {

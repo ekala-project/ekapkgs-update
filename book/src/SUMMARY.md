@@ -9,6 +9,7 @@
 - [Usage](./usage.md)
   - [Manual Updates](./usage/manual-updates.md)
   - [Daemon Mode](./usage/daemon-mode.md)
+  - [Flake Input Bumps](./usage/flake-input-bumps.md)
 - [Passthru Attributes](./passthru-attributes.md)
   - [Skip Updates](./passthru-attributes/skip.md)
   - [Semver Strategy](./passthru-attributes/semver-strategy.md)

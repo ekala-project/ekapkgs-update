@@ -94,6 +94,7 @@ ekapkgs-update/                     # Main CLI crate
         checks.rs                   #   Check implementations (symlinks, layout, RPATH, shebangs, .pc files, etc.)
         report.rs                   #   Terminal (ANSI), markdown (PR body), and JSON formatters
       review.rs                     # PR review: checkout, build, test, agent review, merge
+      flake_update/                 # `flake-update`: scheduled `nix flake update` → flake.lock PR (mod.rs workflow; lock.rs pure lock graph/diff/refs; message.rs branch key, commit/PR texts)
       review_referrers.rs           # `review --direct-referrers`: eval-jobs pass, select packages consuming the PR's packages
       migrate/                      # nixpkgs → ekapkgs paradigm migration (arguments.rs, final_attrs.rs, transforms.rs)
       pr_enhancements.rs            # PrEnhancementsConfig (CVE, Repology, rebuilds, Cachix, audit)
@@ -317,6 +318,7 @@ Config: [[repos]] (name, upstream, entrypoint, select, eval_entrypoint, fork, pa
 - `security.label` / `security.minSeverity` (default `security` / `high`) are passed to run and watch as `--security-label` / `--security-min-severity`.
 - Run/watch use `ProtectSystem=strict`; `ReadWritePaths` (`runWritablePaths`/`watchWritablePaths`) adds the `packagesFile` directory, each watched repo's parent (so it can be cloned) and `writablePaths`, all `-`-prefixed (skipped while missing).
 - `packagesFile` is an absolute path string (`strMatching "/.*"`), not `types.path`: a path literal would be copied into the store alone, outside its git checkout.
+- `flakeUpdates.<name>`: scheduled flake input bumps (see Flake Input Bumps); assertions: exactly one of `repo`/`upstream`, `repo` names a `watch.repos` entry, `path` only with `upstream`, unit-safe names. The jobs' units live in `flakeUpdatesModule` (imported; they define `systemd.services` as a whole, which the main config block cannot also do).
 - `extraPackages`: added to the run/watch services' `PATH` (e.g. `pkgs.claude-code` for `--claude-fix`; `environment.systemPackages` is not visible to services).
 - `git.userName`/`git.userEmail`/`git.githubTokenCredentialHelper`: a generated git config (`GIT_CONFIG_SYSTEM`) with the commit identity and a credential helper that answers github.com HTTPS auth with `GITHUB_TOKEN` from `environmentFile`.
 
@@ -548,6 +550,18 @@ Dashboard: `/api/failures` takes `category=` and returns `facets.categories` (`[
 
 - **Worktrees** (default): Each update in an isolated git worktree. Full concurrency and PR support.
 - **Branch**: Direct commits to the current branch. No PRs. Updates run one at a time: `updater_concurrency` (`commands/run/config.rs`) clamps `--concurrent-updates` to 1 in `run_service`, for both `run` and `watch`, and logs a warning. The checker still uses the requested value. All updates share one working tree, and `branch_git::DirtySnapshot` treats every path dirtied after an update started as that update's own. Deletions the update already staged (a Claude fix's `git rm`) are not passed to `git add`, whose unmatched pathspec would abort it, and a failed `git add` fails and reverts the update rather than committing a partial index. The commit is limited to the update's own paths (`branch_git::commit_paths`, `git commit -- <paths>`), so changes the user staged beforehand stay staged and out of it. Two updates in flight would commit each other's files, or revert them mid-build. Git operations are also serialized via `Arc<Mutex<()>>`. Update groups commit one commit per member on the branch and, when they fail, reset the branch to where the group started (only over the group's own commits; see Update Groups).
+
+### Flake Input Bumps (`commands/flake_update/`)
+
+`ekapkgs-update flake-update [INPUTS…]` bumps flake inputs and proposes the new `flake.lock` upstream; the NixOS module's `flakeUpdates.<name>` gives each job a oneshot `ekapkgs-update-flake-<name>.service` with a timer (`startAt = schedule`, `Persistent`, `RandomizedDelaySec = randomizedDelay`), passing `--config-file` = the watch config (it carries `[[repos]]`). Scheduling is systemd's; the binary has no scheduler.
+
+- **Target** (`resolve_target`): `--repo <name>` (a `[[repos]]` entry, `watch::provision_repo`: cloned when missing, fork remote created), `--upstream owner/repo` (provisioned through a synthetic `RepoConfig` whose entry point is `<flake-dir>/flake.nix`, cloned into `--path`), or an existing checkout (`--path`/cwd; `--upstream <remote>` or the branch's upstream, like `run`). Only GitHub upstreams.
+- **Isolation**: the base branch (and the open PR's `refs/pull/N/head`) are fetched from `https://github.com/<owner>/<repo>.git` into private refs (`refs/ekapkgs-flake/<owner>/<repo>/<key>/{base,pr}`), and the bump runs in a worktree detached at the base (`git::create_worktree_at`, `flake-<owner>+<repo>+<key>`, owner marker like update worktrees). The checkout's `HEAD` is never read or moved, so it needs no checkout lock and is safe beside watch. Worktree and refs are removed at the end.
+- **Scope** (`message::Scope`): sorted inputs + flake dir; `key()` (`corepkgs+python`, `all`, `dev:nixpkgs`) names the branch `update/flake/<key>` (`git::flake_branch_name`), worktree and refs; `title()` (`flake.lock: update corepkgs`) is stable, so a refreshed PR keeps it.
+- **Lock graph** (`lock.rs`, pure, table-tested): inputs by path from the root (`ekapkgs/corepkgs`), `follows` edges not walked; `check_requested` refuses unknown inputs and inputs that follow another; `diff` compares `locked` attrs; `Locked` renders nix-style references, dates, commit and compare URLs (GitHub, GitLab incl. custom hosts, SourceHut; `git+https://github.com/…` counts as GitHub).
+- **nix**: `nix --extra-experimental-features "nix-command flakes" flake update …` through `nix::command::nix_output` (the `--build-timeout`), with `access-tokens = github.com=<token>` appended to `NIX_CONFIG` (`auth::read_token`; an existing `access-tokens` setting wins). `--flake-check`/`--build <installable>` use the extra nix build args; a failure proposes nothing and the command fails.
+- **PR**: commits only the lock file (`git::commit_message_with_body`, body = nix's `Flake lock file updates:` summary, as the GitHub App's bot via `github_git_env`), `force_push_branch` to the fork, then `update_pull_request` of the open PR from the branch or `create_pull_request_with_options`, plus `--label`s. Skipped (exit 0): no change; the open PR has more than one commit (`commits`: someone added work, never force-pushed over); the open PR already proposes the same lock blob and its parent's lock equals the current base's (`already_proposed`, so daily schedules do not re-push identical bumps). `--dry-run` prints the PR and pushes nothing (works without a token).
+- Not recorded in the database (no session, no dashboard rows); the journal of the unit is the record.
 
 ### PR Review (`commands/review.rs`)
 

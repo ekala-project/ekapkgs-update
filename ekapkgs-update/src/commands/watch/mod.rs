@@ -463,7 +463,7 @@ async fn record_provision_failure(db: &Database, config: &RepoConfig, error: &an
 
 /// Parse a repo `upstream` setting: a GitHub URL (`github.com/owner/repo`,
 /// `https://…`, `git@github.com:…`) or the `owner/repo` shorthand.
-fn parse_upstream(upstream: &str) -> Option<GithubRepo> {
+pub(crate) fn parse_upstream(upstream: &str) -> Option<GithubRepo> {
     if let Some(repo) = parse_github_url(upstream) {
         return Some(repo);
     }
@@ -494,7 +494,7 @@ fn absolute(path: &Path) -> anyhow::Result<PathBuf> {
 ///
 /// Existing checkouts are fetched and fast-forwarded by [`sync`] at
 /// startup, before each index build and before each batch of updates.
-async fn provision_repo(config: &RepoConfig) -> anyhow::Result<ResolvedRepo> {
+pub(crate) async fn provision_repo(config: &RepoConfig) -> anyhow::Result<ResolvedRepo> {
     // Parse upstream URL to get owner/repo
     let github_repo = parse_upstream(&config.upstream).ok_or_else(|| {
         anyhow::anyhow!(

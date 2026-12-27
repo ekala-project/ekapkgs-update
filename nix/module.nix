@@ -189,6 +189,248 @@ let
       ${lib.escapeShellArgs cfg.watch.extraArgs}
   '';
 
+  # ── Scheduled flake input bumps (flakeUpdates) ───────────────────────
+  watchRepoByName = name: lib.findFirst (r: r.name == name) null cfg.watch.repos;
+
+  # The checkout a job works in: its watch repo's, its own `path`, or a
+  # directory under the state directory (cloned from `upstream`).
+  flakeJobPath =
+    name: job:
+    if job.repo != null then
+      (watchRepoByName job.repo).path or null
+    else if job.path != null then
+      job.path
+    else
+      "/var/lib/${cfg.stateDirectory}/flake-repos/${name}";
+
+  flakeJobArgs =
+    name: job:
+    [
+      "flake-update"
+      "--config-file"
+      "${watchConfigFile}"
+      "--flake-dir"
+      job.flakeDir
+    ]
+    ++ (
+      if job.repo != null then
+        [
+          "--repo"
+          job.repo
+        ]
+      else
+        [
+          "--upstream"
+          job.upstream
+          "--path"
+          (flakeJobPath name job)
+          "--fork"
+          job.fork
+        ]
+    )
+    ++ lib.optionals (job.base != null) [
+      "--base"
+      job.base
+    ]
+    ++ lib.concatMap (i: [
+      "--build"
+      i
+    ]) job.build
+    ++ lib.optional job.flakeCheck "--flake-check"
+    ++ lib.concatMap (l: [
+      "--label"
+      l
+    ]) job.labels
+    ++ job.extraArgs
+    ++ lib.optionals (job.inputs != [ ]) ([ "--" ] ++ job.inputs);
+
+  flakeJobScript =
+    name: job:
+    pkgs.writeShellScript "ekapkgs-update-flake-${name}" ''
+      set -eu
+      ${githubAppEnv}
+      exec ${cfg.package}/bin/ekapkgs-update ${lib.escapeShellArgs (flakeJobArgs name job)}
+    '';
+
+  flakeJobWritablePaths =
+    name: job:
+    nixDaemonPaths
+    ++ optionalPaths (
+      let
+        path = flakeJobPath name job;
+      in
+      lib.optional (path != null && lib.hasPrefix "/" path) (dirOf path)
+    )
+    ++ optionalPaths cfg.writablePaths;
+
+  flakeUpdateType = lib.types.submodule (
+    { name, ... }:
+    {
+      options = {
+        repo = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          example = "ekapkgs";
+          description = ''
+            Name of a {option}`services.ekapkgs-update.watch.repos` entry
+            whose flake inputs are bumped: its checkout (cloned when
+            missing), upstream and fork remote are used. Set either this or
+            {option}`upstream`.
+          '';
+        };
+        upstream = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          example = "github.com/ekala-project/ekapkgs";
+          description = ''
+            GitHub repository (`owner/repo` or URL) to propose the bump to,
+            for repositories that are not watched. Cloned into
+            {option}`path` when missing. Set either this or {option}`repo`.
+          '';
+        };
+        path = lib.mkOption {
+          type = lib.types.nullOr (lib.types.strMatching "/.*");
+          default = null;
+          example = "/var/lib/ekapkgs-update/flake-repos/infra";
+          description = ''
+            Checkout used with {option}`upstream`. Defaults to
+            `/var/lib/<stateDirectory>/flake-repos/<name>`.
+          '';
+        };
+        fork = lib.mkOption {
+          type = lib.types.str;
+          default = "origin";
+          description = ''
+            Git remote the branch is pushed to (with {option}`upstream`; a
+            watched repo uses its own `fork`). A missing remote other than
+            `origin` is created as a fork through the GitHub API.
+          '';
+        };
+        base = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "PR base branch. Defaults to the upstream's default branch.";
+        };
+        inputs = lib.mkOption {
+          type = lib.types.listOf lib.types.str;
+          default = [ ];
+          example = [ "corepkgs" ];
+          description = ''
+            Flake inputs to bump (`nix flake update <inputs>`). Empty bumps
+            every input.
+          '';
+        };
+        flakeDir = lib.mkOption {
+          type = lib.types.str;
+          default = ".";
+          description = "Directory of `flake.nix`, relative to the repository root.";
+        };
+        schedule = lib.mkOption {
+          type = lib.types.str;
+          default = "weekly";
+          example = "Mon *-*-* 04:00:00";
+          description = ''
+            When to attempt the bump: a systemd calendar expression
+            (`OnCalendar=`, see {manpage}`systemd.time(7)`). Missed runs
+            (machine off) are caught up at boot.
+          '';
+        };
+        randomizedDelay = lib.mkOption {
+          type = lib.types.str;
+          default = "0";
+          example = "1h";
+          description = "`RandomizedDelaySec=` of the job's timer.";
+        };
+        build = lib.mkOption {
+          type = lib.types.listOf lib.types.str;
+          default = [ ];
+          example = [ ".#checks.x86_64-linux.default" ];
+          description = ''
+            Installables built with the updated inputs before the PR is
+            proposed. A failure proposes nothing and fails the unit.
+          '';
+        };
+        flakeCheck = lib.mkOption {
+          type = lib.types.bool;
+          default = false;
+          description = "Run `nix flake check` with the updated inputs before proposing.";
+        };
+        labels = lib.mkOption {
+          type = lib.types.listOf lib.types.str;
+          default = [ ];
+          example = [ "dependencies" ];
+          description = "Labels added to the PR.";
+        };
+        extraArgs = lib.mkOption {
+          type = lib.types.listOf lib.types.str;
+          default = [ ];
+          example = [ "--dry-run" ];
+          description = "Additional arguments to `ekapkgs-update flake-update`.";
+        };
+      };
+    }
+  );
+
+  # The flake jobs' units, a module of their own: they define
+  # `systemd.services`/`systemd.timers` as a whole, which the main config
+  # block (defining individual services) cannot also do.
+  flakeUpdatesModule = {
+    config = lib.mkIf cfg.enable {
+      # Scheduled flake input bumps: one oneshot service + timer per job.
+      systemd.services = lib.mapAttrs' (
+        name: job:
+        lib.nameValuePair "ekapkgs-update-flake-${name}" {
+          description = "ekapkgs-update flake input bump (${name})";
+          startAt = job.schedule;
+          after = [ "network-online.target" ];
+          wants = [ "network-online.target" ];
+
+          path = servicePath;
+
+          environment.GIT_CONFIG_SYSTEM = "${gitConfigFile}";
+
+          serviceConfig = {
+            Type = "oneshot";
+            ExecStart = "${flakeJobScript name job}";
+
+            User = cfg.user;
+            Group = cfg.group;
+
+            StateDirectory = cfg.stateDirectory;
+            StateDirectoryMode = "0750";
+            WorkingDirectory = "/var/lib/${cfg.stateDirectory}";
+
+            EnvironmentFile = lib.optional (cfg.environmentFile != null) cfg.environmentFile;
+            LoadCredential = githubAppCredentials;
+
+            NoNewPrivileges = true;
+            ProtectSystem = "strict";
+            ProtectHome = true;
+            PrivateTmp = true;
+            PrivateDevices = true;
+            ProtectKernelTunables = true;
+            ProtectKernelModules = true;
+            ProtectControlGroups = true;
+            RestrictSUIDSGID = true;
+            LockPersonality = true;
+
+            ReadWritePaths = flakeJobWritablePaths name job;
+          };
+        }
+      ) cfg.flakeUpdates;
+
+      systemd.timers = lib.mapAttrs' (
+        name: job:
+        lib.nameValuePair "ekapkgs-update-flake-${name}" {
+          timerConfig = {
+            Persistent = true;
+            RandomizedDelaySec = job.randomizedDelay;
+          };
+        }
+      ) cfg.flakeUpdates;
+    };
+  };
+
   # Helper script: inject credentials into env, then exec the daemon.
   startScript = pkgs.writeShellScript "ekapkgs-update-start" ''
     set -eu
@@ -328,6 +570,8 @@ let
 
 in
 {
+  imports = [ flakeUpdatesModule ];
+
   options.services.ekapkgs-update = {
     enable = lib.mkEnableOption "the ekapkgs-update automated package-update daemon";
 
@@ -901,6 +1145,38 @@ in
         '';
       };
     };
+
+    flakeUpdates = lib.mkOption {
+      type = lib.types.attrsOf flakeUpdateType;
+      default = { };
+      description = ''
+        Scheduled flake input bumps. Each entry gets a oneshot service
+        (`ekapkgs-update-flake-<name>.service`) and a timer firing on its
+        {option}`schedule`, running `ekapkgs-update flake-update`: the
+        inputs are updated with `nix flake update` in a worktree of the
+        upstream's base branch, and the new `flake.lock` is pushed to the
+        fork and proposed as a PR (stable branch `update/flake/<inputs>`,
+        whose open PR later runs refresh). Nothing is proposed when the
+        inputs are current, the open PR already proposes the same lock file,
+        or someone pushed commits to it. Uses the same GitHub credentials as
+        the other services.
+      '';
+      example = lib.literalExpression ''
+        {
+          ekapkgs-corepkgs = {
+            repo = "ekapkgs"; # a watch.repos entry
+            inputs = [ "corepkgs" ];
+            schedule = "daily";
+          };
+          infra = {
+            upstream = "github.com/example/infra";
+            schedule = "Mon *-*-* 04:00:00";
+            flakeCheck = true;
+            labels = [ "dependencies" ];
+          };
+        }
+      '';
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -963,7 +1239,39 @@ in
         `evalEntrypoint` (e.g. "default.nix"), because attribute paths from the
         selected set must be evaluated against a file where they resolve.
       '';
-    }) cfg.watch.repos;
+    }) cfg.watch.repos
+    ++ lib.concatLists (
+      lib.mapAttrsToList (name: job: [
+        {
+          assertion = builtins.match "[A-Za-z0-9][A-Za-z0-9_-]*" name != null;
+          message = ''
+            services.ekapkgs-update.flakeUpdates.${name}: names may contain
+            ASCII letters, digits, `-` and `_` (they name systemd units).
+          '';
+        }
+        {
+          assertion = (job.repo != null) != (job.upstream != null);
+          message = ''
+            services.ekapkgs-update.flakeUpdates.${name}: set exactly one of
+            `repo` (a watch.repos entry) and `upstream`.
+          '';
+        }
+        {
+          assertion = job.repo != null -> watchRepoByName job.repo != null;
+          message = ''
+            services.ekapkgs-update.flakeUpdates.${name}: `repo` must name an
+            entry of services.ekapkgs-update.watch.repos (got "${toString job.repo}").
+          '';
+        }
+        {
+          assertion = job.repo != null -> job.path == null;
+          message = ''
+            services.ekapkgs-update.flakeUpdates.${name}: `path` is only used
+            with `upstream`; a watched repo uses its own checkout.
+          '';
+        }
+      ]) cfg.flakeUpdates
+    );
 
     nixpkgs.overlays = [
       (import ./overlay.nix)
