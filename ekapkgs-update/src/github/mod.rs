@@ -748,6 +748,63 @@ pub async fn merge_pull_request(
 ///
 /// GitHub's fork API is idempotent — calling it when a fork already exists
 /// returns the existing fork rather than creating a duplicate.
+/// What the API says about a repository (the pre-flight check's view).
+#[derive(Debug, Clone, Deserialize)]
+pub struct RepoInfo {
+    pub full_name: String,
+    #[serde(default)]
+    pub fork: bool,
+    /// The repository it was forked from (forks only).
+    #[serde(default)]
+    pub parent: Option<RepoParent>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RepoParent {
+    pub full_name: String,
+}
+
+/// Fetch `owner/repo`, plus the token's classic OAuth scopes when GitHub
+/// reports them (`X-OAuth-Scopes`: classic personal access tokens; `None`
+/// for fine-grained tokens and installation tokens). A non-success status is
+/// an [`HttpStatusError`].
+pub async fn get_repo_info(
+    owner: &str,
+    repo: &str,
+    token: &str,
+) -> anyhow::Result<(RepoInfo, Option<Vec<String>>)> {
+    let url = format!("https://api.github.com/repos/{owner}/{repo}");
+    let client = crate::http::client();
+    let response = github_request_builder(&client, reqwest::Method::GET, &url, Some(token))
+        .send()
+        .await
+        .with_context(|| format!("GET {url}"))?;
+    if !response.status().is_success() {
+        let err = HttpStatusError::from_response("GitHub repository lookup", &response);
+        return Err(anyhow::Error::new(err).context(format!("GET {url}")));
+    }
+    let scopes = response
+        .headers()
+        .get("x-oauth-scopes")
+        .and_then(|v| v.to_str().ok())
+        .map(parse_oauth_scopes);
+    let info = response
+        .json()
+        .await
+        .with_context(|| format!("decode JSON from {url}"))?;
+    Ok((info, scopes))
+}
+
+/// `X-OAuth-Scopes: repo, workflow` → `["repo", "workflow"]`.
+pub fn parse_oauth_scopes(header: &str) -> Vec<String> {
+    header
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 pub async fn ensure_fork_exists(owner: &str, repo: &str, token: &str) -> anyhow::Result<String> {
     let url = format!("https://api.github.com/repos/{owner}/{repo}/forks");
     debug!("Ensuring fork exists for {}/{}", owner, repo);

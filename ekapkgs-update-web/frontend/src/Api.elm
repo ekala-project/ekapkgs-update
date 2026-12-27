@@ -579,6 +579,9 @@ type alias Repo =
     , indexSkipped : Maybe Int
     , indexErrors : Maybe Int
     , bootstrappedAt : Maybe String
+    , preflightStatus : Maybe String
+    , preflightError : Maybe String
+    , preflightCheckedAt : Maybe String
     , createdAt : String
     , updatedAt : String
     , backlogCount : Int
@@ -609,6 +612,9 @@ repo =
         |> mint "index_skipped"
         |> mint "index_errors"
         |> mstr "bootstrapped_at"
+        |> mstr "preflight_status"
+        |> mstr "preflight_error"
+        |> mstr "preflight_checked_at"
         |> str "created_at"
         |> str "updated_at"
         |> int "backlog_count"

@@ -739,7 +739,7 @@ async fn get_upstream_remote(cwd: Option<&Path>, branch: &str) -> anyhow::Result
 }
 
 /// Get the URL for a git remote
-async fn get_remote_url(cwd: Option<&Path>, remote: &str) -> anyhow::Result<String> {
+pub async fn get_remote_url(cwd: Option<&Path>, remote: &str) -> anyhow::Result<String> {
     let output = run_git(cwd, ["remote", "get-url", remote]).await?;
 
     if !output.status.success() {
@@ -764,7 +764,7 @@ pub async fn github_git_env(
     cwd: Option<&Path>,
     remote: &str,
 ) -> anyhow::Result<Vec<(String, String)>> {
-    if crate::github::auth::app().is_none() {
+    if !crate::github::auth::manages_git_credentials() {
         return Ok(Vec::new());
     }
     let url = get_remote_url(cwd, remote).await?;

@@ -12,12 +12,15 @@
 //! 3. The first observation of a package records its baseline and dispatches
 //!    nothing (observe-only bootstrap). Later releases newer than the
 //!    baseline are dispatched to the updater service.
-//! 4. Updates are dispatched as soon as their source has been polled, so they
-//!    build while the rest of the sweep is still polling. An update session
-//!    (and its updater service) is created on a cycle's first dispatch. Each
-//!    managed checkout is fast-forwarded before its repo's first update of
-//!    the cycle, so update worktrees (created from `HEAD`) start from the
-//!    current upstream branch. The cycle ends when every update has finished.
+//! 4. Updates are handed to the update queue ([`updates`]) as soon as their
+//!    source has been polled. The queue runs them, and owns the update
+//!    sessions, independently of poll cycles: a cycle ends when its sweep is
+//!    done, not when its updates are, so a slow build never delays the next
+//!    poll or re-index. A package already queued or being updated is not
+//!    dispatched again. Each managed checkout is fast-forwarded before its
+//!    repo's first update of the cycle (unless the checkout is busy), so
+//!    update worktrees (created from `HEAD`) start from the current upstream
+//!    branch.
 //! 5. Every `head_check_interval`, a background task re-indexes each repo
 //!    whose upstream branch moved past the commit its index was built from
 //!    (e.g. a merged PR), see [`refresh`]. Poll cycles reload the sources
@@ -26,6 +29,11 @@
 //! 7. Every `pr_check_interval`, a background task asks GitHub about the
 //!    PRs still recorded as open, withdrawing closed ones and announcing
 //!    merged ones to the head watcher, see [`prs`].
+//! 8. In worktree mode, each repo with a GitHub upstream gets a pre-flight
+//!    check of its push and PR credentials ([`crate::commands::preflight`])
+//!    at startup and before poll cycles (failed repos every cycle, others
+//!    when their check is older than [`PREFLIGHT_MAX_AGE`]). No updates are
+//!    dispatched for a repo whose check failed.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
@@ -46,15 +54,13 @@ use super::feeds::{
 };
 use super::prs;
 use super::refresh::{self, index_config, index_repo_locked};
+use super::updates::{CycleRef, QueueHandle, Submitted, UpdateQueue};
 use super::webhook::{self, WebhookState};
 use super::{ResolvedRepo, sync};
-use crate::commands::run::{
-    UpdateJob, UpdateRequest, UpdaterServiceConfig, UpdaterStats, group_jobs,
-};
+use crate::commands::run::{UpdateJob, UpdateRequest, UpdaterServiceConfig, group_jobs};
 use crate::database::{
-    Database, RepoIndexState, SessionMode, SessionStatus, SourceHealth, SourcePoll,
-    SourcePollState, UpdateRecord, UpstreamIndexEntry, WatchCycleKind, WatchCycleStats,
-    effective_current_version,
+    Database, RepoIndexState, SourceHealth, SourcePoll, SourcePollState, UpdateRecord,
+    UpstreamIndexEntry, WatchCycleKind, WatchCycleStats, effective_current_version,
 };
 use crate::vcs_sources::{Release, compare_version_components, find_explicit_release};
 
@@ -68,11 +74,12 @@ const MIN_INTERVAL: Duration = Duration::from_secs(60);
 const NOT_FOUND_RECHECK: Duration = Duration::from_secs(24 * 60 * 60);
 /// Longest wait between polls of a source that keeps failing.
 const MAX_FAILURE_BACKOFF: Duration = Duration::from_secs(24 * 60 * 60);
+/// Healthy repos' pre-flight checks are repeated when older than this
+/// (failed ones before every poll cycle).
+const PREFLIGHT_MAX_AGE: Duration = Duration::from_secs(60 * 60);
 /// Repos due for re-indexing within this much of each other are re-indexed
 /// together.
 const INDEX_SLACK: Duration = Duration::from_secs(5 * 60);
-/// How long a signal waits for aborted updates to stop.
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 
 /// `(repo, attr_path, version)` already reported by a dry-run dispatch.
 type DryRunReported = HashSet<(String, String, String)>;
@@ -111,10 +118,11 @@ fn source_poller(db: &Database, repos: &[ResolvedRepo]) -> Poller {
 /// Run the watch event loop until `shutdown` resolves (the caller passes
 /// [`crate::commands::run::shutdown_signal`]: SIGINT or SIGTERM).
 ///
-/// A signal during a poll cycle stops dispatching, aborts the cycle's updater
-/// service (and the updates in flight) and closes its session as
-/// `cancelled`; `recover_interrupted_watch_state` remains the fallback for a
-/// killed process.
+/// A signal stops dispatching (a poll cycle in progress is recorded as
+/// interrupted), aborts the update queue's service (and the updates in
+/// flight) and closes its session as `cancelled`;
+/// `recover_interrupted_watch_state` remains the fallback for a killed
+/// process.
 pub async fn run_watch_loop(
     repos: Arc<Vec<ResolvedRepo>>,
     db: Database,
@@ -136,6 +144,30 @@ pub async fn run_watch_loop(
         info!("Received {}, shutting down watch service...", signal);
         let _ = stop_tx.send(true);
     });
+
+    // Pre-flight checks apply where updates are pushed and proposed.
+    let gate_preflight = updater_config.commit_strategy == crate::cli::CommitStrategy::Worktrees;
+    let preflight_targets: Vec<_> = repos
+        .iter()
+        .filter(|r| gate_preflight && r.pr_config.is_some())
+        .map(ResolvedRepo::preflight_target)
+        .collect();
+    for repo in repos
+        .iter()
+        .filter(|r| !(gate_preflight && r.pr_config.is_some()))
+    {
+        if let Err(e) = db.record_repo_preflight(&repo.name, None, None, None).await {
+            debug!(
+                "[{}] Failed to clear pre-flight check: {:#}",
+                repo.label(),
+                e
+            );
+        }
+    }
+    tokio::select! {
+        () = refresh_preflight(&db, &preflight_targets, Duration::ZERO) => {},
+        () = stopped(&mut stop) => return Ok(()),
+    }
 
     let all: Vec<&ResolvedRepo> = repos.iter().collect();
     let mut next_index: HashMap<String, tokio::time::Instant> = tokio::select! {
@@ -203,6 +235,10 @@ pub async fn run_watch_loop(
     // would report (and open a session for) the same releases again.
     let mut dry_run_reported = DryRunReported::new();
     let scan_cves = !updater_config.pr_enhancements.skip_cve_check;
+    let dry_run = updater_config.dry_run;
+    // Updates run on their own: poll cycles only hand them over.
+    let queue = UpdateQueue::spawn(db.clone(), updater_config, session_config, stop.clone());
+    let mut cycles = CycleTokens::default();
 
     loop {
         // Each repo is re-indexed when its own index expires (a restart may
@@ -216,14 +252,22 @@ pub async fn run_watch_loop(
             _ = poll_ticker.tick() => {
                 // The head watcher may have re-indexed since the last cycle.
                 sources = load_sources(&db, Some(sources)).await;
+                // Failed repos may have been fixed; an update may have found
+                // a push refused since the last check.
+                tokio::select! {
+                    () = refresh_preflight(&db, &preflight_targets, PREFLIGHT_MAX_AGE) => {},
+                    () = stopped(&mut stop) => {},
+                }
                 run_poll_cycle(
                     &sources,
                     poll_interval,
                     source_poller(&db, &repos),
                     &repos,
                     &db,
-                    &updater_config,
-                    &session_config,
+                    &queue.handle(),
+                    cycles.next(),
+                    dry_run,
+                    gate_preflight,
                     &mut dry_run_reported,
                     &stop,
                 )
@@ -267,8 +311,58 @@ pub async fn run_watch_loop(
     {
         task.abort();
     }
+    // The stop signal cancels the queue's updates and closes its session.
+    queue.close().await;
     info!("Watch service stopped");
     Ok(())
+}
+
+/// Run the pre-flight checks of `targets` that are due: never checked,
+/// failed, or older than `max_age`.
+async fn refresh_preflight(
+    db: &Database,
+    targets: &[crate::commands::preflight::PreflightTarget],
+    max_age: Duration,
+) {
+    let now = Utc::now();
+    for target in targets {
+        let last = db.repo_preflight(&target.name).await.unwrap_or_else(|e| {
+            warn!(
+                "[{}] Failed to read pre-flight check: {:#}",
+                target.label(),
+                e
+            );
+            None
+        });
+        if preflight_due(last.as_ref(), now, max_age) {
+            crate::commands::preflight::check_and_record(db, target).await;
+        }
+    }
+}
+
+/// Whether a repo's pre-flight check should run again.
+fn preflight_due(
+    last: Option<&crate::database::RepoPreflight>,
+    now: DateTime<Utc>,
+    max_age: Duration,
+) -> bool {
+    let Some(last) = last else { return true };
+    if last.status == crate::database::PreflightStatus::Failed {
+        return true;
+    }
+    last.checked_at
+        .is_none_or(|at| (now - at).to_std().is_ok_and(|age| age >= max_age))
+}
+
+/// Hands out [`CycleRef::token`]s.
+#[derive(Default)]
+struct CycleTokens(u64);
+
+impl CycleTokens {
+    fn next(&mut self) -> u64 {
+        self.0 += 1;
+        self.0
+    }
 }
 
 /// Refresh known vulnerabilities after a poll cycle (`--skip-cve` disables it).
@@ -989,8 +1083,10 @@ async fn run_poll_cycle(
     poller: Poller,
     repos: &[ResolvedRepo],
     db: &Database,
-    updater_config: &UpdaterServiceConfig,
-    session_config: &serde_json::Value,
+    queue: &QueueHandle,
+    token: u64,
+    dry_run: bool,
+    gate_preflight: bool,
     dry_run_reported: &mut DryRunReported,
     stop: &Stop,
 ) {
@@ -1009,16 +1105,21 @@ async fn run_poll_cycle(
         .ok();
     let started = Instant::now();
     let mut stats = WatchCycleStats::default();
+    let cycle = CycleRef {
+        token,
+        id: cycle_id,
+    };
     let result = poll_cycle(
         &due,
         sources.len(),
         poller,
         repos,
         db,
-        updater_config,
-        session_config,
+        queue,
+        cycle,
+        dry_run,
+        gate_preflight,
         dry_run_reported,
-        cycle_id,
         &mut stats,
         stop.clone(),
     )
@@ -1030,15 +1131,13 @@ async fn run_poll_cycle(
     } else if stats.dispatched > 0 || stats.bootstrap {
         info!(
             "Poll cycle complete in {:.0?}: {} sources ({} failed), {} packages observed, \
-             {} new releases, {} dispatched ({} updated, {} failed){}",
+             {} new releases, {} dispatched{}",
             started.elapsed(),
             stats.sources_polled,
             stats.sources_failed,
             stats.packages_observed,
             stats.new_releases,
             stats.dispatched,
-            stats.updated,
-            stats.failed,
             if stats.bootstrap {
                 "; baselines recorded"
             } else {
@@ -1068,10 +1167,11 @@ async fn poll_cycle(
     poller: Poller,
     repos: &[ResolvedRepo],
     db: &Database,
-    updater_config: &UpdaterServiceConfig,
-    session_config: &serde_json::Value,
+    queue: &QueueHandle,
+    cycle: CycleRef,
+    dry_run: bool,
+    gate_preflight: bool,
     dry_run_reported: &mut DryRunReported,
-    cycle_id: Option<i64>,
     stats: &mut WatchCycleStats,
     mut stop: Stop,
 ) -> anyhow::Result<()> {
@@ -1095,18 +1195,13 @@ async fn poll_cycle(
         });
     }
 
-    // Updates start as soon as a polled source yields one, so building
+    // Updates are queued as soon as a polled source yields one, so building
     // overlaps with the rest of the sweep instead of waiting for it. Members
     // of update groups are held until the sweep is done and then dispatched
     // per group (with the group's other outdated members).
-    let mut dispatcher = Dispatcher::new(
-        repos,
-        db,
-        updater_config,
-        session_config,
-        cycle_id,
-        dry_run_reported,
-    );
+    let mut dispatcher = Dispatcher::new(repos, db, queue, cycle, dry_run, dry_run_reported);
+    // Dry runs push nothing, so they are not held back.
+    dispatcher.gate_preflight = gate_preflight && !dry_run;
     let mut packages_observed = 0;
     let mut backoff = 0;
     let mut observed_repos: HashSet<String> = HashSet::new();
@@ -1118,7 +1213,7 @@ async fn poll_cycle(
             biased;
             () = stopped(&mut stop) => {
                 tasks.abort_all();
-                dispatcher.cancel(stats).await;
+                dispatcher.cancel(stats);
                 anyhow::bail!("interrupted by a shutdown signal");
             },
             joined = tasks.join_next() => match joined {
@@ -1167,62 +1262,89 @@ async fn poll_cycle(
         }
     }
 
-    dispatcher
-        .finish(stats, packages_observed, backoff, &mut stop)
-        .await
+    dispatcher.finish(stats, packages_observed, backoff).await
 }
 
-/// Feeds a poll cycle's dispatched updates to an updater service that is
-/// started (with its session) on the first dispatch. Requests for members of
+/// Hands a poll cycle's updates to the update queue. Requests for members of
 /// update groups are held and sent as group jobs by [`Dispatcher::finish`].
 struct Dispatcher<'a> {
     repos: &'a [ResolvedRepo],
     db: &'a Database,
-    updater_config: &'a UpdaterServiceConfig,
-    session_config: &'a serde_json::Value,
-    cycle_id: Option<i64>,
+    queue: &'a QueueHandle,
+    cycle: CycleRef,
+    dry_run: bool,
     dry_run_reported: &'a mut DryRunReported,
     /// Repos whose checkout was synced before their first update this cycle.
     synced: HashSet<String>,
-    service: Option<RunningService>,
+    /// The update session the cycle's updates joined.
+    session_id: Option<String>,
     dispatched: usize,
     /// Group roots (attr → root) per repo, loaded on the repo's first dispatch.
     roots: HashMap<String, BTreeMap<String, String>>,
     /// Requests for group members, per repo, dispatched after the sweep.
     held: BTreeMap<String, Vec<UpdateRequest>>,
-    /// Set when the session could not be created; nothing more is dispatched.
+    /// Set when the queue refused a job; nothing more is dispatched.
     error: Option<anyhow::Error>,
-}
-
-struct RunningService {
-    session_id: String,
-    tx: mpsc::UnboundedSender<UpdateJob>,
-    handle: tokio::task::JoinHandle<UpdaterStats>,
+    /// Hold back updates of repos whose pre-flight check failed.
+    gate_preflight: bool,
+    /// Per repo: the pre-flight failure holding its updates back (`None`:
+    /// healthy), read on the repo's first dispatch.
+    preflight: HashMap<String, Option<String>>,
+    /// Updates held back per repo by a failed pre-flight check.
+    held_back: BTreeMap<String, usize>,
 }
 
 impl<'a> Dispatcher<'a> {
     fn new(
         repos: &'a [ResolvedRepo],
         db: &'a Database,
-        updater_config: &'a UpdaterServiceConfig,
-        session_config: &'a serde_json::Value,
-        cycle_id: Option<i64>,
+        queue: &'a QueueHandle,
+        cycle: CycleRef,
+        dry_run: bool,
         dry_run_reported: &'a mut DryRunReported,
     ) -> Self {
         Self {
             repos,
             db,
-            updater_config,
-            session_config,
-            cycle_id,
+            queue,
+            cycle,
+            dry_run,
             dry_run_reported,
             synced: HashSet::new(),
-            service: None,
+            session_id: None,
             dispatched: 0,
             roots: HashMap::new(),
             held: BTreeMap::new(),
             error: None,
+            gate_preflight: false,
+            preflight: HashMap::new(),
+            held_back: BTreeMap::new(),
         }
+    }
+
+    /// The pre-flight failure of `repo`, if its updates are held back.
+    async fn preflight_failure(&mut self, repo: &ResolvedRepo) -> Option<String> {
+        if !self.gate_preflight || repo.pr_config.is_none() {
+            return None;
+        }
+        if !self.preflight.contains_key(&repo.name) {
+            let failure = match self.db.repo_preflight(&repo.name).await {
+                Ok(Some(p)) if p.status == crate::database::PreflightStatus::Failed => {
+                    Some(p.error.unwrap_or_default())
+                },
+                Ok(_) => None,
+                Err(e) => {
+                    warn!(
+                        "[{}] Failed to read pre-flight check: {:#}",
+                        repo.label(),
+                        e
+                    );
+                    None
+                },
+            };
+            self.preflight.insert(repo.name.clone(), failure);
+        }
+        self.preflight[&repo.name].clone()
     }
 
     async fn dispatch(&mut self, o: &Observation) {
@@ -1232,14 +1354,24 @@ impl<'a> Dispatcher<'a> {
         let Some(repo) = self.repos.iter().find(|r| r.name == o.entry.repo_name) else {
             return;
         };
-        let dry_run = self.updater_config.dry_run;
-        if dry_run
+        if self.dry_run
             && !self.dry_run_reported.insert((
                 repo.name.clone(),
                 o.entry.attr_path.clone(),
                 o.latest.clone(),
             ))
         {
+            return;
+        }
+        if self.preflight_failure(repo).await.is_some() {
+            debug!(
+                "[{}] {}: new release {} -> {}, held back (pre-flight check failed)",
+                repo.label(),
+                o.entry.attr_path,
+                o.current,
+                o.latest
+            );
+            *self.held_back.entry(repo.name.clone()).or_default() += 1;
             return;
         }
         info!(
@@ -1251,12 +1383,19 @@ impl<'a> Dispatcher<'a> {
         );
 
         // Base the repo's update worktrees (created from `HEAD`) on the
-        // current upstream branch. Its first update of the cycle has not been
-        // sent yet, so none of its worktrees exist; other repos' updates may
-        // be running, but they use separate checkouts. (Fast-forward only;
-        // unmanaged checkouts are never touched.)
-        if !dry_run && self.synced.insert(repo.name.clone()) {
-            sync::sync_repo(repo, self.db).await;
+        // current upstream branch. Updates of earlier cycles may still be
+        // running: worktrees already created are not affected, and a busy
+        // checkout (a branch-mode update, an index build) is left alone
+        // rather than waited for. (Fast-forward only; unmanaged checkouts
+        // are never touched.)
+        if !self.dry_run
+            && self.synced.insert(repo.name.clone())
+            && sync::try_sync_repo(repo, self.db).await.is_none()
+        {
+            debug!(
+                "[{}] Checkout is busy; not syncing it before dispatching",
+                repo.label()
+            );
         }
 
         let request = UpdateRequest {
@@ -1287,60 +1426,37 @@ impl<'a> Dispatcher<'a> {
         self.send(UpdateJob::Single(request)).await;
     }
 
-    /// Send a job, starting the updater service (and session) first if needed.
+    /// Queue a job (the queue starts an update session if it has none).
     async fn send(&mut self, job: UpdateJob) {
         if self.error.is_some() {
             return;
         }
-        let service = match self.service.as_mut() {
-            Some(service) => service,
-            None => match self.start().await {
-                Ok(service) => self.service.insert(service),
-                Err(e) => {
-                    warn!("Failed to start update session, not dispatching: {:#}", e);
-                    self.error = Some(e);
-                    return;
-                },
-            },
-        };
         let attempts = job.attempts();
-        if service.tx.send(job).is_ok() {
-            self.dispatched += attempts;
-        } else {
-            self.error = Some(anyhow::anyhow!("updater channel closed"));
+        match self.queue.submit(self.cycle, job).await {
+            Submitted::Queued { session_id } => {
+                self.session_id.get_or_insert(session_id);
+                self.dispatched += attempts;
+            },
+            Submitted::Running(key) => {
+                info!(
+                    "{}: an update is already queued or running; not dispatching it again",
+                    key
+                );
+            },
+            Submitted::Failed(e) => {
+                warn!("Update queue refused an update, not dispatching: {}", e);
+                self.error = Some(anyhow::anyhow!(e));
+            },
         }
     }
 
-    /// Lazy session: only cycles that dispatch work get one.
-    async fn start(&self) -> anyhow::Result<RunningService> {
-        let mut config = self.session_config.clone();
-        if let Some(obj) = config.as_object_mut() {
-            obj.insert("cycle_id".to_owned(), serde_json::json!(self.cycle_id));
-        }
-        let session_id = self
-            .db
-            .create_session(SessionMode::Watch, Some(config.to_string()))
-            .await?;
-        let mut cycle_config = self.updater_config.clone();
-        cycle_config.session_id = session_id.clone();
-        let (tx, rx) = mpsc::unbounded_channel();
-        let db = self.db.clone();
-        let handle = tokio::spawn(async move { cycle_config.run_service(rx, db).await });
-        Ok(RunningService {
-            session_id,
-            tx,
-            handle,
-        })
-    }
-
-    /// Close the channel, wait for the dispatched updates and finalize the
-    /// session.
+    /// Dispatch the held group jobs and hand the sweep's totals to the
+    /// queue. The cycle does not wait for its updates.
     async fn finish(
         mut self,
         stats: &mut WatchCycleStats,
         packages_observed: usize,
         backoff: usize,
-        stop: &mut Stop,
     ) -> anyhow::Result<()> {
         for (repo, requests) in std::mem::take(&mut self.held) {
             let roots = self.roots.remove(&repo).unwrap_or_default();
@@ -1348,121 +1464,39 @@ impl<'a> Dispatcher<'a> {
                 self.send(job).await;
             }
         }
-        stats.dispatched = self.dispatched;
-        if let Some(RunningService {
-            session_id,
-            tx,
-            mut handle,
-        }) = self.service.take()
-        {
-            stats.session_id = Some(session_id.clone());
-            drop(tx);
-            // The sweep is done: record its totals now, not only once every
-            // update has finished, so a running session (or one cancelled
-            // while it waits) shows what the cycle observed.
-            if let Err(e) = self
-                .db
-                .set_session_progress(&session_id, packages_observed, backoff)
-                .await
-            {
-                warn!(
-                    "Failed to record the totals of session {}: {:#}",
-                    session_id, e
-                );
-            }
-            let joined = tokio::select! {
-                biased;
-                () = stopped(stop) => {
-                    stop_service(self.db, &session_id, handle, &self.updater_config.pending_undo).await;
-                    anyhow::bail!("interrupted by a shutdown signal (session {session_id} cancelled)");
-                },
-                joined = &mut handle => joined,
-            };
-            let service_failed = joined.as_ref().is_err() || self.error.is_some();
-            let outcome = joined.unwrap_or_else(|e| {
-                warn!("Updater service panicked: {}", e);
-                UpdaterStats {
-                    failed: self.dispatched,
-                    ..UpdaterStats::default()
-                }
-            });
-            stats.updated = outcome.updated + outcome.dry_run;
-            stats.failed = outcome.failed;
-            let status = watch_session_status(service_failed);
-            self.db
-                .finalize_session(&session_id, status, packages_observed, backoff)
-                .await?;
+        for (repo, count) in &self.held_back {
+            let label = if repo.is_empty() { "default" } else { repo };
+            warn!(
+                "[{}] {} update(s) not dispatched: the repository's pre-flight check failed ({})",
+                label,
+                count,
+                self.preflight
+                    .get(repo)
+                    .cloned()
+                    .flatten()
+                    .unwrap_or_default()
+            );
         }
+        self.queue
+            .cycle_done(self.cycle, packages_observed, backoff);
+        stats.dispatched = self.dispatched;
+        stats.session_id = self.session_id;
         self.error.map_or(Ok(()), Err)
     }
 
-    /// Stop on a shutdown signal: nothing more is dispatched, the updater
-    /// service (and its updates in flight) is aborted and its session closed
-    /// as `cancelled`. The cycle keeps what was dispatched and the session.
-    async fn cancel(self, stats: &mut WatchCycleStats) {
+    /// Stop on a shutdown signal: nothing more is dispatched. The queue
+    /// cancels the updates on the same signal.
+    fn cancel(self, stats: &mut WatchCycleStats) {
+        self.queue.cycle_done(self.cycle, 0, 0);
         stats.dispatched = self.dispatched;
-        if let Some(RunningService {
-            session_id,
-            tx,
-            handle,
-        }) = self.service
-        {
-            stats.session_id = Some(session_id.clone());
-            drop(tx);
-            stop_service(
-                self.db,
-                &session_id,
-                handle,
-                &self.updater_config.pending_undo,
-            )
-            .await;
-        }
-    }
-}
-
-/// Final status of a watch cycle's session whose updater service stopped on
-/// its own. Like `run` (`run_session_status` in `commands/run/config.rs`), it
-/// describes the service, not its updates: failed updates are counted in
-/// `packages_failed` (with thousands of packages watched, some update fails
-/// in most cycles), and the session is `completed` whatever that count. It
-/// is `failed` only when the service broke (it panicked, or its channel
-/// closed before everything was dispatched). A shutdown signal closes it as
-/// `cancelled` instead ([`stop_service`]).
-fn watch_session_status(service_failed: bool) -> SessionStatus {
-    if service_failed {
-        SessionStatus::Failed
-    } else {
-        SessionStatus::Completed
-    }
-}
-
-/// Abort an updater service, wait (briefly) for its updates to stop and close
-/// its session as `cancelled`. Aborting drops the service's `JoinSet`, which
-/// aborts every update task; a branch-mode update in flight is then undone.
-async fn stop_service(
-    db: &Database,
-    session_id: &str,
-    handle: tokio::task::JoinHandle<UpdaterStats>,
-    pending_undo: &crate::commands::run::PendingUndo,
-) {
-    handle.abort();
-    if tokio::time::timeout(SHUTDOWN_GRACE, handle).await.is_err() {
-        warn!("Some update tasks did not stop within {:?}", SHUTDOWN_GRACE);
-    }
-    // An aborted branch-mode update leaves its edits in the checkout.
-    pending_undo.undo_aborted().await;
-    if let Err(e) = db.close_session(session_id, SessionStatus::Cancelled).await {
-        warn!(
-            "Failed to close interrupted session {}: {:#}",
-            session_id, e
-        );
+        stats.session_id = self.session_id;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::database::UpdateStatus;
+    use crate::database::{SessionStatus, UpdateStatus};
 
     const MIN: Duration = Duration::from_secs(60);
 
@@ -1514,6 +1548,32 @@ mod tests {
             (Some(failing(24 * 60, 40)), true),
         ] {
             assert_eq!(source_due(state.as_ref(), now, hour), due, "{state:?}");
+        }
+    }
+
+    #[test]
+    fn preflight_due_cases() {
+        use crate::database::{PreflightStatus, RepoPreflight};
+        let now = Utc::now();
+        let hour = 60 * MIN;
+        let checked = |status, minutes| RepoPreflight {
+            status,
+            error: None,
+            checked_at: Some(ago(now, minutes)),
+        };
+        for (last, max_age, due) in [
+            (None, hour, true),
+            (Some(checked(PreflightStatus::Ok, 10)), hour, false),
+            (Some(checked(PreflightStatus::Warn, 59)), hour, false),
+            (Some(checked(PreflightStatus::Ok, 60)), hour, true),
+            // Failed repos are re-checked before every cycle.
+            (Some(checked(PreflightStatus::Failed, 1)), hour, true),
+            // Startup checks everything.
+            (Some(checked(PreflightStatus::Ok, 1)), Duration::ZERO, true),
+            // Checked "in the future" (clock change): not due.
+            (Some(checked(PreflightStatus::Ok, -5)), hour, false),
+        ] {
+            assert_eq!(preflight_due(last.as_ref(), now, max_age), due, "{last:?}");
         }
     }
 
@@ -1924,14 +1984,25 @@ mod tests {
         status: String,
         error: Option<String>,
         dispatched: i64,
+        updated: i64,
+        failed: i64,
         session_id: Option<String>,
     }
 
+    async fn cycles(db: &Database) -> Vec<CycleRow> {
+        sqlx::query_as(
+            "SELECT status, error, dispatched, updated, failed, session_id FROM watch_cycles \
+             ORDER BY id",
+        )
+        .fetch_all(db.pool())
+        .await
+        .unwrap()
+    }
+
     async fn only_cycle(db: &Database) -> CycleRow {
-        sqlx::query_as("SELECT status, error, dispatched, session_id FROM watch_cycles")
-            .fetch_one(db.pool())
-            .await
-            .unwrap()
+        let mut rows = cycles(db).await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        rows.remove(0)
     }
 
     /// Sessions' `(packages_attempted, packages_skipped)`.
@@ -1942,24 +2013,53 @@ mod tests {
             .unwrap()
     }
 
+    /// One poll cycle over `due` against the test repo.
+    async fn poll(
+        db: &Database,
+        queue: &UpdateQueue,
+        token: u64,
+        due: &[UpstreamIndexEntry],
+        poller: Poller,
+        dry_run: bool,
+        reported: &mut DryRunReported,
+        stop: &Stop,
+    ) {
+        run_poll_cycle(
+            due,
+            MIN,
+            poller,
+            &[test_repo()],
+            db,
+            &queue.handle(),
+            token,
+            dry_run,
+            true,
+            reported,
+            stop,
+        )
+        .await;
+    }
+
     #[tokio::test]
     async fn shutdown_during_poll_cancels_session_and_stops_dispatch() {
         let db = setup_db().await;
-        let repos = vec![test_repo()];
-        let config = dry_run_config();
         let (stop_tx, stop) = watch::channel(false);
+        let queue = UpdateQueue::spawn(
+            db.clone(),
+            dry_run_config(),
+            serde_json::json!({}),
+            stop.clone(),
+        );
         let mut reported = DryRunReported::new();
         let due = sources(&["early", "late"]);
-        let session_config = serde_json::json!({});
 
-        let cycle = run_poll_cycle(
-            &due,
-            MIN,
-            dispatching_poller(&stop, "late"),
-            &repos,
+        let cycle = poll(
             &db,
-            &config,
-            &session_config,
+            &queue,
+            1,
+            &due,
+            dispatching_poller(&stop, "late"),
+            true,
             &mut reported,
             &stop,
         );
@@ -1976,6 +2076,7 @@ mod tests {
             stop_tx.send(true).unwrap();
         };
         tokio::join!(cycle, signal);
+        queue.close().await;
 
         // The source answering after the signal was not dispatched.
         assert_eq!(
@@ -2002,24 +2103,29 @@ mod tests {
     #[tokio::test]
     async fn shutdown_before_any_dispatch_opens_no_session() {
         let db = setup_db().await;
-        let repos = vec![test_repo()];
-        let config = dry_run_config();
         let (stop_tx, stop) = watch::channel(false);
+        let queue = UpdateQueue::spawn(
+            db.clone(),
+            dry_run_config(),
+            serde_json::json!({}),
+            stop.clone(),
+        );
         let mut reported = DryRunReported::new();
         stop_tx.send(true).unwrap();
 
-        run_poll_cycle(
-            &sources(&["a", "b"]),
-            MIN,
-            dispatching_poller(&stop, ""),
-            &repos,
+        let due = sources(&["a", "b"]);
+        poll(
             &db,
-            &config,
-            &serde_json::json!({}),
+            &queue,
+            1,
+            &due,
+            dispatching_poller(&stop, ""),
+            true,
             &mut reported,
             &stop,
         )
         .await;
+        queue.close().await;
 
         assert!(reported.is_empty());
         assert!(session_counts(&db).await.is_empty());
@@ -2031,28 +2137,34 @@ mod tests {
     #[tokio::test]
     async fn uninterrupted_poll_completes_session() {
         let db = setup_db().await;
-        let repos = vec![test_repo()];
-        let config = dry_run_config();
         let (_stop_tx, stop) = watch::channel(false);
+        let queue = UpdateQueue::spawn(
+            db.clone(),
+            dry_run_config(),
+            serde_json::json!({}),
+            stop.clone(),
+        );
         let mut reported = DryRunReported::new();
 
-        run_poll_cycle(
-            &sources(&["a", "b"]),
-            MIN,
-            dispatching_poller(&stop, ""),
-            &repos,
+        let due = sources(&["a", "b"]);
+        poll(
             &db,
-            &config,
-            &serde_json::json!({}),
+            &queue,
+            1,
+            &due,
+            dispatching_poller(&stop, ""),
+            true,
             &mut reported,
             &stop,
         )
         .await;
+        queue.close().await;
 
         assert_eq!(reported.len(), 2);
         let row = only_cycle(&db).await;
         assert_eq!((row.status.as_str(), row.error), ("completed", None));
-        assert_eq!(row.dispatched, 2);
+        // Dry runs count as updated.
+        assert_eq!((row.dispatched, row.updated, row.failed), (2, 2, 0));
         let session = db
             .get_session(&row.session_id.unwrap())
             .await
@@ -2062,19 +2174,24 @@ mod tests {
         assert_eq!(session_counts(&db).await, [(2, 2)]);
     }
 
-    /// Failed updates are counted, not a failed session: a cycle whose
-    /// service went through every update closes it as `completed`.
-    #[tokio::test]
-    async fn cycle_with_failed_updates_completes_session() {
-        use crate::commands::run::JobExecutor;
-        use crate::commands::run::UpdateResult;
-
-        let db = setup_db().await;
-        let mut config = dry_run_config();
-        config.dry_run = false;
-        // `a` fails, `b` is updated.
-        config.executor = Some(JobExecutor(Arc::new(|job: UpdateJob| {
+    /// An executor that fails `a`, updates every other package, and runs
+    /// the packages in `gated` only once their gate (sent on `started`) is
+    /// released.
+    fn gated_executor(
+        gated: &'static [&'static str],
+        started: mpsc::UnboundedSender<(String, tokio::sync::oneshot::Sender<()>)>,
+    ) -> crate::commands::run::JobExecutor {
+        use crate::commands::run::{JobExecutor, UpdateResult};
+        JobExecutor(Arc::new(move |job: UpdateJob| {
+            let started = started.clone();
             Box::pin(async move {
+                if gated.contains(&job.label().as_str()) {
+                    let (gate_tx, gate) = tokio::sync::oneshot::channel::<()>();
+                    started.send((job.label(), gate_tx)).unwrap();
+                    if gate.await.is_err() {
+                        return Vec::new();
+                    }
+                }
                 job.requests()
                     .iter()
                     .map(|req| {
@@ -2090,27 +2207,39 @@ mod tests {
                     })
                     .collect()
             })
-        })));
-        let repos = vec![test_repo()];
+        }))
+    }
+
+    /// Failed updates are counted, not a failed session: a service that went
+    /// through every update closes its session as `completed`. Outcomes are
+    /// added to the cycle that dispatched them.
+    #[tokio::test]
+    async fn cycle_with_failed_updates_completes_session() {
+        let db = setup_db().await;
+        let mut config = dry_run_config();
+        config.dry_run = false;
+        config.executor = Some(gated_executor(&[], mpsc::unbounded_channel().0));
         let (_stop_tx, stop) = watch::channel(false);
+        let queue = UpdateQueue::spawn(db.clone(), config, serde_json::json!({}), stop.clone());
         let mut reported = DryRunReported::new();
 
-        run_poll_cycle(
-            &sources(&["a", "b"]),
-            MIN,
-            dispatching_poller(&stop, ""),
-            &repos,
+        let due = sources(&["a", "b"]);
+        poll(
             &db,
-            &config,
-            &serde_json::json!({}),
+            &queue,
+            1,
+            &due,
+            dispatching_poller(&stop, ""),
+            false,
             &mut reported,
             &stop,
         )
         .await;
+        queue.close().await;
 
         let row = only_cycle(&db).await;
         assert_eq!((row.status.as_str(), row.error), ("completed", None));
-        assert_eq!(row.dispatched, 2);
+        assert_eq!((row.dispatched, row.updated, row.failed), (2, 1, 1));
         let session = db
             .get_session(&row.session_id.unwrap())
             .await
@@ -2129,17 +2258,87 @@ mod tests {
         assert_eq!(session.packages_evaluated, 2);
     }
 
-    #[test]
-    fn watch_session_status_is_about_the_service() {
-        assert_eq!(watch_session_status(false), SessionStatus::Completed);
-        assert_eq!(watch_session_status(true), SessionStatus::Failed);
+    /// A cycle ends when its sweep is done, while its update still builds.
+    /// The next cycle does not dispatch the running package again; its other
+    /// updates join the same session, which closes once both are done.
+    #[tokio::test]
+    async fn cycle_ends_before_its_updates_and_running_packages_wait() {
+        let db = setup_db().await;
+        let (started_tx, mut started) = mpsc::unbounded_channel();
+        let mut config = dry_run_config();
+        config.dry_run = false;
+        config.concurrency = 2;
+        config.executor = Some(gated_executor(&["slow"], started_tx));
+        let (_stop_tx, stop) = watch::channel(false);
+        let queue = UpdateQueue::spawn(db.clone(), config, serde_json::json!({}), stop.clone());
+        let mut reported = DryRunReported::new();
+
+        let first = sources(&["slow"]);
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            poll(
+                &db,
+                &queue,
+                1,
+                &first,
+                dispatching_poller(&stop, ""),
+                false,
+                &mut reported,
+                &stop,
+            ),
+        )
+        .await
+        .expect("the cycle does not wait for its update");
+        let (label, gate) = tokio::time::timeout(Duration::from_secs(10), started.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(label, "slow");
+        let row = only_cycle(&db).await;
+        assert_eq!(
+            (row.status.as_str(), row.dispatched, row.updated),
+            ("completed", 1, 0)
+        );
+        let session_id = row.session_id.expect("cycle links its session");
+        let session = db.get_session(&session_id).await.unwrap().unwrap();
+        assert_eq!(session.status, SessionStatus::Running);
+
+        let second = sources(&["slow", "b"]);
+        poll(
+            &db,
+            &queue,
+            2,
+            &second,
+            dispatching_poller(&stop, ""),
+            false,
+            &mut reported,
+            &stop,
+        )
+        .await;
+        gate.send(()).unwrap();
+        queue.close().await;
+        assert!(started.try_recv().is_err(), "`slow` was updated once");
+
+        let rows = cycles(&db).await;
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0].dispatched, rows[0].updated), (1, 1));
+        assert_eq!((rows[1].dispatched, rows[1].updated), (1, 1), "only `b`");
+        assert_eq!(rows[1].session_id.as_deref(), Some(session_id.as_str()));
+        let session = db.get_session(&session_id).await.unwrap().unwrap();
+        assert_eq!(session.status, SessionStatus::Completed);
+        assert_eq!(
+            (session.packages_attempted, session.packages_succeeded),
+            (2, 2)
+        );
+        // Both cycles' sweeps: 1 + 2 packages observed.
+        assert_eq!(session.packages_evaluated, 3);
     }
 
-    /// A shutdown signal while the cycle waits for its updates (group jobs,
-    /// sent once the sweep is done) aborts the update in flight and the
-    /// group queued behind it, cancels the session and interrupts the cycle.
+    /// A shutdown signal while group jobs (sent once the sweep is done) are
+    /// still queued, after their cycle ended, aborts the update in flight and
+    /// the group queued behind it and cancels the session.
     #[tokio::test]
-    async fn shutdown_while_waiting_for_updates_aborts_them() {
+    async fn shutdown_aborts_queued_updates() {
         use crate::commands::run::JobExecutor;
         use crate::database::PackageInfo;
         use tokio::sync::oneshot;
@@ -2192,35 +2391,33 @@ mod tests {
             })
         })));
 
-        let repos = vec![test_repo()];
         let (stop_tx, stop) = watch::channel(false);
+        let queue = UpdateQueue::spawn(db.clone(), config, serde_json::json!({}), stop.clone());
         let mut reported = DryRunReported::new();
-        let session_config = serde_json::json!({});
         let due = sources(&["g1", "g2", "h1"]);
-        let cycle = run_poll_cycle(
-            &due,
-            MIN,
-            dispatching_poller(&stop, ""),
-            &repos,
-            &db,
-            &config,
-            &session_config,
-            &mut reported,
-            &stop,
-        );
-        let signal = async {
-            let (label, gate) = tokio::time::timeout(Duration::from_secs(10), started.recv())
-                .await
-                .expect("a group job started")
-                .expect("executor alive");
-            stop_tx.send(true).unwrap();
-            (label, gate)
-        };
-        let ((), (label, gate)) = tokio::time::timeout(Duration::from_secs(30), async {
-            tokio::join!(cycle, signal)
-        })
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            poll(
+                &db,
+                &queue,
+                1,
+                &due,
+                dispatching_poller(&stop, ""),
+                false,
+                &mut reported,
+                &stop,
+            ),
+        )
         .await
-        .expect("the cycle stops on the signal");
+        .expect("the cycle does not wait for its updates");
+        let (label, gate) = tokio::time::timeout(Duration::from_secs(10), started.recv())
+            .await
+            .expect("a group job started")
+            .expect("executor alive");
+        stop_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(30), queue.close())
+            .await
+            .expect("the queue stops on the signal");
 
         // Only the first group started (one update at a time); it was
         // aborted, so its gate is gone, and the second never started.
@@ -2229,20 +2426,13 @@ mod tests {
         assert!(started.try_recv().is_err(), "no other job started");
 
         let row = only_cycle(&db).await;
-        assert_eq!(row.status, "failed");
+        assert_eq!((row.status.as_str(), row.error), ("completed", None));
+        assert_eq!((row.dispatched, row.updated, row.failed), (3, 0, 0));
         let session_id = row.session_id.expect("cycle links its session");
-        assert_eq!(
-            row.error.as_deref(),
-            Some(
-                format!("interrupted by a shutdown signal (session {session_id} cancelled)")
-                    .as_str()
-            ),
-        );
-        assert_eq!(row.dispatched, 3);
         let session = db.get_session(&session_id).await.unwrap().unwrap();
         assert_eq!(session.status, SessionStatus::Cancelled);
-        // The sweep's totals were recorded before the cycle waited for its
-        // updates, so the cancelled session keeps them.
+        // The sweep's totals were recorded when the cycle ended, so the
+        // cancelled session keeps them.
         assert_eq!(session.packages_evaluated, 3);
         assert_eq!(session_counts(&db).await, [(2, 0)]);
         for attr in ["g1", "g2", "h1"] {

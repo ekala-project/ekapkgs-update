@@ -27,6 +27,7 @@ mod listener;
 mod prs;
 mod refresh;
 mod sync;
+mod updates;
 mod webhook;
 
 use std::path::{Path, PathBuf};
@@ -77,6 +78,16 @@ impl ResolvedRepo {
             "default"
         } else {
             &self.name
+        }
+    }
+
+    /// What [`crate::commands::preflight`] checks for this repository.
+    pub fn preflight_target(&self) -> crate::commands::preflight::PreflightTarget {
+        crate::commands::preflight::PreflightTarget {
+            name: self.name.clone(),
+            repo_dir: self.repo_dir.clone(),
+            fork: self.fork.clone(),
+            pr_config: self.pr_config.clone(),
         }
     }
 
@@ -463,7 +474,7 @@ async fn record_provision_failure(db: &Database, config: &RepoConfig, error: &an
 
 /// Parse a repo `upstream` setting: a GitHub URL (`github.com/owner/repo`,
 /// `https://…`, `git@github.com:…`) or the `owner/repo` shorthand.
-fn parse_upstream(upstream: &str) -> Option<GithubRepo> {
+pub(crate) fn parse_upstream(upstream: &str) -> Option<GithubRepo> {
     if let Some(repo) = parse_github_url(upstream) {
         return Some(repo);
     }
@@ -494,7 +505,7 @@ fn absolute(path: &Path) -> anyhow::Result<PathBuf> {
 ///
 /// Existing checkouts are fetched and fast-forwarded by [`sync`] at
 /// startup, before each index build and before each batch of updates.
-async fn provision_repo(config: &RepoConfig) -> anyhow::Result<ResolvedRepo> {
+pub(crate) async fn provision_repo(config: &RepoConfig) -> anyhow::Result<ResolvedRepo> {
     // Parse upstream URL to get owner/repo
     let github_repo = parse_upstream(&config.upstream).ok_or_else(|| {
         anyhow::anyhow!(
@@ -661,7 +672,7 @@ async fn run_git_in(cwd: &Path, args: &[&str]) -> anyhow::Result<String> {
 }
 
 /// Get the default branch from a local repo checkout.
-async fn get_default_branch_local(repo_dir: &Path) -> anyhow::Result<String> {
+pub(crate) async fn get_default_branch_local(repo_dir: &Path) -> anyhow::Result<String> {
     // Try symbolic-ref for origin/HEAD
     if let Ok(full_ref) = run_git_in(repo_dir, &["symbolic-ref", "refs/remotes/origin/HEAD"]).await
     {

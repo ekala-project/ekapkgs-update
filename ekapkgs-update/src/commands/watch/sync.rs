@@ -24,19 +24,22 @@ use super::{ResolvedRepo, run_git_in};
 use crate::database::{Database, RepoSyncStatus};
 use crate::github::parse_github_url;
 
-/// Fetch and fast-forward a repository checkout, recording the result.
+/// Fetch and fast-forward a repository checkout, recording the result,
+/// unless the checkout is busy: `None` when another task holds its lock
+/// ([`crate::git::checkout_lock`]): a sync or index build (which syncs first
+/// anyway), or a branch-mode update, which may run for hours. Poll cycles use
+/// it before dispatching, so they never wait for an update.
 ///
 /// Unmanaged (legacy single-repo) checkouts are never fetched or merged;
-/// only their current `HEAD` is recorded. Takes the checkout lock
-/// ([`crate::git::checkout_lock`]); callers already holding it use
-/// [`sync_repo_locked`].
-pub async fn sync_repo(repo: &ResolvedRepo, db: &Database) -> RepoSyncStatus {
+/// only their current `HEAD` is recorded.
+pub async fn try_sync_repo(repo: &ResolvedRepo, db: &Database) -> Option<RepoSyncStatus> {
     let lock = crate::git::checkout_lock(&repo.repo_dir);
-    let _checkout = lock.lock().await;
-    sync_repo_locked(repo, db).await
+    let _checkout = lock.try_lock().ok()?;
+    Some(sync_repo_locked(repo, db).await)
 }
 
-/// [`sync_repo`] for a caller that holds the checkout lock.
+/// Fetch and fast-forward a checkout for a caller that holds its lock (see
+/// [`try_sync_repo`]).
 pub async fn sync_repo_locked(repo: &ResolvedRepo, db: &Database) -> RepoSyncStatus {
     if !repo.managed {
         record_unmanaged(repo, db).await;

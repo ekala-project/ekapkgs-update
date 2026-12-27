@@ -168,6 +168,26 @@ impl GithubApp {
             .cloned()
     }
 
+    /// The permissions of the app's installation on `owner/repo`
+    /// (`pull_requests` → `write`, …). Errors when the app is not installed
+    /// there.
+    pub async fn installation_permissions(
+        &self,
+        owner: &str,
+        repo: &str,
+    ) -> anyhow::Result<HashMap<String, String>> {
+        #[derive(Deserialize)]
+        struct Installation {
+            #[serde(default)]
+            permissions: HashMap<String, String>,
+        }
+        let installation: Installation = self
+            .app_get(&format!("{API}/repos/{owner}/{repo}/installation"))
+            .await
+            .with_context(|| format!("is the GitHub App installed on {owner}/{repo}?"))?;
+        Ok(installation.permissions)
+    }
+
     async fn installation_id(&self, owner: &str, repo: &str) -> anyhow::Result<u64> {
         let key = format!("{owner}/{repo}").to_lowercase();
         if let Some(id) = self.installations.lock().await.get(&key) {

@@ -859,40 +859,73 @@ fn dry_run_outputs(job: &UpdateJob) -> TaskOutput {
 /// Results of one job: one `(result, attr_path)` per attempted package.
 pub(crate) type TaskOutput = Vec<(anyhow::Result<super::types::UpdateResult>, String)>;
 
-/// Account for a finished update task: local stats, live session counter
-/// and logging.
-///
-/// `in_flight` maps running tasks to the number of package updates they
-/// attempt, so a panicked group job is counted once per member.
+/// A job the updater service finished (or that panicked), reported to the
+/// caller of [`UpdaterServiceConfig::run_service_reporting`] once its
+/// session counters are recorded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobDone {
+    pub key: super::types::JobKey,
+    /// The job's own outcome counts.
+    pub outcome: UpdaterStats,
+}
+
+impl std::ops::AddAssign for UpdaterStats {
+    fn add_assign(&mut self, other: Self) {
+        self.updated += other.updated;
+        self.dry_run += other.dry_run;
+        self.failed += other.failed;
+        self.skipped += other.skipped;
+    }
+}
+
+/// A running update task: the package updates it attempts (one per group
+/// member, so a panicked group is counted once per member) and its key.
+struct InFlight {
+    attempts: usize,
+    key: super::types::JobKey,
+}
+
+/// Account for a finished update task: local stats, live session counter,
+/// logging, and the caller's `done` channel.
 async fn finish_task(
     db: &Database,
     session_id: &str,
     stats: &mut UpdaterStats,
-    in_flight: &mut HashMap<tokio::task::Id, usize>,
+    in_flight: &mut HashMap<tokio::task::Id, InFlight>,
+    done: Option<&mpsc::UnboundedSender<JobDone>>,
     task_result: Result<(tokio::task::Id, TaskOutput), tokio::task::JoinError>,
 ) {
-    let counters = match task_result {
+    let mut outcome = UpdaterStats::default();
+    let (job, counters) = match task_result {
         Ok((id, outputs)) => {
-            in_flight.remove(&id);
-            outputs
+            let counters = outputs
                 .into_iter()
                 .map(|(result, attr_path)| {
-                    let counter = stats.count(&result);
+                    let counter = outcome.count(&result);
                     super::updater::handle_result(result, &attr_path);
                     counter
                 })
-                .collect()
+                .collect();
+            (in_flight.remove(&id), counters)
         },
         Err(e) => {
             tracing::warn!("Task panicked: {}", e);
-            let attempts = in_flight.remove(&e.id()).unwrap_or(1);
-            stats.count_panicked(attempts)
+            let job = in_flight.remove(&e.id());
+            let attempts = job.as_ref().map_or(1, |j| j.attempts);
+            (job, outcome.count_panicked(attempts))
         },
     };
+    *stats += outcome;
     for counter in counters {
         if let Err(e) = db.increment_session_counter(session_id, counter).await {
             tracing::warn!("Failed to update session counters: {}", e);
         }
+    }
+    if let (Some(done), Some(job)) = (done, job) {
+        let _ = done.send(JobDone {
+            key: job.key,
+            outcome,
+        });
     }
 }
 
@@ -903,8 +936,19 @@ impl UpdaterServiceConfig {
     /// updated live as requests start and finish.
     pub async fn run_service(
         self,
+        rx: mpsc::UnboundedReceiver<super::types::UpdateJob>,
+        db: Database,
+    ) -> UpdaterStats {
+        self.run_service_reporting(rx, db, None).await
+    }
+
+    /// [`Self::run_service`], also reporting every finished job on `done`
+    /// (watch's update queue tracks which packages are being updated).
+    pub async fn run_service_reporting(
+        self,
         mut rx: mpsc::UnboundedReceiver<super::types::UpdateJob>,
         db: Database,
+        done: Option<mpsc::UnboundedSender<JobDone>>,
     ) -> UpdaterStats {
         use tokio::task::JoinSet;
         use tracing::warn;
@@ -948,7 +992,7 @@ impl UpdaterServiceConfig {
 
         let mut join_set: JoinSet<TaskOutput> = JoinSet::new();
         let mut stats = UpdaterStats::default();
-        let mut in_flight: HashMap<tokio::task::Id, usize> = HashMap::new();
+        let mut in_flight: HashMap<tokio::task::Id, InFlight> = HashMap::new();
 
         loop {
             tokio::select! {
@@ -960,7 +1004,7 @@ impl UpdaterServiceConfig {
                     // Wait if we've reached the concurrency limit
                     while join_set.len() >= concurrency {
                         if let Some(task_result) = join_set.join_next_with_id().await {
-                            finish_task(&db, &session_id, &mut stats, &mut in_flight, task_result)
+                            finish_task(&db, &session_id, &mut stats, &mut in_flight, done.as_ref(), task_result)
                                 .await;
                         }
                     }
@@ -1001,7 +1045,7 @@ impl UpdaterServiceConfig {
                     let is_branch_mode = commit_strategy == CommitStrategy::Branch;
                     let git_mutex_clone = Arc::clone(&git_mutex);
                     let pending_undo = pending_undo.clone();
-                    let attempts = job.attempts();
+                    let job_in_flight = InFlight { attempts: job.attempts(), key: job.key() };
                     #[cfg(test)]
                     let executor = executor.clone();
                     let handle = join_set.spawn(async move {
@@ -1084,18 +1128,26 @@ impl UpdaterServiceConfig {
                         };
                         vec![(result, req.attr_path)]
                     });
-                    in_flight.insert(handle.id(), attempts);
+                    in_flight.insert(handle.id(), job_in_flight);
                 },
                 // Also drain completed tasks while waiting for new requests
                 Some(task_result) = join_set.join_next_with_id(), if !join_set.is_empty() => {
-                    finish_task(&db, &session_id, &mut stats, &mut in_flight, task_result).await;
+                    finish_task(&db, &session_id, &mut stats, &mut in_flight, done.as_ref(), task_result).await;
                 },
             }
         }
 
         // Wait for all remaining tasks to complete
         while let Some(task_result) = join_set.join_next_with_id().await {
-            finish_task(&db, &session_id, &mut stats, &mut in_flight, task_result).await;
+            finish_task(
+                &db,
+                &session_id,
+                &mut stats,
+                &mut in_flight,
+                done.as_ref(),
+                task_result,
+            )
+            .await;
         }
 
         info!("Updater service complete");

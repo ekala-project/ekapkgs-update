@@ -81,8 +81,9 @@ pub use updates::effective_current_version;
 pub(crate) use updates::version_at_least;
 #[allow(unused_imports)] // Some re-exports are only used by ekapkgs-update-web / tests
 pub use watch::{
-    IndexOutcome, ProblemSource, RepoIndexState, RepoSyncStatus, SourceHealth, SourceKey,
-    SourcePackage, SourcePoll, SourcePollState, WatchCycleKind, WatchCycleStats, WatchedRepoInfo,
+    IndexOutcome, PreflightStatus, ProblemSource, RepoIndexState, RepoPreflight, RepoSyncStatus,
+    SourceHealth, SourceKey, SourcePackage, SourcePoll, SourcePollState, WatchCycleKind,
+    WatchCycleStats, WatchedRepoInfo,
 };
 
 use crate::cve::scan::VulnSeverity;

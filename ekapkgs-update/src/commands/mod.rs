@@ -11,6 +11,7 @@ pub mod lint;
 pub mod log;
 pub mod migrate;
 pub mod pr_enhancements;
+pub mod preflight;
 pub mod prune_maintainers;
 pub mod query;
 pub mod report;

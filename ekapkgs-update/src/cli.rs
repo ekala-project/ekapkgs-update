@@ -574,6 +574,11 @@ pub enum Commands {
         #[arg(short, long, default_value = "default.nix")]
         file: String,
     },
+    /// Check that updates of each repository can be proposed: credentials
+    /// resolve, the push remote is (a fork of) the upstream, a dry-run push
+    /// to it is allowed, and the token may open PRs. Nothing is pushed.
+    /// Exits non-zero when a check failed.
+    Preflight(PreflightArgs),
     /// Retry a failed update from preserved worktree
     Retry {
         /// Package attribute path to retry
@@ -1457,6 +1462,29 @@ impl Commands {
                 })
                 .await
             },
+            Commands::Preflight(PreflightArgs {
+                database,
+                repo,
+                file,
+                upstream,
+                fork,
+                token_file,
+                format,
+                record,
+            }) => {
+                commands::preflight::preflight(commands::preflight::PreflightOptions {
+                    database,
+                    repo,
+                    file,
+                    upstream,
+                    fork,
+                    repos: config_file.repos,
+                    token_file,
+                    json: format == "json",
+                    record,
+                })
+                .await
+            },
             Commands::Retry {
                 attr_path,
                 repo,
@@ -1738,6 +1766,44 @@ impl Commands {
     }
 }
 
+/// `ekapkgs-update preflight` arguments (their own struct: the `Commands`
+/// parser keeps every variant's fields in one stack frame, which debug test
+/// threads cannot afford for one more subcommand).
+#[derive(clap::Args, Debug)]
+pub struct PreflightArgs {
+    /// Path to SQLite database for tracking updates
+    #[arg(short, long, default_value = DEFAULT_DATABASE_PATH)]
+    pub database: String,
+    /// Only this repository (a `[[repos]]` name, or `default` without
+    /// `[[repos]]`)
+    #[arg(long)]
+    pub repo: Option<String>,
+    /// Entry point of the `default` repository; its checkout is the git
+    /// repository containing it (`[[repos]]` use their `path`)
+    #[arg(short, long, default_value = "default.nix")]
+    pub file: String,
+    /// Upstream git remote of the `default` repository. Inferred if left
+    /// unset.
+    #[arg(long)]
+    pub upstream: Option<String>,
+    /// Remote the `default` repository pushes update branches to
+    #[arg(long, default_value = "origin")]
+    pub fork: String,
+    /// Check with the token in this file instead of the configured
+    /// credentials (GitHub App or GITHUB_TOKEN), e.g. before installing
+    /// it. Never pass a token as an argument.
+    #[arg(long, value_name = "PATH")]
+    pub token_file: Option<std::path::PathBuf>,
+    /// Output format: text, or json (one object per repository)
+    #[arg(long, default_value = "text", value_parser = ["text", "json"])]
+    pub format: String,
+    /// Store the results in the database, where watch (which dispatches
+    /// no updates for a failed repo) and the dashboard read them. Watch
+    /// re-checks failed repos before every poll cycle on its own.
+    #[arg(long, conflicts_with = "token_file")]
+    pub record: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use clap::{CommandFactory, FromArgMatches};
@@ -1835,6 +1901,20 @@ mod tests {
         };
         assert_eq!(database, "/tmp/x.db");
         assert_eq!(file, "other.nix");
+    }
+
+    #[test]
+    fn preflight_gets_config_database_and_file() {
+        let args = parse(
+            &config(),
+            &["ekapkgs-update", "preflight", "--format", "json"],
+        );
+        let Commands::Preflight(preflight) = args.command else {
+            panic!("expected preflight");
+        };
+        assert_eq!(preflight.database, "/var/lib/ekapkgs-update/updates.db");
+        assert_eq!(preflight.format, "json");
+        assert!(!preflight.record);
     }
 
     #[test]
