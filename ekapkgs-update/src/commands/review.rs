@@ -175,12 +175,16 @@ async fn validate_attr_path(worktree_entry_point: &str, attr_path: &str) -> bool
 /// directory hint.
 ///
 /// For example, scope dir `postgresql` and name `citus` generates:
-/// `["postgresqlPackages.citus", "postgresql.citus"]`.
+/// `["postgresql.pkgs.citus", "postgresqlPackages.citus", "postgresql.citus"]`.
 ///
 /// For `python` and name `numpy`:
-/// `["python3Packages.citus", "pythonPackages.numpy", "python.numpy"]`.
+/// `["python.pkgs.numpy", "pythonPackages.numpy", "python3Packages.numpy", "python.numpy"]`.
 fn scope_candidates(scope_dir: &str, name: &str) -> Vec<String> {
     let mut candidates = Vec::new();
+
+    // ekapkgs convention: a package set's members under `<dir>.pkgs`
+    // (e.g. `linux.pkgs`, which `linuxPackages` is only an alias of)
+    candidates.push(format!("{scope_dir}.pkgs.{name}"));
 
     // Common convention: <dir>Packages (e.g. postgresqlPackages, perlPackages)
     candidates.push(format!("{scope_dir}Packages.{name}"));
@@ -196,33 +200,39 @@ fn scope_candidates(scope_dir: &str, name: &str) -> Vec<String> {
     candidates
 }
 
+/// The scope directories hinted at by changed files under `<dir>/pkgs/<name>/`,
+/// at the repository root (`postgresql/pkgs/citus/…`) or nested
+/// (`pkgs/linux/pkgs/tt-kmd/…`).
+fn scope_dirs_for(name: &str, changed_files: &[github::GithubPrFile]) -> Vec<String> {
+    let mut scope_dirs: Vec<String> = Vec::new();
+    for file in changed_files {
+        let components: Vec<&str> = Path::new(&file.filename)
+            .components()
+            .filter_map(|c| c.as_os_str().to_str())
+            .collect();
+
+        for window in components.windows(3) {
+            if let [dir, "pkgs", n] = window {
+                if *n == name && *dir != "pkgs" && !scope_dirs.iter().any(|d| d == dir) {
+                    scope_dirs.push((*dir).to_owned());
+                }
+            }
+        }
+    }
+    scope_dirs
+}
+
 /// Try to find a scoped attr path for `name` by checking candidate scope
 /// attrs derived from the file path's directory structure.
 ///
 /// For example, if `citus` is under `postgresql/pkgs/citus/`, we try
-/// `postgresqlPackages.citus`, `postgresql.citus`, etc. via `nix-instantiate`.
+/// `postgresql.pkgs.citus`, `postgresqlPackages.citus`, etc. via `nix-instantiate`.
 async fn find_scoped_attr_path(
     worktree_entry_point: &str,
     name: &str,
     changed_files: &[github::GithubPrFile],
 ) -> Option<String> {
-    // Extract scope directory hints from changed file paths.
-    // Files matching <dir>/pkgs/<name>/... give us <dir> as the scope hint.
-    let mut scope_dirs: Vec<String> = Vec::new();
-    for file in changed_files {
-        let path = Path::new(&file.filename);
-        let components: Vec<&str> = path
-            .components()
-            .filter_map(|c| c.as_os_str().to_str())
-            .collect();
-
-        if components.len() >= 3 && components[1] == "pkgs" && components[2] == name {
-            let dir = components[0].to_owned();
-            if !scope_dirs.contains(&dir) {
-                scope_dirs.push(dir);
-            }
-        }
-    }
+    let scope_dirs = scope_dirs_for(name, changed_files);
 
     // Generate and validate candidate scoped attr paths
     for dir in &scope_dirs {
@@ -2133,6 +2143,42 @@ mod tests {
         }];
         let result = attr_paths_from_changed_files(&files, "default.nix");
         assert_eq!(result, vec!["some-lib"]);
+    }
+
+    #[test]
+    fn scope_dirs_for_root_and_nested_scopes() {
+        let files: Vec<github::GithubPrFile> = [
+            "postgresql/pkgs/citus/default.nix",
+            "pkgs/linux/pkgs/tt-kmd/default.nix",
+            "pkgs/linux/pkgs/tt-kmd/fix.patch",
+            "pkgs/linux/pkgs/xone/default.nix",
+        ]
+        .into_iter()
+        .map(|f| github::GithubPrFile {
+            filename: f.to_owned(),
+            status: "modified".to_owned(),
+        })
+        .collect();
+        assert_eq!(scope_dirs_for("citus", &files), vec!["postgresql"]);
+        assert_eq!(scope_dirs_for("tt-kmd", &files), vec!["linux"]);
+        assert!(scope_dirs_for("hello", &files).is_empty());
+    }
+
+    #[test]
+    fn scope_candidates_try_dot_pkgs_first() {
+        assert_eq!(
+            scope_candidates("linux", "tt-kmd"),
+            vec!["linux.pkgs.tt-kmd", "linuxPackages.tt-kmd", "linux.tt-kmd"]
+        );
+        assert_eq!(
+            scope_candidates("python", "numpy"),
+            vec![
+                "python.pkgs.numpy",
+                "pythonPackages.numpy",
+                "python3Packages.numpy",
+                "python.numpy"
+            ]
+        );
     }
 
     #[test]
