@@ -120,16 +120,12 @@ GitHub personal access token for API requests.
 - Access private repositories
 - Create pull requests
 
-**Required scopes:**
-- `public_repo` - For public repositories
-- `repo` - For private repositories (includes public_repo)
+**Required scopes** (classic token, created as the account that owns the fork):
+- `public_repo` - Push to the fork and open PRs (`repo` for private repositories)
+- `workflow` - Push branches that carry `.github/workflows/` changes
 
-**Generate:**
-
-1. Go to GitHub Settings → Developer settings → Personal access tokens
-2. Generate new token (classic)
-3. Select `public_repo` scope
-4. Copy token
+See [GitHub Credentials](./github-credentials.md) for step-by-step
+instructions, the GitHub App alternative, and how to check a token.
 
 **Usage:**
 

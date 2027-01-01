@@ -23,6 +23,7 @@
 
 - [CLI Reference](./cli-reference.md)
 - [Configuration](./configuration.md)
+- [GitHub Credentials](./github-credentials.md)
 - [Troubleshooting](./troubleshooting.md)
 
 # Advanced Topics
