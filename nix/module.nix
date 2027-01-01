@@ -698,7 +698,10 @@ in
           Configure a git credential helper that authenticates HTTPS pushes
           to github.com with the `GITHUB_TOKEN` from
           {option}`services.ekapkgs-update.environmentFile`. Without it (or
-          another credential setup), pushing update branches fails.
+          another credential setup), pushing update branches fails. Use a
+          classic token of the account that owns the fork, with the
+          `public_repo` (or `repo`) and `workflow` scopes; see the book's
+          "GitHub Credentials" chapter.
         '';
       };
     };

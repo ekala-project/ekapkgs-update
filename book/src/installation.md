@@ -108,8 +108,9 @@ Add these to your shell profile (`~/.bashrc`, `~/.zshrc`, etc.) for persistence.
 
 **Creating tokens:**
 
-- **GitHub**: Settings → Developer settings → Personal access tokens → Generate new token
-  - Required scopes: `public_repo` (for public repositories)
+- **GitHub**: Settings → Developer settings → Personal access tokens → Tokens (classic) → Generate new token (classic)
+  - Required scopes: `public_repo` (`repo` for private repositories) and `workflow`
+  - Pushing update branches and opening PRs has more requirements (which account, forks, git credential helper): see [GitHub Credentials](./github-credentials.md)
 - **GitLab**: User Settings → Access Tokens → Add new token
   - Required scopes: `read_api`, `read_repository`
 
